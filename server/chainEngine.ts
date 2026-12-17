@@ -504,15 +504,22 @@ class ArzRailEngineStore {
     this.persistStore();
   }
 
-  updateSmtpConfig(input: Partial<StoredSmtpConfig>): ReturnType<typeof toPublicSmtpConfig> {
+  updateSmtpConfig(input: Partial<StoredSmtpConfig> & { clearPassword?: boolean }): ReturnType<typeof toPublicSmtpConfig> {
     const current = resolveEffectiveSmtp(this.store.smtpConfig).config;
+    const clearPassword = Boolean(input.clearPassword);
+    const hasNewPass = typeof input.pass === 'string' && input.pass.length > 0;
     const next: StoredSmtpConfig = {
       enabled: input.enabled !== undefined ? Boolean(input.enabled) : current.enabled,
       host: input.host !== undefined ? input.host.trim() : current.host,
       port: input.port !== undefined ? Math.min(65535, Math.max(1, Number(input.port) || 587)) : current.port,
       secure: input.secure !== undefined ? Boolean(input.secure) : current.secure,
       user: input.user !== undefined ? input.user.trim() : current.user,
-      pass: input.pass !== undefined && input.pass.length > 0 ? input.pass : this.store.smtpConfig?.pass || '',
+      pass: clearPassword
+        ? ''
+        : hasNewPass
+          ? input.pass!
+          : this.store.smtpConfig?.pass || '',
+      passCleared: clearPassword ? true : hasNewPass ? false : this.store.smtpConfig?.passCleared,
       fromName: input.fromName !== undefined ? input.fromName.trim() : current.fromName,
       fromEmail: input.fromEmail !== undefined ? input.fromEmail.trim() : current.fromEmail,
       rejectUnauthorized:
@@ -528,7 +535,7 @@ class ArzRailEngineStore {
       type: 'ADMIN_ACTION',
       chainId: 137,
       tenantId: 'platform',
-      summary: `Updated SMTP / Docker Mailserver settings (${next.host || 'unconfigured'}:${next.port})`,
+      summary: `Updated SMTP / Docker Mailserver settings (${next.host || 'unconfigured'}:${next.port}, ${next.enabled ? 'enabled' : 'disabled'})`,
       txHash: deterministicTxHash(`smtp:${next.host}:${next.port}`),
       feeSponsoredUsd: 0,
     });

@@ -81,6 +81,7 @@ export const api = {
     secure: boolean;
     user: string;
     pass?: string;
+    clearPassword?: boolean;
     fromName: string;
     fromEmail: string;
     rejectUnauthorized: boolean;

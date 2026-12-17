@@ -9,6 +9,7 @@ export interface StoredSmtpConfig {
   secure: boolean;
   user: string;
   pass: string;
+  passCleared?: boolean;
   fromName: string;
   fromEmail: string;
   rejectUnauthorized: boolean;
@@ -20,7 +21,7 @@ function stripHeaderControls(value: string): string {
 
 export function getEnvSmtpDefaults(): StoredSmtpConfig {
   return {
-    enabled: process.env.SMTP_ENABLED ? process.env.SMTP_ENABLED === 'true' : Boolean(process.env.SMTP_HOST),
+    enabled: process.env.SMTP_ENABLED ? process.env.SMTP_ENABLED === 'true' : false,
     host: (process.env.SMTP_HOST || '').trim(),
     port: Number(process.env.SMTP_PORT || 587) || 587,
     secure: process.env.SMTP_SECURE === 'true',
@@ -37,25 +38,34 @@ export function resolveEffectiveSmtp(stored: StoredSmtpConfig | null): {
   passwordSource: 'env' | 'store' | 'unset';
 } {
   const envDefaults = getEnvSmtpDefaults();
+  const effectivePass = stored
+    ? stored.passCleared
+      ? ''
+      : stored.pass || envDefaults.pass
+    : envDefaults.pass;
+
   const effective: StoredSmtpConfig = stored
     ? {
         enabled: stored.enabled,
-        host: stored.host || envDefaults.host,
+        host: stored.host,
         port: stored.port || envDefaults.port,
         secure: stored.secure,
-        user: stored.user || envDefaults.user,
-        pass: stored.pass || envDefaults.pass,
+        user: stored.user,
+        pass: effectivePass,
+        passCleared: stored.passCleared,
         fromName: stripHeaderControls(stored.fromName || envDefaults.fromName),
         fromEmail: stripHeaderControls(stored.fromEmail || envDefaults.fromEmail),
         rejectUnauthorized: stored.rejectUnauthorized,
       }
     : envDefaults;
 
-  const passwordSource: 'env' | 'store' | 'unset' = stored?.pass
-    ? 'store'
-    : envDefaults.pass
-      ? 'env'
-      : 'unset';
+  const passwordSource: 'env' | 'store' | 'unset' = stored?.passCleared
+    ? 'unset'
+    : stored?.pass
+      ? 'store'
+      : envDefaults.pass
+        ? 'env'
+        : 'unset';
 
   return { config: effective, passwordSource };
 }

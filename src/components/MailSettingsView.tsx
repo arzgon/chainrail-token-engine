@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Mail,
   Check,
@@ -28,6 +28,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
   const [secure, setSecure] = useState(cfg.secure);
   const [user, setUser] = useState(cfg.user);
   const [pass, setPass] = useState('');
+  const [clearPassword, setClearPassword] = useState(false);
   const [fromName, setFromName] = useState(cfg.fromName || 'ArzRail');
   const [fromEmail, setFromEmail] = useState(cfg.fromEmail || 'noreply@arzrail.local');
   const [rejectUnauthorized, setRejectUnauthorized] = useState(cfg.rejectUnauthorized);
@@ -40,6 +41,17 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
+  useEffect(() => {
+    setEnabled(cfg.enabled);
+    setHost(cfg.host);
+    setPort(String(cfg.port || 587));
+    setSecure(cfg.secure);
+    setUser(cfg.user);
+    setFromName(cfg.fromName || 'ArzRail');
+    setFromEmail(cfg.fromEmail || 'noreply@arzrail.local');
+    setRejectUnauthorized(cfg.rejectUnauthorized);
+  }, [cfg]);
+
   const dockerSetupCmd = `docker exec -ti arzrail-mailserver setup email add ${fromEmail || 'noreply@arzrail.local'} 'CHANGE_ME_PASSWORD'`;
 
   const applyDockerMailserverPreset = () => {
@@ -51,8 +63,27 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
     if (!user) setUser('noreply@arzrail.local');
     if (!fromName) setFromName('ArzRail');
     if (!fromEmail) setFromEmail('noreply@arzrail.local');
-    setStatusMsg('Applied Docker Mailserver compose preset (host: mailserver, STARTTLS port 587). Save settings to persist.');
+    setStatusMsg('Applied Docker Mailserver compose preset (host: mailserver, STARTTLS port 587). Click Save SMTP Settings to apply.');
     setError(null);
+  };
+
+  const persistConfig = async () => {
+    const res = await api.updateSmtpConfig({
+      enabled,
+      host,
+      port: Number(port) || 587,
+      secure,
+      user,
+      pass: pass.trim() ? pass : undefined,
+      clearPassword,
+      fromName,
+      fromEmail,
+      rejectUnauthorized,
+    });
+    onSnapshot(res.snapshot);
+    setPass('');
+    setClearPassword(false);
+    return res;
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -61,20 +92,8 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
     setError(null);
     setStatusMsg(null);
     try {
-      const res = await api.updateSmtpConfig({
-        enabled,
-        host,
-        port: Number(port) || 587,
-        secure,
-        user,
-        pass: pass.trim() ? pass : undefined,
-        fromName,
-        fromEmail,
-        rejectUnauthorized,
-      });
-      onSnapshot(res.snapshot);
-      setPass('');
-      setStatusMsg('SMTP & Docker Mailserver settings saved.');
+      await persistConfig();
+      setStatusMsg('SMTP settings saved and applied immediately.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save SMTP settings.');
     } finally {
@@ -87,9 +106,10 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
     setError(null);
     setStatusMsg(null);
     try {
+      await persistConfig();
       const res = await api.verifySmtp();
       if (res.ok) {
-        setStatusMsg(`SMTP handshake succeeded with ${res.host}:${res.port}.`);
+        setStatusMsg(`Settings saved & SMTP handshake succeeded with ${res.host}:${res.port}.`);
       } else {
         setError(res.error || `Could not verify ${res.host}:${res.port}.`);
       }
@@ -131,7 +151,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             SMTP &amp; Docker Mailserver Integration
           </h1>
           <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Configure your Docker Mailserver container (<code className="font-mono text-xs">mailserver</code>) or external SMTP relay for live wallet Email OTP verification and transaction receipts.
+            Configure your Docker Mailserver container (<code className="font-mono text-xs">mailserver</code>) or any external SMTP relay directly from Admin for Email OTP verification and receipts.
           </p>
         </div>
         <button
@@ -163,12 +183,16 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             <div>
               <h2 className="text-base font-semibold text-slate-900">Mail Transport Configuration</h2>
               <div className="text-xs text-slate-500">
-                Password state:{' '}
+                Delivery:{' '}
+                <span className={cfg.enabled ? 'font-medium text-emerald-700' : 'font-medium text-slate-700'}>
+                  {cfg.enabled ? 'Enabled' : 'Disabled'}
+                </span>{' '}
+                · Password:{' '}
                 <span className="font-mono text-slate-700">
                   {cfg.passwordSource === 'env'
                     ? 'Injected from SMTP_PASS env'
                     : cfg.passwordSource === 'store'
-                      ? 'Stored encrypted on server'
+                      ? 'Saved in Admin store'
                       : 'Not set'}
                 </span>
               </div>
@@ -235,18 +259,38 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             <input
               value={user}
               onChange={(e) => setUser(e.target.value)}
-              placeholder="noreply@arzrail.local"
+              placeholder="noreply@arzrail.local (optional for internal relay)"
               className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">SMTP Password</label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-medium text-slate-700">SMTP Password</label>
+              {cfg.hasPassword && (
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={clearPassword}
+                    onChange={(e) => setClearPassword(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded border-slate-300 text-rose-600"
+                  />
+                  Clear saved password
+                </label>
+              )}
+            </div>
             <input
               type="password"
+              disabled={clearPassword}
               value={pass}
               onChange={(e) => setPass(e.target.value)}
-              placeholder={cfg.hasPassword ? '•••••••• (leave blank to keep existing)' : 'Enter SMTP mailbox password'}
-              className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              placeholder={
+                clearPassword
+                  ? 'Password will be cleared on save'
+                  : cfg.hasPassword
+                    ? '•••••••• (leave blank to keep existing)'
+                    : 'Enter SMTP mailbox password'
+              }
+              className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:bg-slate-100"
             />
           </div>
           <div>
@@ -273,16 +317,16 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
         <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
           <button
             type="button"
-            disabled={verifying}
+            disabled={verifying || busy}
             onClick={handleVerify}
             className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[42px] text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${verifying ? 'animate-spin' : ''}`} />
-            {verifying ? 'Verifying...' : 'Verify Connection'}
+            {verifying ? 'Saving & Verifying...' : 'Save & Verify Connection'}
           </button>
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || verifying}
             className="px-5 py-2 min-h-[42px] text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer disabled:opacity-50"
           >
             {busy ? 'Saving...' : 'Save SMTP Settings'}
@@ -348,7 +392,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
 
           {snapshot.mailLogs.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500">
-              No emails dispatched yet. Save your SMTP configuration and send a test message or trigger wallet OTP login.
+              No emails dispatched yet. Save your SMTP configuration above and send a test message or trigger wallet OTP login.
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
