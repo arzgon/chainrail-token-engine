@@ -1,9 +1,36 @@
-import type { PlatformSnapshot } from './types';
+import type {
+  ChainAdapter,
+  DeployedToken,
+  LedgerEvent,
+  PlatformSnapshot,
+  SmartWalletAccount,
+  TenantApp,
+  VMType,
+} from './types';
+
+let adminBearerToken: string | null = null;
+
+export function setAdminBearerToken(token: string | null): void {
+  adminBearerToken = token;
+}
+
+export function getAdminBearerToken(): string | null {
+  return adminBearerToken;
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (adminBearerToken) {
+    headers.Authorization = `Bearer ${adminBearerToken}`;
+  }
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers: {
+      ...headers,
+      ...(options?.headers as Record<string, string> | undefined),
+    },
   });
   const data = await res.json();
   if (!res.ok) {
@@ -12,19 +39,51 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface AdminAuthStatus {
+  envConfigured: boolean;
+  bootstrapped: boolean;
+  authenticated: boolean;
+}
+
+export interface PublicPortalSnapshot {
+  chains: ChainAdapter[];
+  tenants: TenantApp[];
+  tokens: DeployedToken[];
+  wallets: SmartWalletAccount[];
+  events: LedgerEvent[];
+}
+
 export const api = {
+  getAdminAuthStatus: () => request<AdminAuthStatus>('/api/v1/admin/auth-status'),
+  bootstrapAdmin: (password: string) =>
+    request<AdminAuthStatus & { token: string }>('/api/v1/admin/bootstrap', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  loginAdmin: (password: string) =>
+    request<AdminAuthStatus & { token: string }>('/api/v1/admin/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  logoutAdmin: () =>
+    request<{ ok: boolean }>('/api/v1/admin/logout', {
+      method: 'POST',
+    }),
+
+  getPublicPortal: () => request<PublicPortalSnapshot>('/api/v1/public/portal'),
   getState: () => request<PlatformSnapshot>('/api/v1/state'),
   getContracts: () => request<{ contracts: Record<string, string> }>('/api/v1/contracts'),
 
   plugChain: (payload: {
     chainId: number;
+    vmType: VMType;
     name: string;
     shortName: string;
     nativeSymbol: string;
     rpcUrl: string;
     explorerUrl: string;
     usdcAddress: string;
-    uniswapV3Factory?: string;
+    dexFactoryAddress?: string;
     role?: string;
   }) =>
     request<{ snapshot: PlatformSnapshot }>('/api/v1/chains', {
@@ -58,6 +117,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  fundSponsorTank: (tenantId: string, amountUsd: number) =>
+    request<{ snapshot: PlatformSnapshot }>(`/api/v1/tenants/${tenantId}/fund-sponsor`, {
+      method: 'POST',
+      body: JSON.stringify({ amountUsd }),
+    }),
+
   createApiKey: (tenantId: string, label: string, scopes: string[]) =>
     request<{ apiKey: { id: string; keyPrefix: string }; rawSecret: string; snapshot: PlatformSnapshot }>(
       `/api/v1/tenants/${tenantId}/api-keys`,
@@ -84,7 +149,7 @@ export const api = {
     contractAddress?: string;
     txHash?: string;
     deployerAddress?: string;
-    deploymentMode?: 'sandbox-evm' | 'live-testnet' | 'live-mainnet';
+    deploymentMode?: 'sandbox-vm' | 'live-testnet' | 'live-mainnet';
   }) =>
     request<{ snapshot: PlatformSnapshot }>('/api/v1/tokens/deploy', {
       method: 'POST',
@@ -112,28 +177,33 @@ export const api = {
     chainId?: number;
     ownerEoa?: string;
   }) =>
-    request<{ wallet: { id: string }; snapshot: PlatformSnapshot }>('/api/v1/wallet/auth', {
+    request<{ wallet: SmartWalletAccount; snapshot: PlatformSnapshot }>('/api/v1/wallet/auth', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   gaslessSwap: (payload: { walletId: string; tokenId: string; usdcAmount: number }) =>
-    request<{ tokenOut: number; gasSponsoredUsd: number; txHash: string; snapshot: PlatformSnapshot }>(
-      '/api/v1/wallet/gasless-swap',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    request<{
+      tokenOut: number;
+      feeSponsoredUsd: number;
+      sponsorMechanism: string;
+      txHash: string;
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/wallet/gasless-swap', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   gaslessTransfer: (payload: { walletId: string; tokenId: string; toAddress: string; amount: number }) =>
-    request<{ txHash: string; gasSponsoredUsd: number; snapshot: PlatformSnapshot }>(
-      '/api/v1/wallet/gasless-transfer',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    request<{
+      txHash: string;
+      feeSponsoredUsd: number;
+      sponsorMechanism: string;
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/wallet/gasless-transfer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   lockEscrow: (payload: {
     tenantId: string;

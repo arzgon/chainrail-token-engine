@@ -1,32 +1,37 @@
-export type ChainRole = 'Primary Hub' | 'L2 Expansion' | 'Testnet' | 'Custom Plugin';
+export type ChainRole = 'Primary Hub' | 'L2 Expansion' | 'TVM Network' | 'Testnet' | 'Custom Plugin';
 export type ChainStatus = 'active' | 'standby' | 'paused';
+export type VMType = 'EVM' | 'TRON';
 
 export interface ChainAdapter {
   id: string;
   chainId: number;
+  vmType: VMType;
   name: string;
   shortName: string;
   role: ChainRole;
   nativeSymbol: string;
+  gasModel: 'EIP-1559 Gas' | 'Bandwidth & Energy';
+  dexName: 'Uniswap V3' | 'SunSwap V3';
   rpcUrl: string;
   explorerUrl: string;
   factoryAddress: string;
   escrowRouterAddress: string;
   usdcAddress: string;
-  uniswapV3Factory: string;
-  entryPoint4337: string;
-  paymasterAddress: string;
-  avgGasSponsorUsd: number;
+  dexFactoryAddress: string;
+  relayerVaultAddress: string;
+  avgSponsorCostUsd: number;
   blockTimeSec: number;
   status: ChainStatus;
   isPrimary: boolean;
 }
 
-export interface PaymasterPolicy {
+export interface FeeSponsorPolicy {
   enabled: boolean;
+  mode: 'meta-tx-relayer' | 'tron-energy-delegation' | 'hybrid-relayer';
+  tankBalanceUsd: number;
   dailyBudgetUsd: number;
   spentTodayUsd: number;
-  maxUserOpGasUsd: number;
+  maxTxFeeUsd: number;
   sponsorOnboarding: boolean;
   sponsorSwaps: boolean;
   sponsorTransfers: boolean;
@@ -43,7 +48,7 @@ export interface TenantApp {
   allowedOrigins: string[];
   assignedTokenId: string | null;
   defaultChainId: number;
-  paymasterPolicy: PaymasterPolicy;
+  sponsorPolicy: FeeSponsorPolicy;
   webhookUrl: string;
   webhookSecretHint: string;
   escrowSignerAddress: string;
@@ -63,7 +68,7 @@ export interface ApiKeyRecord {
 
 export interface LiquidityPoolInfo {
   initialized: boolean;
-  dex: 'Uniswap V3' | 'QuickSwap V3';
+  dex: 'Uniswap V3' | 'SunSwap V3';
   poolAddress: string | null;
   feeTierBps: 500 | 3000 | 10000;
   usdcReserve: number;
@@ -75,6 +80,8 @@ export interface DeployedToken {
   id: string;
   tenantId: string;
   chainId: number;
+  vmType: VMType;
+  tokenStandard: 'ERC-20' | 'TRC-20';
   chainName: string;
   name: string;
   symbol: string;
@@ -88,7 +95,7 @@ export interface DeployedToken {
   paused: boolean;
   mintable: boolean;
   liquidityPool: LiquidityPoolInfo;
-  deploymentMode: 'sandbox-evm' | 'live-testnet' | 'live-mainnet';
+  deploymentMode: 'sandbox-vm' | 'live-testnet' | 'live-mainnet';
   createdAt: string;
 }
 
@@ -96,13 +103,15 @@ export interface SmartWalletAccount {
   id: string;
   tenantId: string;
   chainId: number;
+  vmType: VMType;
   email: string;
   authMethod: 'email' | 'google' | 'passkey';
   ownerEoa: string;
   smartAccountAddress: string;
   usdcBalance: number;
   tokenBalances: Record<string, number>;
-  gasSponsoredUsd: number;
+  feesSponsoredUsd: number;
+  energyDelegatedUnits: number;
   createdAt: string;
 }
 
@@ -111,6 +120,7 @@ export interface EscrowRecord {
   escrowIdBytes32: string;
   tenantId: string;
   chainId: number;
+  vmType: VMType;
   tokenId: string;
   tokenSymbol: string;
   depositorAddress: string;
@@ -136,6 +146,7 @@ export type LedgerEventType =
   | 'ESCROW_LOCKED'
   | 'ESCROW_SETTLED'
   | 'CHAIN_PLUGGED'
+  | 'SPONSOR_FUNDED'
   | 'ADMIN_ACTION';
 
 export interface LedgerEvent {
@@ -146,7 +157,7 @@ export interface LedgerEvent {
   tenantId: string;
   summary: string;
   txHash: string;
-  gasSponsoredUsd: number;
+  feeSponsoredUsd: number;
 }
 
 export interface PlatformSnapshot {

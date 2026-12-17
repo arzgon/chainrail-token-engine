@@ -7,7 +7,6 @@ interface ChainIconProps {
 
 export const ChainIcon: React.FC<ChainIconProps> = ({ chainId, size = 20 }) => {
   if (chainId === 137 || chainId === 80002) {
-    // Polygon geometric hexagon mark
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
         <rect width="24" height="24" rx="6" fill="#6D28D9" fillOpacity="0.1" />
@@ -22,8 +21,23 @@ export const ChainIcon: React.FC<ChainIconProps> = ({ chainId, size = 20 }) => {
     );
   }
 
+  if (chainId === 728126428 || chainId === 3448148188) {
+    // TRON geometric red triangle mark
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
+        <rect width="24" height="24" rx="6" fill="#DC2626" fillOpacity="0.1" />
+        <path
+          d="M6.5 7.5L17.5 10.2L11.2 17.5L6.5 7.5Z"
+          stroke="#DC2626"
+          strokeWidth="1.65"
+          strokeLinejoin="round"
+        />
+        <path d="M11.2 17.5L12.6 11.4L17.5 10.2" stroke="#DC2626" strokeWidth="1.4" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
   if (chainId === 8453 || chainId === 84532) {
-    // Base clean blue circle mark
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
         <rect width="24" height="24" rx="6" fill="#1D4ED8" fillOpacity="0.1" />
@@ -34,7 +48,6 @@ export const ChainIcon: React.FC<ChainIconProps> = ({ chainId, size = 20 }) => {
   }
 
   if (chainId === 42161) {
-    // Arbitrum angular mark
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
         <rect width="24" height="24" rx="6" fill="#0284C7" fillOpacity="0.1" />
@@ -44,7 +57,6 @@ export const ChainIcon: React.FC<ChainIconProps> = ({ chainId, size = 20 }) => {
     );
   }
 
-  // Generic pluggable EVM chain adapter mark
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
       <rect width="24" height="24" rx="6" fill="#0F766E" fillOpacity="0.1" />

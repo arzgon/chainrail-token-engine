@@ -28,8 +28,18 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
   const [error, setError] = useState<string | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
 
+  const selectedToken = snapshot.tokens.find((t) => t.id === tokenId) || snapshot.tokens[0];
   const selectedEscrow: EscrowRecord | undefined =
     snapshot.escrows.find((e) => e.id === selectedEscrowId) || snapshot.escrows[0];
+
+  const handleTokenChange = (newTokenId: string) => {
+    setTokenId(newTokenId);
+    const tok = snapshot.tokens.find((t) => t.id === newTokenId);
+    if (tok) {
+      const matchingWallet = snapshot.wallets.find((w) => w.vmType === tok.vmType);
+      if (matchingWallet) setDepositorAddress(matchingWallet.smartAccountAddress);
+    }
+  };
 
   const handleLock = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,6 +59,8 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
       if (newest) {
         setSelectedEscrowId(newest.id);
         setPayoutAmount(String(newest.amount));
+        const matchingRecipient = res.snapshot.wallets.find((w) => w.vmType === newest.vmType);
+        if (matchingRecipient) setWinnerAddress(matchingRecipient.smartAccountAddress);
       }
       setReferenceId(`wager_${Math.floor(1000 + Math.random() * 9000)}`);
     } catch (err) {
@@ -72,7 +84,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
       });
       onSnapshot(res.snapshot);
       setVerificationNotice(
-        `EIP-712 Signature Verified · Recovered Signer ${res.recoveredSigner}`
+        `${selectedEscrow.vmType === 'TRON' ? 'TIP-712' : 'EIP-712'} Signature Verified · Recovered Signer ${res.recoveredSigner}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Settlement verification failed.');
@@ -86,11 +98,11 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
       <div className="pb-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Modular Escrow &amp; EIP-712 Settlement Router
+            Modular Escrow &amp; EIP-712 / TIP-712 Settlement Router
           </h1>
           <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            External apps lock any Factory ERC-20 token in non-custodial escrow and release winner
-            payouts only upon cryptographic verification of an EIP-712 typed-data backend signature.
+            Lock ERC-20 (Polygon/Base) or TRC-20 (TRON) tokens into non-custodial escrow and release
+            payouts upon verified EIP-712/TIP-712 backend signatures, relayed gaslessly via your Sponsor Tank.
           </p>
         </div>
         <div className="text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-lg px-3 py-2 shrink-0">
@@ -111,7 +123,6 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Lock Funds */}
         <form onSubmit={handleLock} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <h2 className="text-base font-semibold text-slate-900">1. Lock Tokens in Escrow</h2>
@@ -137,12 +148,12 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
               <label className="block text-xs font-medium text-slate-700 mb-1.5">Factory Token</label>
               <select
                 value={tokenId}
-                onChange={(e) => setTokenId(e.target.value)}
+                onChange={(e) => handleTokenChange(e.target.value)}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
               >
                 {snapshot.tokens.map((tok) => (
                   <option key={tok.id} value={tok.id}>
-                    {tok.symbol} ({tok.chainName})
+                    {tok.symbol} ({tok.tokenStandard} · {tok.chainName})
                   </option>
                 ))}
               </select>
@@ -151,7 +162,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
-              Depositor Smart Wallet Address
+              Depositor Wallet ({selectedToken?.vmType === 'TRON' ? 'T... TRON' : '0x... EVM'})
             </label>
             <input
               required
@@ -194,10 +205,9 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
           </button>
         </form>
 
-        {/* Settle Funds with EIP-712 */}
         <form onSubmit={handleSettle} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h2 className="text-base font-semibold text-slate-900">2. EIP-712 Verified Payout</h2>
+            <h2 className="text-base font-semibold text-slate-900">2. Typed-Data Verified Payout</h2>
             <CheckCircle2 className="w-4 h-4 text-slate-400" />
           </div>
 
@@ -208,13 +218,17 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
               onChange={(e) => {
                 setSelectedEscrowId(e.target.value);
                 const found = snapshot.escrows.find((esc) => esc.id === e.target.value);
-                if (found) setPayoutAmount(String(found.amount));
+                if (found) {
+                  setPayoutAmount(String(found.amount));
+                  const matchingRecipient = snapshot.wallets.find((w) => w.vmType === found.vmType);
+                  if (matchingRecipient) setWinnerAddress(matchingRecipient.smartAccountAddress);
+                }
               }}
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             >
               {snapshot.escrows.map((esc) => (
                 <option key={esc.id} value={esc.id}>
-                  {esc.id} — {esc.amount} {esc.tokenSymbol} [{esc.status}]
+                  {esc.id} — {esc.amount} {esc.tokenSymbol} ({esc.vmType}) [{esc.status}]
                 </option>
               ))}
             </select>
@@ -222,7 +236,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
-              Winner / Recipient Wallet Address
+              Winner Wallet ({selectedEscrow?.vmType === 'TRON' ? 'T... TRON' : '0x... EVM'})
             </label>
             <input
               required
@@ -252,12 +266,11 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
             disabled={busy || !selectedEscrow || selectedEscrow.status !== 'LOCKED'}
             className="w-full py-2.5 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
           >
-            Sign EIP-712 Payload &amp; Release Payout
+            Sign &amp; Release Payout
           </button>
         </form>
       </div>
 
-      {/* Escrow Registry & Signature Proof Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">
           <h2 className="text-base font-semibold text-slate-900">Escrow Positions &amp; Cryptographic Receipts</h2>
@@ -267,10 +280,11 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
             <thead>
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/70">
                 <th className="py-2.5 px-6">Escrow ID</th>
+                <th className="py-2.5 px-4">VM</th>
                 <th className="py-2.5 px-4">Depositor</th>
                 <th className="py-2.5 px-4">Recipient</th>
                 <th className="py-2.5 px-4 text-right">Locked</th>
-                <th className="py-2.5 px-4">EIP-712 Signature</th>
+                <th className="py-2.5 px-4">Signature</th>
                 <th className="py-2.5 px-6 text-right">Status</th>
               </tr>
             </thead>
@@ -278,6 +292,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
               {snapshot.escrows.map((esc) => (
                 <tr key={esc.id} className="hover:bg-slate-50/70">
                   <td className="py-3 px-6 font-mono font-medium text-slate-900">{esc.id}</td>
+                  <td className="py-3 px-4 font-mono text-slate-600">{esc.vmType}</td>
                   <td className="py-3 px-4 font-mono text-slate-600">{shortHex(esc.depositorAddress)}</td>
                   <td className="py-3 px-4 font-mono text-slate-600">
                     {esc.recipientAddress ? shortHex(esc.recipientAddress) : 'Pending settlement'}

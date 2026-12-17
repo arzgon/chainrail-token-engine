@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Key, Plus, Trash2, Play, Copy, Check } from 'lucide-react';
+import { Key, Plus, Trash2, Play, Copy, Check, BookOpen } from 'lucide-react';
 import { api } from '../api';
 import type { PlatformSnapshot } from '../types';
 
@@ -15,7 +15,6 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
-  // Live API Explorer
   const [endpoint, setEndpoint] = useState<'health' | 'balance' | 'tokens' | 'escrows'>('balance');
   const [apiResponse, setApiResponse] = useState<string>('');
   const [testingApi, setTestingApi] = useState(false);
@@ -76,10 +75,10 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
     }
   };
 
-  const sdkExample = `// External Betting App Integration (@chainrail/sdk pattern)
+  const sdkExample = `// External App Integration (Polygon EVM or TRON TRC-20)
 const CHAINRAIL_URL = window.location.origin;
 
-// 1. Authenticate user's non-custodial ERC-4337 Smart Wallet
+// 1. Authenticate user's non-custodial wallet (0x... on EVM or T... on TRON)
 const { wallet } = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/auth\`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer cr_live_...' },
@@ -95,40 +94,71 @@ const bal = await fetch(
   \`\${CHAINRAIL_URL}/api/v1/wallet/balance?tenantId=${tenant?.id || 'ten_apexwager'}&address=\${wallet.smartAccountAddress}\`
 ).then(r => r.json());
 
-// 3. Lock wager into non-custodial Escrow Router
-const { escrow } = await fetch(\`\${CHAINRAIL_URL}/api/v1/escrows/lock\`, {
+// 3. Execute zero-fee swap (Custom Meta-Tx Relayer on EVM / Energy Delegation on TRON)
+const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
-    tenantId: '${tenant?.id || 'ten_apexwager'}',
+    walletId: wallet.id,
     tokenId: '${tenant?.assignedTokenId || 'tok_apx_pol'}',
-    depositorAddress: wallet.smartAccountAddress,
-    amount: 100,
-    referenceId: 'match_9042'
+    usdcAmount: 50
   })
 }).then(r => r.json());
 
-// 4. Settle payout to winner with backend EIP-712 signature
-const settlement = await fetch(\`\${CHAINRAIL_URL}/api/v1/escrows/settle\`, {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({
-    escrowId: escrow.id,
-    recipientAddress: winnerSmartWalletAddress,
-    payoutAmount: 100
-  })
-}).then(r => r.json());`;
+// 4. Direct players to their standalone non-custodial web wallet:
+// \${CHAINRAIL_URL}/?portal=wallet&tenant=${tenant?.id || 'ten_apexwager'}`;
 
   return (
     <div className="space-y-6">
       <div className="pb-5 border-b border-slate-200">
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-          API Keys, REST Endpoints &amp; JavaScript SDK
+          Admin Setup Guide, API Keys &amp; SDK
         </h1>
         <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-          Connect your betting app or partner games to ChainRail&apos;s REST API. Keys are SHA-256
-          hashed at rest on the server and scoped per tenant.
+          Operational playbook, environment configuration hints, tenant API keys, and live REST explorer.
         </p>
+      </div>
+
+      {/* Admin Operational Playbook & Env Hints */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+          <BookOpen className="w-4 h-4 text-blue-600" />
+          <h2 className="text-base font-semibold text-slate-900">Admin Playbook &amp; Environment Configuration</h2>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs leading-relaxed">
+          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+            <div className="font-semibold text-slate-900">Step 1 · Chains &amp; Relayer</div>
+            <p className="text-slate-600">
+              Polygon PoS and TRON Mainnet are pre-plugged. Add any EVM or TVM network in{' '}
+              <strong>Chains &amp; Adapters</strong>, then top up each tenant&apos;s{' '}
+              <strong>Sponsor Tank</strong> so users pay $0.00 in gas or TRX.
+            </p>
+          </div>
+          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+            <div className="font-semibold text-slate-900">Step 2 · Deploy Token &amp; LP</div>
+            <p className="text-slate-600">
+              In <strong>Token Factory</strong>, deploy an ERC-20 (EVM) or TRC-20 (TRON) token,
+              assign it to a tenant, and initialize its USDC pool on Uniswap V3 or SunSwap V3.
+            </p>
+          </div>
+          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+            <div className="font-semibold text-slate-900">Step 3 · User Web Wallet</div>
+            <p className="text-slate-600">
+              Send end users to <code className="font-mono text-[11px]">/?portal=wallet&amp;tenant=ID</code>{' '}
+              (or click <strong>End-User Wallet</strong> in the top bar) so they can sign in, back up their key, and swap USDC.
+            </p>
+          </div>
+          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+            <div className="font-semibold text-slate-900">Step 4 · Production Secrets</div>
+            <p className="text-slate-600">
+              Set <code className="font-mono text-[11px]">ADMIN_PASSCODE</code>,{' '}
+              <code className="font-mono text-[11px]">ESCROW_SIGNER_KEY</code>,{' '}
+              <code className="font-mono text-[11px]">RELAYER_PRIVATE_KEY</code>, and{' '}
+              <code className="font-mono text-[11px]">TRON_PRO_API_KEY</code> in server environment variables.
+            </p>
+          </div>
+        </div>
       </div>
 
       {/* API Keys */}

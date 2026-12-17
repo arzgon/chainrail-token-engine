@@ -11,8 +11,11 @@ import {
   Terminal,
   Menu,
   X,
+  Lock,
+  ExternalLink,
+  LogOut,
 } from 'lucide-react';
-import { api } from './api';
+import { api, setAdminBearerToken, type AdminAuthStatus } from './api';
 import type { PlatformSnapshot } from './types';
 import { ChainIcon, shortHex } from './components/ChainIcon';
 import { OverviewView } from './components/OverviewView';
@@ -23,6 +26,7 @@ import { WalletWidgetView } from './components/WalletWidgetView';
 import { EscrowView } from './components/EscrowView';
 import { ContractsView } from './components/ContractsView';
 import { ApiDocsView } from './components/ApiDocsView';
+import { UserWalletPortal } from './components/UserWalletPortal';
 
 type NavTab =
   | 'overview'
@@ -38,14 +42,28 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'chains', label: 'Chains & Adapters', icon: Network },
   { id: 'factory', label: 'Token Factory', icon: Coins },
-  { id: 'tenants', label: 'Tenants & Branding', icon: Building2 },
+  { id: 'tenants', label: 'Tenants & Relayer', icon: Building2 },
   { id: 'wallet', label: 'Wallet & Swap', icon: Wallet },
   { id: 'escrow', label: 'Escrow & Settlement', icon: ShieldCheck },
   { id: 'contracts', label: 'Smart Contracts', icon: FileCode2 },
-  { id: 'api', label: 'API & SDK', icon: Terminal },
+  { id: 'api', label: 'Docs & API', icon: Terminal },
 ];
 
 export default function App() {
+  // Check URL query param (?portal=wallet&tenant=...) for direct End-User Web Wallet access
+  const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const initialPortal = params?.get('portal') === 'wallet' ? 'wallet' : 'admin';
+  const initialPortalTenant = params?.get('tenant') || undefined;
+
+  const [portalMode, setPortalMode] = useState<'admin' | 'wallet'>(initialPortal);
+  const [portalTenantId, setPortalTenantId] = useState<string | undefined>(initialPortalTenant);
+
+  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminPasswordConfirm, setAdminPasswordConfirm] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [snapshot, setSnapshot] = useState<PlatformSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -56,18 +74,104 @@ export default function App() {
   const [signerNotice, setSignerNotice] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const loadAdminState = async () => {
+    try {
+      const data = await api.getState();
+      setSnapshot(data);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load ChainRail engine.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     api
-      .getState()
-      .then((data) => {
-        setSnapshot(data);
-        setLoading(false);
+      .getAdminAuthStatus()
+      .then((status) => {
+        setAuthStatus(status);
+        if (status.authenticated) {
+          loadAdminState();
+        } else {
+          setLoading(false);
+        }
       })
       .catch((err) => {
-        setLoadError(err instanceof Error ? err.message : 'Failed to load ChainRail engine.');
+        setLoadError(err instanceof Error ? err.message : 'Failed to reach backend.');
         setLoading(false);
       });
   }, []);
+
+  const handleBootstrap = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (adminPassword.length < 6) {
+      setAuthError('Passcode must be at least 6 characters.');
+      return;
+    }
+    if (adminPassword !== adminPasswordConfirm) {
+      setAuthError('Passcodes do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await api.bootstrapAdmin(adminPassword);
+      setAdminBearerToken(res.token);
+      setAuthStatus({
+        envConfigured: res.envConfigured,
+        bootstrapped: res.bootstrapped,
+        authenticated: true,
+      });
+      setAdminPassword('');
+      setAdminPasswordConfirm('');
+      setLoading(true);
+      await loadAdminState();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Bootstrap failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const res = await api.loginAdmin(adminPassword);
+      setAdminBearerToken(res.token);
+      setAuthStatus({
+        envConfigured: res.envConfigured,
+        bootstrapped: res.bootstrapped,
+        authenticated: true,
+      });
+      setAdminPassword('');
+      setLoading(true);
+      await loadAdminState();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logoutAdmin();
+    } catch {
+      // Ignore network errors on logout
+    }
+    setAdminBearerToken(null);
+    setSnapshot(null);
+    const status = await api.getAdminAuthStatus();
+    setAuthStatus(status);
+  };
+
+  const openUserPortal = (tenantId?: string) => {
+    setPortalTenantId(tenantId);
+    setPortalMode('wallet');
+  };
 
   const handleConnectSigner = async () => {
     setSignerNotice(null);
@@ -85,6 +189,139 @@ export default function App() {
       setSignerNotice('Wallet connection was dismissed.');
     }
   };
+
+  if (portalMode === 'wallet') {
+    return (
+      <UserWalletPortal
+        initialTenantId={portalTenantId}
+        onExitToAdmin={() => setPortalMode('admin')}
+      />
+    );
+  }
+
+  // Admin Bootstrap or Sign-In Gate
+  if (authStatus && !authStatus.authenticated) {
+    const needsBootstrap = !authStatus.envConfigured && !authStatus.bootstrapped;
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-7 space-y-6">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect width="24" height="24" rx="6" fill="#0F172A" />
+                <path d="M7.5 12L12 7.5L16.5 12L12 16.5L7.5 12Z" stroke="#60A5FA" strokeWidth="1.75" />
+                <circle cx="12" cy="12" r="1.5" fill="#FFFFFF" />
+              </svg>
+              <span className="font-display font-bold text-base text-slate-900">ChainRail</span>
+            </div>
+            <button
+              onClick={() => openUserPortal()}
+              className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+            >
+              End-User Wallet <ExternalLink className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div>
+            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500">
+              <Lock className="w-3.5 h-3.5" />
+              {needsBootstrap ? 'First-Run Admin Setup' : 'Admin Console Sign-In'}
+            </div>
+            <h1 className="mt-1 text-xl font-semibold text-slate-900">
+              {needsBootstrap ? 'Claim Admin Access' : 'Sign in to ChainRail Admin'}
+            </h1>
+            <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+              {needsBootstrap
+                ? 'No ADMIN_PASSCODE environment secret is set yet. Choose an admin passcode to claim control of this instance (hashed with scrypt on the server).'
+                : authStatus.envConfigured
+                  ? 'Enter the ADMIN_PASSCODE configured in your server environment.'
+                  : 'Enter your claimed admin passcode to unlock token factory, chain adapter, and relayer controls.'}
+            </p>
+          </div>
+
+          {authError && (
+            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+              {authError}
+            </div>
+          )}
+
+          {needsBootstrap ? (
+            <form onSubmit={handleBootstrap} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  New Admin Passcode (min 6 chars)
+                </label>
+                <input
+                  required
+                  type="password"
+                  minLength={6}
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  placeholder="Enter admin passcode"
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Confirm Passcode
+                </label>
+                <input
+                  required
+                  type="password"
+                  minLength={6}
+                  value={adminPasswordConfirm}
+                  onChange={(e) => setAdminPasswordConfirm(e.target.value)}
+                  placeholder="Re-enter passcode"
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+              >
+                {authBusy ? 'Claiming Admin...' : 'Claim & Open Admin Console'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Admin Passcode
+                </label>
+                <input
+                  required
+                  type="password"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  placeholder="Enter passcode"
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+              >
+                {authBusy ? 'Verifying...' : 'Sign In'}
+              </button>
+            </form>
+          )}
+
+          <div className="pt-4 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
+            <span>Are you an end user?</span>
+            <button
+              type="button"
+              onClick={() => openUserPortal()}
+              className="font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+            >
+              Open Standalone Web Wallet →
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) || NAV_ITEMS[0];
 
@@ -124,9 +361,20 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 text-xs text-slate-500 space-y-1">
-          <div className="font-medium text-slate-800">Primary Hub: Polygon PoS</div>
-          <div>Pluggable Multi-Chain EVM</div>
+        <div className="p-4 border-t border-slate-200 space-y-2.5">
+          <button
+            onClick={() => openUserPortal()}
+            className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer"
+          >
+            <span>End-User Wallet App</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={handleLogout}
+            className="w-full flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" /> Sign Out Admin
+          </button>
         </div>
       </aside>
 
@@ -177,7 +425,6 @@ export default function App() {
 
       {/* Main Column */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Top Header */}
         <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -201,12 +448,12 @@ export default function App() {
                 <select
                   value={selectedChainId}
                   onChange={(e) => setSelectedChainId(Number(e.target.value))}
-                  aria-label="Active EVM Chain"
+                  aria-label="Active Chain"
                   className="text-xs font-medium text-slate-800 bg-transparent focus:outline-none cursor-pointer"
                 >
                   {snapshot.chains.map((c) => (
                     <option key={c.id} value={c.chainId}>
-                      {c.shortName} · {c.chainId}
+                      {c.shortName} · {c.vmType}
                     </option>
                   ))}
                 </select>
@@ -268,10 +515,18 @@ export default function App() {
                 />
               )}
               {activeTab === 'tenants' && (
-                <TenantsView snapshot={snapshot} onSnapshot={setSnapshot} />
+                <TenantsView
+                  snapshot={snapshot}
+                  onSnapshot={setSnapshot}
+                  onOpenUserPortal={(tId) => openUserPortal(tId)}
+                />
               )}
               {activeTab === 'wallet' && (
-                <WalletWidgetView snapshot={snapshot} onSnapshot={setSnapshot} />
+                <WalletWidgetView
+                  snapshot={snapshot}
+                  onSnapshot={setSnapshot}
+                  onOpenUserPortal={(tId) => openUserPortal(tId)}
+                />
               )}
               {activeTab === 'escrow' && (
                 <EscrowView snapshot={snapshot} onSnapshot={setSnapshot} />

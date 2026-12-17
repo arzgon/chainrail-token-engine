@@ -49,6 +49,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const targetChain = snapshot.chains.find((c) => c.chainId === chainId);
   const activeToken: DeployedToken | undefined =
     snapshot.tokens.find((t) => t.id === selectedTokenId) || snapshot.tokens[0];
 
@@ -68,9 +69,12 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
       let liveTxHash: string | undefined;
       let liveContractAddress: string | undefined;
       let liveDeployer: string | undefined;
-      let mode: DeployedToken['deploymentMode'] = 'sandbox-evm';
+      let mode: DeployedToken['deploymentMode'] = 'sandbox-vm';
 
       if (deployMode === 'wallet') {
+        if (targetChain?.vmType === 'TRON') {
+          throw new Error('Live browser signer currently supports EVM wallets (Polygon/Base). Use Sandbox Engine for TRON TRC-20.');
+        }
         const eth = (window as unknown as { ethereum?: ethers.Eip1193Provider }).ethereum;
         if (!eth) {
           throw new Error('No browser EVM wallet detected. Connect MetaMask/Rabby or use Sandbox Engine.');
@@ -89,10 +93,8 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
         }
         const signer = await provider.getSigner();
         liveDeployer = await signer.getAddress();
-        const chain = snapshot.chains.find((c) => c.chainId === chainId);
-        if (!chain) throw new Error('Chain adapter not found.');
+        if (!targetChain) throw new Error('Chain adapter not found.');
 
-        // Encode MultiTokenFactory.deployToken call
         const iface = new ethers.Interface([
           'function deployToken(string name,string symbol,uint8 decimals_,uint256 initialSupply,uint256 maxSupply,address admin,string tenantId,bytes32 salt) returns (address)',
         ]);
@@ -110,12 +112,12 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
         ]);
 
         const tx = await signer.sendTransaction({
-          to: chain.factoryAddress,
+          to: targetChain.factoryAddress,
           data,
         });
         liveTxHash = tx.hash;
         liveContractAddress = ethers.getCreate2Address(
-          chain.factoryAddress,
+          targetChain.factoryAddress,
           ethers.keccak256(
             ethers.AbiCoder.defaultAbiCoder().encode(
               ['address', 'string', 'string', 'bytes32'],
@@ -124,7 +126,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
           ),
           ethers.keccak256(ethers.toUtf8Bytes(`ChainRailERC20:${symbol.trim().toUpperCase()}`))
         );
-        mode = chain.role === 'Testnet' ? 'live-testnet' : 'live-mainnet';
+        mode = targetChain.role === 'Testnet' ? 'live-testnet' : 'live-mainnet';
       }
 
       const res = await api.deployToken({
@@ -147,7 +149,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
       if (newest) setSelectedTokenId(newest.id);
       setName('');
       setSymbol('');
-      setSuccessMsg(`Deployed ${newest.name} (${newest.symbol}) on ${newest.chainName}.`);
+      setSuccessMsg(`Deployed ${newest.tokenStandard} ${newest.name} (${newest.symbol}) on ${newest.chainName}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Token deployment failed.');
     } finally {
@@ -185,6 +187,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
       t.name.toLowerCase().includes(q) ||
       t.symbol.toLowerCase().includes(q) ||
       t.chainName.toLowerCase().includes(q) ||
+      t.tokenStandard.toLowerCase().includes(q) ||
       t.contractAddress.toLowerCase().includes(q)
     );
   });
@@ -193,23 +196,23 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
     ? snapshot.chains.find((c) => c.chainId === activeToken.chainId)
     : undefined;
 
-  const uniswapDeepLink =
+  const dexPoolUrl =
     activeToken && activeChain
-      ? `https://app.uniswap.org/add/${activeChain.usdcAddress}/${activeToken.contractAddress}/${lpFeeTier}`
+      ? activeToken.vmType === 'TRON'
+        ? `https://sunswap.com/#/add?tokenA=${activeChain.usdcAddress}&tokenB=${activeToken.contractAddress}`
+        : `https://app.uniswap.org/add/${activeChain.usdcAddress}/${activeToken.contractAddress}/${lpFeeTier}`
       : 'https://app.uniswap.org';
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Multi-Chain Token Factory &amp; Liquidity Helper
-          </h1>
-          <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Deploy Uniswap V3 &amp; ERC-4337 ready ERC-20 tokens via CREATE2 across Polygon, Base,
-            Arbitrum, or any plugged EVM chain. Manage supply governance and USDC pool depth.
-          </p>
-        </div>
+      <div className="pb-5 border-b border-slate-200">
+        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+          Multi-Chain Token Factory (ERC-20 &amp; TRON TRC-20)
+        </h1>
+        <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+          Deploy standard ERC-20 tokens on Polygon/Base/Arbitrum or TRC-20 tokens on TRON Mainnet
+          &amp; Nile Testnet. Manage supply caps, emergency pause, and Uniswap V3 / SunSwap V3 USDC pools.
+        </p>
       </div>
 
       {error && (
@@ -227,9 +230,11 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
       <form onSubmit={handleDeploy} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Deploy New ERC-20 Token</h2>
+            <h2 className="text-base font-semibold text-slate-900">
+              Deploy New {targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'} Token
+            </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Includes EIP-2612 gasless permit, optional pause/mint admin roles, and deterministic address derivation.
+              Target Standard: <strong>{targetChain?.vmType === 'TRON' ? 'TRON TRC-20 (T... Base58Check)' : 'EVM ERC-20 + EIP-2612 Permit'}</strong>
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
@@ -260,7 +265,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
             <select
               value={tenantId}
               onChange={(e) => setTenantId(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             >
               {snapshot.tenants.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -275,11 +280,11 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
             <select
               value={chainId}
               onChange={(e) => setChainId(Number(e.target.value))}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             >
               {snapshot.chains.map((c) => (
                 <option key={c.id} value={c.chainId} disabled={c.status === 'paused'}>
-                  {c.name} (ID {c.chainId}) {c.status === 'paused' ? '[Paused]' : ''}
+                  {c.name} ({c.vmType}) {c.status === 'paused' ? '[Paused]' : ''}
                 </option>
               ))}
             </select>
@@ -292,7 +297,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="e.g. Royal Bet Chip"
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
             />
           </div>
 
@@ -304,7 +309,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               value={symbol}
               onChange={(e) => setSymbol(e.target.value.toUpperCase())}
               placeholder="e.g. RBC"
-              className="w-full px-3 py-2 text-sm font-mono uppercase border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 text-sm font-mono uppercase border border-slate-300 rounded-lg"
             />
           </div>
         </div>
@@ -315,9 +320,9 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
             <select
               value={decimals}
               onChange={(e) => setDecimals(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white"
             >
-              <option value="6">6 (USDC-aligned)</option>
+              <option value="6">6 (USDC / TRON TRC-20 standard)</option>
               <option value="18">18 (Standard EVM)</option>
             </select>
           </div>
@@ -330,7 +335,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               min="1"
               value={initialSupply}
               onChange={(e) => setInitialSupply(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
             />
           </div>
 
@@ -341,7 +346,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               min="0"
               value={maxSupply}
               onChange={(e) => setMaxSupply(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
             />
           </div>
 
@@ -351,7 +356,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                 type="checkbox"
                 checked={mintable}
                 onChange={(e) => setMintable(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                className="w-4 h-4 rounded border-slate-300 text-blue-600"
               />
               Admin Mintable
             </label>
@@ -362,7 +367,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              {busy ? 'Deploying...' : 'Deploy Token'}
+              {busy ? 'Deploying...' : `Deploy ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'}`}
             </button>
           </div>
         </div>
@@ -370,7 +375,6 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
 
       {/* Split Registry + Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left: Token Table */}
         <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
             <h2 className="text-base font-semibold text-slate-900">Deployed Tokens</h2>
@@ -378,8 +382,8 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter symbol, chain, address..."
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg w-56 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="Filter symbol, TRC-20, chain..."
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg w-56"
             />
           </div>
 
@@ -388,7 +392,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               <thead>
                 <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 bg-slate-50/70">
                   <th className="py-2.5 px-5">Token</th>
-                  <th className="py-2.5 px-4">Chain</th>
+                  <th className="py-2.5 px-4">Chain &amp; Standard</th>
                   <th className="py-2.5 px-4 text-right">Supply</th>
                   <th className="py-2.5 px-4 text-right">USDC Price</th>
                   <th className="py-2.5 px-5 text-right">State</th>
@@ -416,7 +420,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-2 text-xs text-slate-700">
                           <ChainIcon chainId={tok.chainId} size={18} />
-                          <span>{tok.chainName}</span>
+                          <span>{tok.chainName} · {tok.tokenStandard}</span>
                         </div>
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-800">
@@ -440,13 +444,13 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
           </div>
         </div>
 
-        {/* Right: Admin Token Governance & Uniswap V3 LP Helper */}
+        {/* Admin Governance & DEX LP Helper */}
         {activeToken && (
           <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-6">
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <div className="text-xs text-slate-500">
-                  {activeToken.chainName} · {activeToken.deploymentMode}
+                  {activeToken.chainName} · {activeToken.tokenStandard} · {activeToken.deploymentMode}
                 </div>
                 <h3 className="text-lg font-semibold text-slate-900 mt-0.5">
                   {activeToken.name} ({activeToken.symbol})
@@ -486,7 +490,6 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               </button>
             </div>
 
-            {/* Supply Controls */}
             <div className="space-y-3">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-700">Supply Governance</span>
@@ -501,14 +504,13 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                   min="1"
                   value={mintBurnAmount}
                   onChange={(e) => setMintBurnAmount(e.target.value)}
-                  className="flex-1 px-3 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="flex-1 px-3 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg"
                 />
                 <button
                   type="button"
                   disabled={busy || !activeToken.mintable}
                   onClick={() => handleTokenAdmin({ type: 'mint', amount: Number(mintBurnAmount) })}
                   className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-45 cursor-pointer"
-                  title={activeToken.mintable ? 'Mint to treasury' : 'Fixed supply token'}
                 >
                   <Coins className="w-3.5 h-3.5" /> Mint
                 </button>
@@ -523,13 +525,14 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               </div>
             </div>
 
-            {/* Uniswap V3 USDC Liquidity Pool Helper */}
             <div className="pt-4 border-t border-slate-200 space-y-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <h4 className="text-sm font-semibold text-slate-900">Uniswap V3 USDC Pool Helper</h4>
+                  <h4 className="text-sm font-semibold text-slate-900">
+                    {activeChain?.dexName || 'Uniswap V3'} USDC Pool Helper
+                  </h4>
                   <p className="text-xs text-slate-500">
-                    Seed or top-up {activeToken.symbol}/USDC liquidity for instant gasless in-wallet swaps.
+                    Seed or top-up {activeToken.symbol}/USDC liquidity for instant fee-sponsored swaps.
                   </p>
                 </div>
                 <Droplets className="w-4 h-4 text-blue-600 shrink-0" />
@@ -603,12 +606,12 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                 </span>
                 <div className="flex items-center gap-2">
                   <a
-                    href={uniswapDeepLink}
+                    href={dexPoolUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
                   >
-                    Uniswap V3 <ExternalLink className="w-3 h-3" />
+                    {activeChain?.dexName || 'Uniswap V3'} <ExternalLink className="w-3 h-3" />
                   </a>
                   <button
                     type="button"

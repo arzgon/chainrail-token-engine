@@ -41,16 +41,15 @@ export const ContractsView: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <div className="pb-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Solidity Smart Contracts (OpenZeppelin v5)
-          </h1>
-          <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Production Solidity contracts stored in <code className="font-mono text-xs">/contracts</code>:
-            CREATE2 Multi-Token Factory, Permit/Pausable ERC-20, EIP-712 Escrow Settlement Router, and Pluggable Chain Adapter interface.
-          </p>
-        </div>
+      <div className="pb-5 border-b border-slate-200">
+        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+          Smart Contracts (EVM Solidity &amp; TRON TVM)
+        </h1>
+        <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+          Inspect and export every core contract in <code className="font-mono text-xs">/contracts</code>,
+          including the custom <code className="font-mono text-xs">SponsorRelayerVault.sol</code> (replacing external Paymasters)
+          and <code className="font-mono text-xs">TronTRC20AndSponsor.sol</code> for TRON.
+        </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -70,15 +69,20 @@ export const ContractsView: React.FC = () => {
             </button>
           ))}
 
-          <div className="p-4 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 space-y-2 mt-4">
-            <div className="font-semibold text-slate-900">Testnet Verification CLI</div>
-            <p>Compile and verify directly on Polygon Amoy (80002) or Base Sepolia (84532):</p>
+          <div className="p-4 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 space-y-2.5 mt-4">
+            <div className="font-semibold text-slate-900">Deployment Hints</div>
+            <p>
+              <strong>Polygon Amoy / Base Sepolia:</strong> Deploy <code className="font-mono">MultiTokenFactory</code>,{' '}
+              <code className="font-mono">SponsorRelayerVault</code>, and <code className="font-mono">EscrowSettlementRouter</code> using Foundry:
+            </p>
             <pre className="p-2.5 rounded-lg bg-slate-950 text-slate-100 font-mono text-[11px] overflow-x-auto">
-{`forge create contracts/MultiTokenFactory.sol:MultiTokenFactory \\
+{`forge create contracts/SponsorRelayerVault.sol:SponsorRelayerVault \\
   --rpc-url https://rpc-amoy.polygon.technology \\
-  --constructor-args $ADMIN_ADDR \\
-  --verify`}
+  --constructor-args $ADMIN_ADDR`}
             </pre>
+            <p>
+              <strong>TRON Nile / Mainnet:</strong> Compile <code className="font-mono">TronTRC20AndSponsor.sol</code> with TronBox (`solc 0.8.20`) and stake TRX on your Sponsor wallet for Energy delegation.
+            </p>
           </div>
         </div>
 

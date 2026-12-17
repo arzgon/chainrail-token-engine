@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Plus, Copy, Check, Pause, Play } from 'lucide-react';
 import { api } from '../api';
-import type { ChainAdapter, PlatformSnapshot } from '../types';
+import type { ChainAdapter, PlatformSnapshot, VMType } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
 
 interface ChainsViewProps {
@@ -13,6 +13,7 @@ const PRESET_PLUGINS = [
   {
     name: 'Optimism Mainnet',
     shortName: 'Optimism',
+    vmType: 'EVM' as VMType,
     chainId: '10',
     nativeSymbol: 'ETH',
     rpcUrl: 'https://mainnet.optimism.io',
@@ -22,6 +23,7 @@ const PRESET_PLUGINS = [
   {
     name: 'Avalanche C-Chain',
     shortName: 'Avalanche',
+    vmType: 'EVM' as VMType,
     chainId: '43114',
     nativeSymbol: 'AVAX',
     rpcUrl: 'https://api.avax.network/ext/bc/C/rpc',
@@ -29,18 +31,20 @@ const PRESET_PLUGINS = [
     usdcAddress: '0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E',
   },
   {
-    name: 'BNB Smart Chain',
-    shortName: 'BSC',
-    chainId: '56',
-    nativeSymbol: 'BNB',
-    rpcUrl: 'https://bsc-dataseed.binance.org',
-    explorerUrl: 'https://bscscan.com',
-    usdcAddress: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d',
+    name: 'TRON Shasta Testnet',
+    shortName: 'TRON Shasta',
+    vmType: 'TRON' as VMType,
+    chainId: '2494104990',
+    nativeSymbol: 'TRX',
+    rpcUrl: 'https://api.shasta.trongrid.io',
+    explorerUrl: 'https://shasta.tronscan.org',
+    usdcAddress: 'TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8',
   },
 ];
 
 export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) => {
   const [showPlugForm, setShowPlugForm] = useState(false);
+  const [vmType, setVmType] = useState<VMType>('EVM');
   const [chainId, setChainId] = useState('');
   const [name, setName] = useState('');
   const [shortName, setShortName] = useState('');
@@ -59,6 +63,7 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
   };
 
   const applyPreset = (p: (typeof PRESET_PLUGINS)[number]) => {
+    setVmType(p.vmType);
     setChainId(p.chainId);
     setName(p.name);
     setShortName(p.shortName);
@@ -77,6 +82,7 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
     try {
       const res = await api.plugChain({
         chainId: Number(chainId),
+        vmType,
         name,
         shortName: shortName || name,
         nativeSymbol,
@@ -114,11 +120,11 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Pluggable Chain Adapters
+            Pluggable Chain Adapters (EVM &amp; TRON TVM)
           </h1>
           <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Polygon PoS operates as the primary settlement rail. Plug in any EVM Layer-2 or AppChain
-            with deterministic Factory, Escrow Router, USDC, and ERC-4337 EntryPoint v0.7 bindings.
+            Polygon PoS and TRON Mainnet operate out-of-the-box alongside Base and Arbitrum.
+            Plug in additional EVM or TRON-compatible networks with custom Relayer Vault and DEX bindings.
           </p>
         </div>
         <button
@@ -126,11 +132,10 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
           className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Plus className="w-4 h-4" />
-          {showPlugForm ? 'Close Plugin Form' : 'Plug New EVM Chain'}
+          {showPlugForm ? 'Close Plugin Form' : 'Plug New Chain'}
         </button>
       </div>
 
-      {/* Quick Presets */}
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
         <span className="font-medium text-slate-700">Quick-Plug Presets:</span>
         {PRESET_PLUGINS.map((preset) => {
@@ -142,7 +147,7 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
               onClick={() => applyPreset(preset)}
               className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed font-medium text-slate-800 transition-colors cursor-pointer"
             >
-              {preset.name} ({preset.chainId}){alreadyInstalled ? ' · Installed' : ''}
+              {preset.name} ({preset.vmType}){alreadyInstalled ? ' · Installed' : ''}
             </button>
           );
         })}
@@ -160,11 +165,24 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
           className="bg-white border border-slate-200 rounded-xl p-6 space-y-5"
         >
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h2 className="text-base font-semibold text-slate-900">Register EVM Chain Adapter</h2>
-            <span className="text-xs text-slate-500">Computes deterministic Factory &amp; Escrow addresses</span>
+            <h2 className="text-base font-semibold text-slate-900">Register Chain Adapter</h2>
+            <span className="text-xs text-slate-500">
+              Derives {vmType === 'TRON' ? 'Base58Check T...' : '0x...'} Factory, Escrow &amp; Relayer Vault addresses
+            </span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">VM Architecture</label>
+              <select
+                value={vmType}
+                onChange={(e) => setVmType(e.target.value as VMType)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="EVM">EVM (ERC-20 / Meta-Tx Relayer)</option>
+                <option value="TRON">TRON TVM (TRC-20 / Energy Sponsor)</option>
+              </select>
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">Chain Name</label>
               <input
@@ -172,7 +190,7 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. Optimism Mainnet"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
             </div>
             <div>
@@ -182,7 +200,7 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                 value={shortName}
                 onChange={(e) => setShortName(e.target.value)}
                 placeholder="e.g. Optimism"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -194,7 +212,7 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                   value={chainId}
                   onChange={(e) => setChainId(e.target.value)}
                   placeholder="10"
-                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                 />
               </div>
               <div>
@@ -203,8 +221,8 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                   required
                   value={nativeSymbol}
                   onChange={(e) => setNativeSymbol(e.target.value)}
-                  placeholder="ETH"
-                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  placeholder={vmType === 'TRON' ? 'TRX' : 'ETH'}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                 />
               </div>
             </div>
@@ -212,35 +230,37 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">JSON-RPC Endpoint</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">RPC / Node Endpoint</label>
               <input
                 required
                 type="url"
                 value={rpcUrl}
                 onChange={(e) => setRpcUrl(e.target.value)}
-                placeholder="https://mainnet.optimism.io"
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                placeholder="https://..."
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">Block Explorer URL</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Explorer URL</label>
               <input
                 required
                 type="url"
                 value={explorerUrl}
                 onChange={(e) => setExplorerUrl(e.target.value)}
-                placeholder="https://optimistic.etherscan.io"
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                placeholder="https://..."
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">Canonical USDC Address</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Canonical USDC ({vmType === 'TRON' ? 'T...' : '0x...'})
+              </label>
               <input
                 required
                 value={usdcAddress}
                 onChange={(e) => setUsdcAddress(e.target.value)}
-                placeholder="0x..."
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                placeholder={vmType === 'TRON' ? 'TEkxi...' : '0x...'}
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
               />
             </div>
           </div>
@@ -274,11 +294,9 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                 <div className="flex items-center gap-3">
                   <ChainIcon chainId={chain.chainId} size={32} />
                   <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="text-base font-semibold text-slate-900">{chain.name}</h3>
-                    </div>
+                    <h3 className="text-base font-semibold text-slate-900">{chain.name}</h3>
                     <div className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
-                      Chain ID {chain.chainId} · {chain.role} · {chain.blockTimeSec}s finality
+                      {chain.vmType} · ID {chain.chainId} · {chain.gasModel} · {chain.dexName}
                     </div>
                   </div>
                 </div>
@@ -305,28 +323,33 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
 
               <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 pt-3 border-t border-slate-100 text-xs">
                 {[
-                  ['Token Factory', chain.factoryAddress],
+                  [chain.vmType === 'TRON' ? 'TRC-20 Factory' : 'ERC-20 Factory', chain.factoryAddress],
                   ['Escrow Router', chain.escrowRouterAddress],
                   ['Canonical USDC', chain.usdcAddress],
-                  ['Paymaster', chain.paymasterAddress],
-                  ['Uniswap V3 Factory', chain.uniswapV3Factory],
-                  ['ERC-4337 EntryPoint', chain.entryPoint4337],
-                ].map(([label, addr]) => {
+                  [chain.vmType === 'TRON' ? 'Energy Sponsor' : 'Relayer Vault', chain.relayerVaultAddress],
+                  [`${chain.dexName} Factory`, chain.dexFactoryAddress],
+                  ['Fee Unit', `${chain.nativeSymbol} (${chain.blockTimeSec}s block)`],
+                ].map(([label, val]) => {
                   const k = `${chain.id}:${label}`;
+                  const isCopyable = val.startsWith('0x') || val.startsWith('T');
                   return (
                     <div key={label} className="flex items-center justify-between gap-2">
                       <span className="text-slate-500">{label}</span>
-                      <button
-                        onClick={() => handleCopy(k, addr)}
-                        className="inline-flex items-center gap-1 font-mono text-slate-800 hover:text-blue-600 cursor-pointer"
-                      >
-                        {shortHex(addr, 6, 4)}
-                        {copiedKey === k ? (
-                          <Check className="w-3 h-3 text-emerald-600" />
-                        ) : (
-                          <Copy className="w-3 h-3 text-slate-400" />
-                        )}
-                      </button>
+                      {isCopyable ? (
+                        <button
+                          onClick={() => handleCopy(k, val)}
+                          className="inline-flex items-center gap-1 font-mono text-slate-800 hover:text-blue-600 cursor-pointer"
+                        >
+                          {shortHex(val, 6, 4)}
+                          {copiedKey === k ? (
+                            <Check className="w-3 h-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3 h-3 text-slate-400" />
+                          )}
+                        </button>
+                      ) : (
+                        <span className="font-mono text-slate-800">{val}</span>
+                      )}
                     </div>
                   );
                 })}

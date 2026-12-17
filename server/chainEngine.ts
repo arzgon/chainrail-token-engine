@@ -9,6 +9,7 @@ import type {
   PlatformSnapshot,
   SmartWalletAccount,
   TenantApp,
+  VMType,
 } from '../src/types.ts';
 
 interface StoredApiKey extends ApiKeyRecord {
@@ -26,8 +27,6 @@ interface InternalStore {
   signerNonces: Record<string, number>;
 }
 
-// Initialize server-side EIP-712 signer (reads process.env.ESCROW_SIGNER_KEY if configured,
-// otherwise creates an ephemeral in-memory signer for sandbox verification).
 const rawSignerKey = process.env.ESCROW_SIGNER_KEY?.trim();
 const escrowSigner =
   rawSignerKey && /^0x[0-9a-fA-F]{64}$/.test(rawSignerKey)
@@ -46,10 +45,100 @@ function checksum(addr: string): string {
   return ethers.getAddress(addr.toLowerCase());
 }
 
-export function deterministicCreate2Address(deployer: string, saltSeed: string, initHashSeed: string): string {
+// Base58Check implementation for authentic TRON T... addresses (0x41 prefix + 20-byte address + 4-byte double-SHA256 checksum)
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function encodeBase58(buffer: Buffer): string {
+  let digits = [0];
+  for (let i = 0; i < buffer.length; i++) {
+    let carry = buffer[i];
+    for (let j = 0; j < digits.length; j++) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = (carry / 58) | 0;
+    }
+  }
+  let res = '';
+  for (let k = 0; k < buffer.length && buffer[k] === 0; k++) {
+    res += BASE58_ALPHABET[0];
+  }
+  for (let q = digits.length - 1; q >= 0; q--) {
+    res += BASE58_ALPHABET[digits[q]];
+  }
+  return res;
+}
+
+function decodeBase58(str: string): Buffer | null {
+  let bytes = [0];
+  for (let i = 0; i < str.length; i++) {
+    const value = BASE58_ALPHABET.indexOf(str[i]);
+    if (value < 0) return null;
+    let carry = value;
+    for (let j = 0; j < bytes.length; j++) {
+      carry += bytes[j] * 58;
+      bytes[j] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  for (let k = 0; k < str.length && str[k] === BASE58_ALPHABET[0]; k++) {
+    bytes.push(0);
+  }
+  return Buffer.from(bytes.reverse());
+}
+
+export function evmToTronAddress(evmHex: string): string {
+  const cleanHex = checksum(evmHex).slice(2);
+  const payload = Buffer.from(`41${cleanHex}`, 'hex');
+  const h1 = crypto.createHash('sha256').update(payload).digest();
+  const h2 = crypto.createHash('sha256').update(h1).digest();
+  const full = Buffer.concat([payload, h2.subarray(0, 4)]);
+  return encodeBase58(full);
+}
+
+export function tronToEvmHex(tronAddr: string): string | null {
+  const decoded = decodeBase58(tronAddr);
+  if (!decoded || decoded.length !== 25 || decoded[0] !== 0x41) return null;
+  const payload = decoded.subarray(0, 21);
+  const check = decoded.subarray(21, 25);
+  const h1 = crypto.createHash('sha256').update(payload).digest();
+  const h2 = crypto.createHash('sha256').update(h1).digest();
+  if (!check.equals(h2.subarray(0, 4))) return null;
+  return checksum(`0x${payload.subarray(1).toString('hex')}`);
+}
+
+export function isValidChainAddress(addr: string, vmType: VMType): boolean {
+  if (vmType === 'TRON') {
+    return addr.startsWith('T') && tronToEvmHex(addr) !== null;
+  }
+  return ethers.isAddress(addr);
+}
+
+export function normalizeChainAddress(addr: string, vmType: VMType): string {
+  if (vmType === 'TRON') {
+    if (!isValidChainAddress(addr, 'TRON')) throw new Error('Invalid TRON Base58Check address.');
+    return addr;
+  }
+  return checksum(addr);
+}
+
+export function deterministicCreate2Address(
+  deployerHex: string,
+  saltSeed: string,
+  initHashSeed: string,
+  vmType: VMType = 'EVM'
+): string {
   const salt = ethers.keccak256(ethers.toUtf8Bytes(saltSeed));
   const initCodeHash = ethers.keccak256(ethers.toUtf8Bytes(initHashSeed));
-  return ethers.getCreate2Address(checksum(deployer), salt, initCodeHash);
+  const evmAddr = ethers.getCreate2Address(checksum(deployerHex), salt, initCodeHash);
+  return vmType === 'TRON' ? evmToTronAddress(evmAddr) : evmAddr;
 }
 
 export function hashApiKey(rawKey: string): string {
@@ -84,19 +173,21 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
   {
     id: 'polygon-pos',
     chainId: 137,
+    vmType: 'EVM',
     name: 'Polygon PoS',
     shortName: 'Polygon',
     role: 'Primary Hub',
     nativeSymbol: 'POL',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
     rpcUrl: 'https://polygon-rpc.com',
     explorerUrl: 'https://polygonscan.com',
     factoryAddress: checksum('0x742d35cc6634c0532925a3b844bc454e4438f44e'),
     escrowRouterAddress: checksum('0x9a8f92a830a5cb89a3816e3d267cb7791c16b047'),
     usdcAddress: checksum('0x3c499c542cef5e3811e1192ce70d8cc03d5c3359'),
-    uniswapV3Factory: checksum('0x1f98431c8ad98523631ae4a59f267346ea31f984'),
-    entryPoint4337: checksum('0x0000000071727de22e5e9d8baf0edac6f37da032'),
-    paymasterAddress: checksum('0x4e11ac10f0a4a3f6b7bd28f4a9e11c7f20a8b312'),
-    avgGasSponsorUsd: 0.004,
+    dexFactoryAddress: checksum('0x1f98431c8ad98523631ae4a59f267346ea31f984'),
+    relayerVaultAddress: checksum('0x4e11ac10f0a4a3f6b7bd28f4a9e11c7f20a8b312'),
+    avgSponsorCostUsd: 0.004,
     blockTimeSec: 2.1,
     status: 'active',
     isPrimary: true,
@@ -104,39 +195,87 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
   {
     id: 'polygon-amoy',
     chainId: 80002,
+    vmType: 'EVM',
     name: 'Polygon Amoy Testnet',
     shortName: 'Amoy',
     role: 'Testnet',
     nativeSymbol: 'POL',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
     rpcUrl: 'https://rpc-amoy.polygon.technology',
     explorerUrl: 'https://amoy.polygonscan.com',
     factoryAddress: checksum('0x5b38da6a701c568545dcfcb03fcb875f56beddc4'),
     escrowRouterAddress: checksum('0xab8483f64d9c6d1ecf9b849ae677dd3315835cb2'),
     usdcAddress: checksum('0x41e94eb019c0762f9bfcf9fb1e58725bfb0e7582'),
-    uniswapV3Factory: checksum('0x1f98431c8ad98523631ae4a59f267346ea31f984'),
-    entryPoint4337: checksum('0x0000000071727de22e5e9d8baf0edac6f37da032'),
-    paymasterAddress: checksum('0x78731d3ca6b7e34ac0f824c42a7cc18a495cabab'),
-    avgGasSponsorUsd: 0.001,
+    dexFactoryAddress: checksum('0x1f98431c8ad98523631ae4a59f267346ea31f984'),
+    relayerVaultAddress: checksum('0x78731d3ca6b7e34ac0f824c42a7cc18a495cabab'),
+    avgSponsorCostUsd: 0.001,
     blockTimeSec: 2.0,
+    status: 'active',
+    isPrimary: false,
+  },
+  {
+    id: 'tron-mainnet',
+    chainId: 728126428,
+    vmType: 'TRON',
+    name: 'TRON Mainnet',
+    shortName: 'TRON',
+    role: 'TVM Network',
+    nativeSymbol: 'TRX',
+    gasModel: 'Bandwidth & Energy',
+    dexName: 'SunSwap V3',
+    rpcUrl: 'https://api.trongrid.io',
+    explorerUrl: 'https://tronscan.org',
+    factoryAddress: evmToTronAddress('0x8b4d2c10e8a13f4b56c29d0a11b2c3d4e5f60718'),
+    escrowRouterAddress: evmToTronAddress('0x9c5e3d21f9b24e5c67d3ae1b22c3d4e5f6071829'),
+    usdcAddress: 'TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8',
+    dexFactoryAddress: evmToTronAddress('0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3'),
+    relayerVaultAddress: evmToTronAddress('0x33e2b9d4c5e6f708192a3b4c5d6e7f8091a2b3c4'),
+    avgSponsorCostUsd: 0.002,
+    blockTimeSec: 3.0,
+    status: 'active',
+    isPrimary: false,
+  },
+  {
+    id: 'tron-nile',
+    chainId: 3448148188,
+    vmType: 'TRON',
+    name: 'TRON Nile Testnet',
+    shortName: 'TRON Nile',
+    role: 'Testnet',
+    nativeSymbol: 'TRX',
+    gasModel: 'Bandwidth & Energy',
+    dexName: 'SunSwap V3',
+    rpcUrl: 'https://nile.trongrid.io',
+    explorerUrl: 'https://nile.tronscan.org',
+    factoryAddress: evmToTronAddress('0x44f3c0e5d6f708192a3b4c5d6e7f8091a2b3c4d5'),
+    escrowRouterAddress: evmToTronAddress('0x55a4d1f6e708192a3b4c5d6e7f8091a2b3c4d5e6'),
+    usdcAddress: 'TEMVynWYntEq3b8E3yT1z3w5hX8M3bQ3cZ',
+    dexFactoryAddress: evmToTronAddress('0x66b5e207f8192a3b4c5d6e7f8091a2b3c4d5e6f7'),
+    relayerVaultAddress: evmToTronAddress('0x77c6f318092a3b4c5d6e7f8091a2b3c4d5e6f708'),
+    avgSponsorCostUsd: 0.001,
+    blockTimeSec: 3.0,
     status: 'active',
     isPrimary: false,
   },
   {
     id: 'base-mainnet',
     chainId: 8453,
+    vmType: 'EVM',
     name: 'Base Mainnet',
     shortName: 'Base',
     role: 'L2 Expansion',
     nativeSymbol: 'ETH',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
     rpcUrl: 'https://mainnet.base.org',
     explorerUrl: 'https://basescan.org',
     factoryAddress: checksum('0x88a2b4597cf7f4e11129c7a3c3b5518e654d1a90'),
     escrowRouterAddress: checksum('0x2c4f91e43c87a01e98b3b87f3d192837219a0c31'),
     usdcAddress: checksum('0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'),
-    uniswapV3Factory: checksum('0x33128a8fc17869897dce68ed026d694621f6fdfd'),
-    entryPoint4337: checksum('0x0000000071727de22e5e9d8baf0edac6f37da032'),
-    paymasterAddress: checksum('0x19c2f9d1e3a8541a8b32a2f7c0d4e21889f5b120'),
-    avgGasSponsorUsd: 0.006,
+    dexFactoryAddress: checksum('0x33128a8fc17869897dce68ed026d694621f6fdfd'),
+    relayerVaultAddress: checksum('0x19c2f9d1e3a8541a8b32a2f7c0d4e21889f5b120'),
+    avgSponsorCostUsd: 0.006,
     blockTimeSec: 2.0,
     status: 'active',
     isPrimary: false,
@@ -144,19 +283,21 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
   {
     id: 'base-sepolia',
     chainId: 84532,
+    vmType: 'EVM',
     name: 'Base Sepolia',
     shortName: 'Base Sepolia',
     role: 'Testnet',
     nativeSymbol: 'ETH',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
     rpcUrl: 'https://sepolia.base.org',
     explorerUrl: 'https://sepolia.basescan.org',
     factoryAddress: checksum('0x4b20993bc481177ec7e8f571cecae8a9e22c02db'),
     escrowRouterAddress: checksum('0x617f2e2fd72fd9d5503197092ac168c91465e7f2'),
     usdcAddress: checksum('0x036cbd53842c5426634e7929541ec2318f3dcf7e'),
-    uniswapV3Factory: checksum('0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24'),
-    entryPoint4337: checksum('0x0000000071727de22e5e9d8baf0edac6f37da032'),
-    paymasterAddress: checksum('0x17f6ad8ef982297579c203069c1dbffe4348c372'),
-    avgGasSponsorUsd: 0.001,
+    dexFactoryAddress: checksum('0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24'),
+    relayerVaultAddress: checksum('0x17f6ad8ef982297579c203069c1dbffe4348c372'),
+    avgSponsorCostUsd: 0.001,
     blockTimeSec: 2.0,
     status: 'active',
     isPrimary: false,
@@ -164,19 +305,21 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
   {
     id: 'arbitrum-one',
     chainId: 42161,
+    vmType: 'EVM',
     name: 'Arbitrum One',
     shortName: 'Arbitrum',
     role: 'L2 Expansion',
     nativeSymbol: 'ETH',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
     rpcUrl: 'https://arb1.arbitrum.io/rpc',
     explorerUrl: 'https://arbiscan.io',
     factoryAddress: checksum('0x31a9c85d1f42b7b293c8e1f00921e34c874b6c19'),
     escrowRouterAddress: checksum('0x59f1d70ba72984ee2a99c621f4b9e2b4d187c29f'),
     usdcAddress: checksum('0xaf88d065e77c8cc2239327c5edb3a432268e5831'),
-    uniswapV3Factory: checksum('0x1f98431c8ad98523631ae4a59f267346ea31f984'),
-    entryPoint4337: checksum('0x0000000071727de22e5e9d8baf0edac6f37da032'),
-    paymasterAddress: checksum('0x9b3a78e5f6b9f40f62d13d5f9c783049f2c89d1a'),
-    avgGasSponsorUsd: 0.008,
+    dexFactoryAddress: checksum('0x1f98431c8ad98523631ae4a59f267346ea31f984'),
+    relayerVaultAddress: checksum('0x9b3a78e5f6b9f40f62d13d5f9c783049f2c89d1a'),
+    avgSponsorCostUsd: 0.008,
     blockTimeSec: 0.3,
     status: 'standby',
     isPrimary: false,
@@ -196,11 +339,13 @@ function createSeedStore(): InternalStore {
     allowedOrigins: ['https://play.apexwager.io', 'https://staging.apexwager.io'],
     assignedTokenId: 'tok_apx_pol',
     defaultChainId: 137,
-    paymasterPolicy: {
+    sponsorPolicy: {
       enabled: true,
+      mode: 'hybrid-relayer',
+      tankBalanceUsd: 1200,
       dailyBudgetUsd: 250,
       spentTodayUsd: 42.18,
-      maxUserOpGasUsd: 0.15,
+      maxTxFeeUsd: 0.15,
       sponsorOnboarding: true,
       sponsorSwaps: true,
       sponsorTransfers: true,
@@ -212,25 +357,27 @@ function createSeedStore(): InternalStore {
     createdAt: '2026-12-01T10:00:00.000Z',
   };
 
-  const tenantArcade: TenantApp = {
+  const tenantTronArcade: TenantApp = {
     id: 'ten_novaplay',
-    name: 'NovaPlay Arcade',
+    name: 'NovaPlay TRON & Base',
     slug: 'novaplay',
-    category: 'Skill Gaming & Rewards',
+    category: 'Cross-Chain Arcade',
     primaryColor: '#0F766E',
     logoMonogram: 'NP',
     allowedOrigins: ['https://novaplay.gg'],
-    assignedTokenId: 'tok_nva_base',
-    defaultChainId: 8453,
-    paymasterPolicy: {
+    assignedTokenId: 'tok_nva_tron',
+    defaultChainId: 728126428,
+    sponsorPolicy: {
       enabled: true,
+      mode: 'tron-energy-delegation',
+      tankBalanceUsd: 680,
       dailyBudgetUsd: 120,
       spentTodayUsd: 14.92,
-      maxUserOpGasUsd: 0.1,
+      maxTxFeeUsd: 0.1,
       sponsorOnboarding: true,
       sponsorSwaps: true,
       sponsorTransfers: true,
-      sponsorEscrow: false,
+      sponsorEscrow: true,
     },
     webhookUrl: 'https://hooks.novaplay.gg/settlements',
     webhookSecretHint: 'whsec_...41c8',
@@ -242,6 +389,8 @@ function createSeedStore(): InternalStore {
     id: 'tok_apx_pol',
     tenantId: tenantBetting.id,
     chainId: 137,
+    vmType: 'EVM',
+    tokenStandard: 'ERC-20',
     chainName: 'Polygon PoS',
     name: 'Apex Chip',
     symbol: 'APX',
@@ -250,27 +399,70 @@ function createSeedStore(): InternalStore {
     maxSupply: 10_000_000,
     circulatingSupply: 10_000_000,
     contractAddress: deterministicCreate2Address(DEFAULT_CHAINS[0].factoryAddress, 'apexwager:APX:137', 'ChainRailERC20:APX'),
-    deployerAddress: '0x742d35Cc6634C0532925a3b844Bc454e4438f44e',
+    deployerAddress: DEFAULT_CHAINS[0].factoryAddress,
     txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:deploy:APX:137')),
     paused: false,
     mintable: false,
     liquidityPool: {
       initialized: true,
       dex: 'Uniswap V3',
-      poolAddress: deterministicCreate2Address(DEFAULT_CHAINS[0].uniswapV3Factory, 'APX:USDC:3000', 'UniV3Pool'),
+      poolAddress: deterministicCreate2Address(DEFAULT_CHAINS[0].dexFactoryAddress, 'APX:USDC:3000', 'UniV3Pool'),
       feeTierBps: 3000,
       usdcReserve: 125_000,
       tokenReserve: 250_000,
       priceUsdc: 0.5,
     },
-    deploymentMode: 'sandbox-evm',
+    deploymentMode: 'sandbox-vm',
     createdAt: '2026-12-01T10:15:00.000Z',
+  };
+
+  const tokenNvaTron: DeployedToken = {
+    id: 'tok_nva_tron',
+    tenantId: tenantTronArcade.id,
+    chainId: 728126428,
+    vmType: 'TRON',
+    tokenStandard: 'TRC-20',
+    chainName: 'TRON Mainnet',
+    name: 'Nova TRON Credit',
+    symbol: 'NVA',
+    decimals: 6,
+    initialSupply: 25_000_000,
+    maxSupply: 50_000_000,
+    circulatingSupply: 25_000_000,
+    contractAddress: deterministicCreate2Address(
+      '0x8b4d2c10e8a13f4b56c29d0a11b2c3d4e5f60718',
+      'novaplay:NVA:tron',
+      'ChainRailTRC20:NVA',
+      'TRON'
+    ),
+    deployerAddress: DEFAULT_CHAINS[2].factoryAddress,
+    txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:deploy:NVA:tron')),
+    paused: false,
+    mintable: true,
+    liquidityPool: {
+      initialized: true,
+      dex: 'SunSwap V3',
+      poolAddress: deterministicCreate2Address(
+        '0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3',
+        'NVA:USDC:3000:tron',
+        'SunSwapPool',
+        'TRON'
+      ),
+      feeTierBps: 3000,
+      usdcReserve: 95_000,
+      tokenReserve: 475_000,
+      priceUsdc: 0.2,
+    },
+    deploymentMode: 'sandbox-vm',
+    createdAt: '2026-12-05T15:00:00.000Z',
   };
 
   const tokenApxAmoy: DeployedToken = {
     id: 'tok_apx_amoy',
     tenantId: tenantBetting.id,
     chainId: 80002,
+    vmType: 'EVM',
+    tokenStandard: 'ERC-20',
     chainName: 'Polygon Amoy Testnet',
     name: 'Apex Chip',
     symbol: 'APX',
@@ -279,14 +471,14 @@ function createSeedStore(): InternalStore {
     maxSupply: 5_000_000,
     circulatingSupply: 1_000_000,
     contractAddress: deterministicCreate2Address(DEFAULT_CHAINS[1].factoryAddress, 'apexwager:APX:80002', 'ChainRailERC20:APX'),
-    deployerAddress: '0x5B38Da6a701c568545dCfcB03FcB875f56beddC4',
+    deployerAddress: DEFAULT_CHAINS[1].factoryAddress,
     txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:deploy:APX:80002')),
     paused: false,
     mintable: true,
     liquidityPool: {
       initialized: true,
       dex: 'Uniswap V3',
-      poolAddress: deterministicCreate2Address(DEFAULT_CHAINS[1].uniswapV3Factory, 'APX:USDC:3000:amoy', 'UniV3Pool'),
+      poolAddress: deterministicCreate2Address(DEFAULT_CHAINS[1].dexFactoryAddress, 'APX:USDC:3000:amoy', 'UniV3Pool'),
       feeTierBps: 3000,
       usdcReserve: 25_000,
       tokenReserve: 50_000,
@@ -296,65 +488,49 @@ function createSeedStore(): InternalStore {
     createdAt: '2026-12-02T09:20:00.000Z',
   };
 
-  const tokenNvaBase: DeployedToken = {
-    id: 'tok_nva_base',
-    tenantId: tenantArcade.id,
-    chainId: 8453,
-    chainName: 'Base Mainnet',
-    name: 'Nova Credit',
-    symbol: 'NVA',
-    decimals: 18,
-    initialSupply: 50_000_000,
-    maxSupply: 100_000_000,
-    circulatingSupply: 50_000_000,
-    contractAddress: deterministicCreate2Address(DEFAULT_CHAINS[2].factoryAddress, 'novaplay:NVA:8453', 'ChainRailERC20:NVA'),
-    deployerAddress: '0x88a2B4597cF7f4E11129c7A3c3b5518e654D1A90',
-    txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:deploy:NVA:8453')),
-    paused: false,
-    mintable: true,
-    liquidityPool: {
-      initialized: true,
-      dex: 'Uniswap V3',
-      poolAddress: deterministicCreate2Address(DEFAULT_CHAINS[2].uniswapV3Factory, 'NVA:USDC:500', 'UniV3Pool'),
-      feeTierBps: 500,
-      usdcReserve: 84_000,
-      tokenReserve: 840_000,
-      priceUsdc: 0.1,
-    },
-    deploymentMode: 'sandbox-evm',
-    createdAt: '2026-12-05T15:00:00.000Z',
-  };
-
   const demoWallet1: SmartWalletAccount = {
     id: 'wal_player_01',
     tenantId: tenantBetting.id,
     chainId: 137,
+    vmType: 'EVM',
     email: 'alex.mercer@apexwager.io',
     authMethod: 'email',
-    ownerEoa: '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC',
-    smartAccountAddress: deterministicCreate2Address(DEFAULT_CHAINS[0].entryPoint4337, 'alex.mercer@apexwager.io:ten_apexwager', 'ERC4337Account'),
+    ownerEoa: checksum('0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'),
+    smartAccountAddress: deterministicCreate2Address(
+      DEFAULT_CHAINS[0].relayerVaultAddress,
+      'alex.mercer@apexwager.io:ten_apexwager',
+      'ChainRailRelayerAccount'
+    ),
     usdcBalance: 1250.0,
     tokenBalances: {
       [tokenApx.id]: 1840.5,
       [tokenApxAmoy.id]: 500,
     },
-    gasSponsoredUsd: 0.084,
+    feesSponsoredUsd: 0.084,
+    energyDelegatedUnits: 0,
     createdAt: '2026-12-10T11:20:00.000Z',
   };
 
-  const demoWallet2: SmartWalletAccount = {
+  const demoWalletTron: SmartWalletAccount = {
     id: 'wal_player_02',
-    tenantId: tenantArcade.id,
-    chainId: 8453,
+    tenantId: tenantTronArcade.id,
+    chainId: 728126428,
+    vmType: 'TRON',
     email: 'maya.lin@novaplay.gg',
     authMethod: 'google',
-    ownerEoa: '0x90F79bf6EB2c4f870365E785982E1f101E93b906',
-    smartAccountAddress: deterministicCreate2Address(DEFAULT_CHAINS[2].entryPoint4337, 'maya.lin@novaplay.gg:ten_novaplay', 'ERC4337Account'),
-    usdcBalance: 420.0,
+    ownerEoa: evmToTronAddress('0x90f79bf6eb2c4f870365e785982e1f101e93b906'),
+    smartAccountAddress: deterministicCreate2Address(
+      '0x33e2b9d4c5e6f708192a3b4c5d6e7f8091a2b3c4',
+      'maya.lin@novaplay.gg:ten_novaplay',
+      'TronDelegatedWallet',
+      'TRON'
+    ),
+    usdcBalance: 640.0,
     tokenBalances: {
-      [tokenNvaBase.id]: 3200,
+      [tokenNvaTron.id]: 4200,
     },
-    gasSponsoredUsd: 0.042,
+    feesSponsoredUsd: 0.036,
+    energyDelegatedUnits: 130_000,
     createdAt: '2026-12-11T16:40:00.000Z',
   };
 
@@ -372,11 +548,11 @@ function createSeedStore(): InternalStore {
     },
     {
       id: 'key_nva_prod',
-      tenantId: tenantArcade.id,
-      label: 'NovaPlay Tournament Runner',
+      tenantId: tenantTronArcade.id,
+      label: 'NovaPlay TRON & Base Runner',
       keyPrefix: 'cr_live_nva31c8',
       keyHash: hashApiKey('cr_live_nva31c8_demo_only_rotate_in_prod'),
-      scopes: ['wallet:auth', 'token:read', 'gasless:transfer'],
+      scopes: ['wallet:auth', 'token:read', 'gasless:swap', 'gasless:transfer'],
       lastUsedAt: '2026-12-16T18:15:00.000Z',
       createdAt: '2026-12-05T14:40:00.000Z',
       revoked: false,
@@ -389,6 +565,7 @@ function createSeedStore(): InternalStore {
       escrowIdBytes32: ethers.keccak256(ethers.toUtf8Bytes('match:9041:apexwager')),
       tenantId: tenantBetting.id,
       chainId: 137,
+      vmType: 'EVM',
       tokenId: tokenApx.id,
       tokenSymbol: 'APX',
       depositorAddress: demoWallet1.smartAccountAddress,
@@ -413,29 +590,29 @@ function createSeedStore(): InternalStore {
       type: 'ESCROW_LOCKED',
       chainId: 137,
       tenantId: tenantBetting.id,
-      summary: 'Locked 250 APX into EscrowSettlementRouter for Match #9041',
+      summary: 'Locked 250 APX via Meta-Tx Relayer for Match #9041',
       txHash: seedEscrows[0].txHash,
-      gasSponsoredUsd: 0.004,
+      feeSponsoredUsd: 0.004,
     },
     {
       id: 'evt_2',
       timestamp: '2026-12-16T17:12:00.000Z',
       type: 'GASLESS_SWAP',
-      chainId: 137,
-      tenantId: tenantBetting.id,
-      summary: 'Sponsored swap: 200 USDC → 400 APX via Uniswap V3 (Paymaster $0.004)',
-      txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:swap:200usdc')),
-      gasSponsoredUsd: 0.004,
+      chainId: 728126428,
+      tenantId: tenantTronArcade.id,
+      summary: 'TRON Energy-Sponsored Swap: 100 USDC → 500 NVA on SunSwap V3 (0 TRX paid)',
+      txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:swap:tron:nva')),
+      feeSponsoredUsd: 0.002,
     },
     {
       id: 'evt_3',
       timestamp: '2026-12-15T14:20:00.000Z',
       type: 'LP_FUNDED',
-      chainId: 8453,
-      tenantId: tenantArcade.id,
-      summary: 'Initialized NVA/USDC Uniswap V3 pool (0.05% tier) with $84,000 USDC',
-      txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:lp:NVA:8453')),
-      gasSponsoredUsd: 0,
+      chainId: 728126428,
+      tenantId: tenantTronArcade.id,
+      summary: 'Initialized NVA/USDC SunSwap V3 pool on TRON Mainnet ($95,000 USDC)',
+      txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:lp:NVA:tron')),
+      feeSponsoredUsd: 0,
     },
     {
       id: 'evt_4',
@@ -445,16 +622,16 @@ function createSeedStore(): InternalStore {
       tenantId: tenantBetting.id,
       summary: 'MultiTokenFactory deployed Apex Chip (APX) on Polygon PoS via CREATE2',
       txHash: tokenApx.txHash,
-      gasSponsoredUsd: 0,
+      feeSponsoredUsd: 0,
     },
   ];
 
   return {
     chains: DEFAULT_CHAINS,
-    tenants: [tenantBetting, tenantArcade],
+    tenants: [tenantBetting, tenantTronArcade],
     apiKeys: seedKeys,
-    tokens: [tokenApx, tokenApxAmoy, tokenNvaBase],
-    wallets: [demoWallet1, demoWallet2],
+    tokens: [tokenApx, tokenNvaTron, tokenApxAmoy],
+    wallets: [demoWallet1, demoWalletTron],
     escrows: seedEscrows,
     events: seedEvents,
     signerNonces: {
@@ -493,19 +670,52 @@ class ChainEngineStore {
     return full;
   }
 
+  private chargeSponsorTank(
+    tenant: TenantApp,
+    chain: ChainAdapter,
+    opKind: 'onboarding' | 'swap' | 'transfer' | 'escrow'
+  ): number {
+    const policy = tenant.sponsorPolicy;
+    if (!policy.enabled) return 0;
+
+    const allowed =
+      (opKind === 'onboarding' && policy.sponsorOnboarding) ||
+      (opKind === 'swap' && policy.sponsorSwaps) ||
+      (opKind === 'transfer' && policy.sponsorTransfers) ||
+      (opKind === 'escrow' && policy.sponsorEscrow);
+
+    if (!allowed) return 0;
+
+    const feeUsd = chain.avgSponsorCostUsd;
+    if (feeUsd > policy.maxTxFeeUsd) {
+      throw new Error(`Relayer fee $${feeUsd} exceeds tenant maxTxFeeUsd cap ($${policy.maxTxFeeUsd}).`);
+    }
+    if (policy.spentTodayUsd + feeUsd > policy.dailyBudgetUsd) {
+      throw new Error(`Tenant daily sponsor budget ($${policy.dailyBudgetUsd}) exhausted.`);
+    }
+    if (policy.tankBalanceUsd < feeUsd) {
+      throw new Error(`Tenant Sponsor Vault Tank is empty. Fund the Sponsor Tank in Tenants & Branding.`);
+    }
+
+    policy.spentTodayUsd = Number((policy.spentTodayUsd + feeUsd).toFixed(4));
+    policy.tankBalanceUsd = Number((policy.tankBalanceUsd - feeUsd).toFixed(4));
+    return feeUsd;
+  }
+
   getChain(chainId: number): ChainAdapter | undefined {
     return this.store.chains.find((c) => c.chainId === chainId);
   }
 
   plugChain(input: {
     chainId: number;
+    vmType?: VMType;
     name: string;
     shortName: string;
     nativeSymbol: string;
     rpcUrl: string;
     explorerUrl: string;
     usdcAddress: string;
-    uniswapV3Factory?: string;
+    dexFactoryAddress?: string;
     role?: ChainAdapter['role'];
   }): ChainAdapter {
     if (!Number.isInteger(input.chainId) || input.chainId <= 0) {
@@ -514,46 +724,62 @@ class ChainEngineStore {
     if (this.store.chains.some((c) => c.chainId === input.chainId)) {
       throw new Error(`Chain ID ${input.chainId} is already plugged in.`);
     }
-    if (!ethers.isAddress(input.usdcAddress)) {
-      throw new Error('USDC address must be a valid EVM address.');
+
+    const vmType: VMType = input.vmType === 'TRON' ? 'TRON' : 'EVM';
+    if (!isValidChainAddress(input.usdcAddress, vmType)) {
+      throw new Error(
+        vmType === 'TRON'
+          ? 'USDC address must be a valid TRON Base58Check address starting with T.'
+          : 'USDC address must be a valid EVM 0x address.'
+      );
     }
 
     const factoryAddress = deterministicCreate2Address(
       '0x000000000000000000000000000000000000dEaD',
       `factory:${input.chainId}`,
-      'MultiTokenFactory'
+      'MultiTokenFactory',
+      vmType
     );
     const escrowRouterAddress = deterministicCreate2Address(
       '0x000000000000000000000000000000000000dEaD',
       `escrow:${input.chainId}`,
-      'EscrowSettlementRouter'
+      'EscrowSettlementRouter',
+      vmType
     );
-    const paymasterAddress = deterministicCreate2Address(
+    const relayerVaultAddress = deterministicCreate2Address(
       '0x000000000000000000000000000000000000dEaD',
-      `paymaster:${input.chainId}`,
-      'ChainRailPaymaster'
+      `relayer:${input.chainId}`,
+      'SponsorRelayerVault',
+      vmType
     );
+
+    const defaultDexFactory =
+      vmType === 'TRON'
+        ? evmToTronAddress('0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3')
+        : checksum('0x1f98431c8ad98523631ae4a59f267346ea31f984');
 
     const adapter: ChainAdapter = {
       id: `${input.shortName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${input.chainId}`,
       chainId: input.chainId,
+      vmType,
       name: input.name.trim(),
       shortName: input.shortName.trim(),
-      role: input.role || 'Custom Plugin',
+      role: input.role || (vmType === 'TRON' ? 'TVM Network' : 'Custom Plugin'),
       nativeSymbol: input.nativeSymbol.trim().toUpperCase(),
+      gasModel: vmType === 'TRON' ? 'Bandwidth & Energy' : 'EIP-1559 Gas',
+      dexName: vmType === 'TRON' ? 'SunSwap V3' : 'Uniswap V3',
       rpcUrl: input.rpcUrl.trim(),
       explorerUrl: input.explorerUrl.trim(),
       factoryAddress,
       escrowRouterAddress,
-      usdcAddress: ethers.getAddress(input.usdcAddress),
-      uniswapV3Factory:
-        input.uniswapV3Factory && ethers.isAddress(input.uniswapV3Factory)
-          ? ethers.getAddress(input.uniswapV3Factory)
-          : '0x1F98431c8aD98523631AE4a59f267346ea31F984',
-      entryPoint4337: '0x0000000071727De22E5E9d8BAf0edAc6f37da032',
-      paymasterAddress,
-      avgGasSponsorUsd: 0.005,
-      blockTimeSec: 2.0,
+      usdcAddress: normalizeChainAddress(input.usdcAddress, vmType),
+      dexFactoryAddress:
+        input.dexFactoryAddress && isValidChainAddress(input.dexFactoryAddress, vmType)
+          ? normalizeChainAddress(input.dexFactoryAddress, vmType)
+          : defaultDexFactory,
+      relayerVaultAddress,
+      avgSponsorCostUsd: vmType === 'TRON' ? 0.002 : 0.005,
+      blockTimeSec: vmType === 'TRON' ? 3.0 : 2.0,
       status: 'active',
       isPrimary: false,
     };
@@ -563,9 +789,9 @@ class ChainEngineStore {
       type: 'CHAIN_PLUGGED',
       chainId: adapter.chainId,
       tenantId: 'platform',
-      summary: `Plugged ${adapter.name} (Chain ID ${adapter.chainId}) into multi-chain adapter registry`,
+      summary: `Plugged ${adapter.name} (${vmType} · Chain ID ${adapter.chainId}) into adapter registry`,
       txHash: deterministicTxHash(`plug:${adapter.chainId}`),
-      gasSponsoredUsd: 0,
+      feeSponsoredUsd: 0,
     });
     return adapter;
   }
@@ -580,7 +806,7 @@ class ChainEngineStore {
       tenantId: 'platform',
       summary: `Set ${chain.name} adapter status to ${status}`,
       txHash: deterministicTxHash(`chain-status:${chainId}:${status}`),
-      gasSponsoredUsd: 0,
+      feeSponsoredUsd: 0,
     });
     return chain;
   }
@@ -608,6 +834,10 @@ class ChainEngineStore {
         ? `${words[0][0]}${words[1][0]}`.toUpperCase()
         : cleanName.slice(0, 2).toUpperCase();
 
+    const defaultChain = this.getChain(input.defaultChainId || 137);
+    const mode =
+      defaultChain?.vmType === 'TRON' ? 'tron-energy-delegation' : 'hybrid-relayer';
+
     const tenant: TenantApp = {
       id,
       name: cleanName,
@@ -618,11 +848,13 @@ class ChainEngineStore {
       allowedOrigins: input.allowedOrigins.filter(Boolean),
       assignedTokenId: null,
       defaultChainId: input.defaultChainId || 137,
-      paymasterPolicy: {
+      sponsorPolicy: {
         enabled: true,
+        mode,
+        tankBalanceUsd: 500,
         dailyBudgetUsd: Math.max(10, Number(input.dailyBudgetUsd) || 100),
         spentTodayUsd: 0,
-        maxUserOpGasUsd: 0.15,
+        maxTxFeeUsd: 0.15,
         sponsorOnboarding: true,
         sponsorSwaps: true,
         sponsorTransfers: true,
@@ -639,9 +871,9 @@ class ChainEngineStore {
       type: 'ADMIN_ACTION',
       chainId: tenant.defaultChainId,
       tenantId: tenant.id,
-      summary: `Provisioned tenant "${tenant.name}" with Paymaster policy ($${tenant.paymasterPolicy.dailyBudgetUsd}/day)`,
+      summary: `Provisioned tenant "${tenant.name}" with Custom Fee Sponsor Tank ($500.00)`,
       txHash: deterministicTxHash(`tenant:${tenant.id}`),
-      gasSponsoredUsd: 0,
+      feeSponsoredUsd: 0,
     });
     return tenant;
   }
@@ -649,7 +881,7 @@ class ChainEngineStore {
   updateTenant(
     tenantId: string,
     patch: Partial<Pick<TenantApp, 'name' | 'primaryColor' | 'allowedOrigins' | 'assignedTokenId' | 'defaultChainId' | 'webhookUrl'>> & {
-      paymasterPolicy?: Partial<TenantApp['paymasterPolicy']>;
+      sponsorPolicy?: Partial<TenantApp['sponsorPolicy']>;
     }
   ): TenantApp {
     const tenant = this.store.tenants.find((t) => t.id === tenantId);
@@ -667,17 +899,35 @@ class ChainEngineStore {
     if (patch.assignedTokenId !== undefined) tenant.assignedTokenId = patch.assignedTokenId;
     if (patch.defaultChainId !== undefined) tenant.defaultChainId = patch.defaultChainId;
     if (patch.webhookUrl !== undefined) tenant.webhookUrl = patch.webhookUrl.trim();
-    if (patch.paymasterPolicy) {
-      tenant.paymasterPolicy = { ...tenant.paymasterPolicy, ...patch.paymasterPolicy };
+    if (patch.sponsorPolicy) {
+      tenant.sponsorPolicy = { ...tenant.sponsorPolicy, ...patch.sponsorPolicy };
     }
 
     this.pushEvent({
       type: 'ADMIN_ACTION',
       chainId: tenant.defaultChainId,
       tenantId: tenant.id,
-      summary: `Updated branding & Paymaster controls for ${tenant.name}`,
+      summary: `Updated branding & Custom Relayer Sponsor rules for ${tenant.name}`,
       txHash: deterministicTxHash(`update-tenant:${tenant.id}`),
-      gasSponsoredUsd: 0,
+      feeSponsoredUsd: 0,
+    });
+    return tenant;
+  }
+
+  fundSponsorTank(tenantId: string, amountUsd: number): TenantApp {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const amt = Number(amountUsd);
+    if (!Number.isFinite(amt) || amt <= 0) throw new Error('Deposit amount must be positive.');
+
+    tenant.sponsorPolicy.tankBalanceUsd = Number((tenant.sponsorPolicy.tankBalanceUsd + amt).toFixed(2));
+    this.pushEvent({
+      type: 'SPONSOR_FUNDED',
+      chainId: tenant.defaultChainId,
+      tenantId: tenant.id,
+      summary: `Funded ${tenant.name} Sponsor Relayer Tank (+$${amt.toFixed(2)} USD)`,
+      txHash: deterministicTxHash(`fund-tank:${tenant.id}:${amt}`),
+      feeSponsoredUsd: 0,
     });
     return tenant;
   }
@@ -709,7 +959,7 @@ class ChainEngineStore {
       tenantId,
       summary: `Issued API key ${prefix}... for ${tenant.name}`,
       txHash: deterministicTxHash(`apikey:${stored.id}`),
-      gasSponsoredUsd: 0,
+      feeSponsoredUsd: 0,
     });
 
     const { keyHash: _omit, ...record } = stored;
@@ -754,23 +1004,33 @@ class ChainEngineStore {
     }
 
     const symbol = input.symbol.trim().toUpperCase();
+    const factoryHex =
+      chain.vmType === 'TRON'
+        ? tronToEvmHex(chain.factoryAddress) || '0x000000000000000000000000000000000000dEaD'
+        : chain.factoryAddress;
+
     const contractAddress =
-      input.contractAddress && ethers.isAddress(input.contractAddress)
-        ? ethers.getAddress(input.contractAddress)
+      input.contractAddress && isValidChainAddress(input.contractAddress, chain.vmType)
+        ? normalizeChainAddress(input.contractAddress, chain.vmType)
         : deterministicCreate2Address(
-            chain.factoryAddress,
+            factoryHex,
             `${tenant.id}:${symbol}:${chain.chainId}:${Date.now()}`,
-            `ChainRailERC20:${symbol}`
+            `${chain.vmType === 'TRON' ? 'ChainRailTRC20' : 'ChainRailERC20'}:${symbol}`,
+            chain.vmType
           );
 
-    const txHash = input.txHash && /^0x[0-9a-fA-F]{64}$/.test(input.txHash)
-      ? input.txHash
-      : deterministicTxHash(`deploy:${symbol}:${chain.chainId}`);
+    const txHash =
+      input.txHash && /^0x[0-9a-fA-F]{64}$/.test(input.txHash)
+        ? input.txHash
+        : deterministicTxHash(`deploy:${symbol}:${chain.chainId}`);
 
+    const tokenStandard = chain.vmType === 'TRON' ? 'TRC-20' : 'ERC-20';
     const token: DeployedToken = {
       id: `tok_${symbol.toLowerCase().replace(/[^a-z0-9]/g, '')}_${crypto.randomBytes(3).toString('hex')}`,
       tenantId: tenant.id,
       chainId: chain.chainId,
+      vmType: chain.vmType,
+      tokenStandard,
       chainName: chain.name,
       name: input.name.trim(),
       symbol,
@@ -780,22 +1040,22 @@ class ChainEngineStore {
       circulatingSupply: initialSupply,
       contractAddress,
       deployerAddress:
-        input.deployerAddress && ethers.isAddress(input.deployerAddress)
-          ? ethers.getAddress(input.deployerAddress)
+        input.deployerAddress && isValidChainAddress(input.deployerAddress, chain.vmType)
+          ? normalizeChainAddress(input.deployerAddress, chain.vmType)
           : chain.factoryAddress,
       txHash,
       paused: false,
       mintable: Boolean(input.mintable),
       liquidityPool: {
         initialized: false,
-        dex: 'Uniswap V3',
+        dex: chain.dexName,
         poolAddress: null,
         feeTierBps: 3000,
         usdcReserve: 0,
         tokenReserve: 0,
         priceUsdc: 0,
       },
-      deploymentMode: input.deploymentMode || (chain.role === 'Testnet' ? 'live-testnet' : 'sandbox-evm'),
+      deploymentMode: input.deploymentMode || (chain.role === 'Testnet' ? 'live-testnet' : 'sandbox-vm'),
       createdAt: new Date().toISOString(),
     };
 
@@ -808,9 +1068,9 @@ class ChainEngineStore {
       type: 'TOKEN_DEPLOYED',
       chainId: chain.chainId,
       tenantId: tenant.id,
-      summary: `Deployed ${token.name} (${token.symbol}) on ${chain.name} · ${initialSupply.toLocaleString()} supply`,
+      summary: `Deployed ${tokenStandard} ${token.name} (${token.symbol}) on ${chain.name} · ${initialSupply.toLocaleString()} supply`,
       txHash,
-      gasSponsoredUsd: 0,
+      feeSponsoredUsd: 0,
     });
 
     return token;
@@ -828,6 +1088,7 @@ class ChainEngineStore {
     const token = this.store.tokens.find((t) => t.id === tokenId);
     if (!token) throw new Error('Token not found.');
     const chain = this.getChain(token.chainId);
+    const vmType = token.vmType;
 
     if (action.type === 'pause') {
       token.paused = true;
@@ -837,7 +1098,7 @@ class ChainEngineStore {
         tenantId: token.tenantId,
         summary: `Paused transfers on ${token.symbol} (${token.chainName})`,
         txHash: deterministicTxHash(`pause:${token.id}`),
-        gasSponsoredUsd: 0,
+        feeSponsoredUsd: 0,
       });
     } else if (action.type === 'unpause') {
       token.paused = false;
@@ -847,7 +1108,7 @@ class ChainEngineStore {
         tenantId: token.tenantId,
         summary: `Resumed transfers on ${token.symbol} (${token.chainName})`,
         txHash: deterministicTxHash(`unpause:${token.id}`),
-        gasSponsoredUsd: 0,
+        feeSponsoredUsd: 0,
       });
     } else if (action.type === 'mint') {
       if (!token.mintable) throw new Error(`${token.symbol} has fixed supply and minting is disabled.`);
@@ -863,7 +1124,7 @@ class ChainEngineStore {
         tenantId: token.tenantId,
         summary: `Minted ${amt.toLocaleString()} ${token.symbol} on ${token.chainName}`,
         txHash: deterministicTxHash(`mint:${token.id}:${amt}`),
-        gasSponsoredUsd: 0,
+        feeSponsoredUsd: 0,
       });
     } else if (action.type === 'burn') {
       const amt = Number(action.amount);
@@ -877,7 +1138,7 @@ class ChainEngineStore {
         tenantId: token.tenantId,
         summary: `Burned ${amt.toLocaleString()} ${token.symbol} from treasury`,
         txHash: deterministicTxHash(`burn:${token.id}:${amt}`),
-        gasSponsoredUsd: 0,
+        feeSponsoredUsd: 0,
       });
     } else if (action.type === 'init-pool') {
       const usdc = Number(action.usdcReserve);
@@ -885,14 +1146,21 @@ class ChainEngineStore {
       if (!Number.isFinite(usdc) || usdc <= 0 || !Number.isFinite(tokAmt) || tokAmt <= 0) {
         throw new Error('Pool reserves must be positive numbers.');
       }
+      const dexFactoryHex =
+        vmType === 'TRON'
+          ? tronToEvmHex(chain?.dexFactoryAddress || '') || '0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3'
+          : chain?.dexFactoryAddress || '0x1F98431c8aD98523631AE4a59f267346ea31F984';
+
       const poolAddress = deterministicCreate2Address(
-        chain?.uniswapV3Factory || '0x1F98431c8aD98523631AE4a59f267346ea31F984',
+        dexFactoryHex,
         `${token.contractAddress}:USDC:${action.feeTierBps}`,
-        'UniV3Pool'
+        vmType === 'TRON' ? 'SunSwapPool' : 'UniV3Pool',
+        vmType
       );
+
       token.liquidityPool = {
         initialized: true,
-        dex: 'Uniswap V3',
+        dex: chain?.dexName || (vmType === 'TRON' ? 'SunSwap V3' : 'Uniswap V3'),
         poolAddress,
         feeTierBps: action.feeTierBps,
         usdcReserve: (token.liquidityPool.initialized ? token.liquidityPool.usdcReserve : 0) + usdc,
@@ -903,9 +1171,9 @@ class ChainEngineStore {
         type: 'LP_FUNDED',
         chainId: token.chainId,
         tenantId: token.tenantId,
-        summary: `Funded ${token.symbol}/USDC Uniswap V3 pool (+$${usdc.toLocaleString()} USDC / +${tokAmt.toLocaleString()} ${token.symbol})`,
+        summary: `Funded ${token.symbol}/USDC ${token.liquidityPool.dex} pool (+$${usdc.toLocaleString()} USDC / +${tokAmt.toLocaleString()} ${token.symbol})`,
         txHash: deterministicTxHash(`lp:${token.id}:${usdc}`),
-        gasSponsoredUsd: 0,
+        feeSponsoredUsd: 0,
       });
     }
 
@@ -927,46 +1195,54 @@ class ChainEngineStore {
       throw new Error('Valid email is required for wallet authentication.');
     }
 
+    const assignedToken = this.store.tokens.find((t) => t.id === tenant.assignedTokenId);
+    const targetChainId = input.chainId || assignedToken?.chainId || tenant.defaultChainId;
+    const chain = this.getChain(targetChainId) || this.store.chains[0];
+
     const existing = this.store.wallets.find(
-      (w) => w.tenantId === tenant.id && w.email === cleanEmail
+      (w) => w.tenantId === tenant.id && w.email === cleanEmail && w.chainId === chain.chainId
     );
     if (existing) return existing;
 
-    const targetChainId = input.chainId || tenant.defaultChainId;
-    const chain = this.getChain(targetChainId) || this.store.chains[0];
-
-    const ownerEoa =
+    const rawOwnerHex =
       input.ownerEoa && ethers.isAddress(input.ownerEoa)
-        ? ethers.getAddress(input.ownerEoa)
+        ? checksum(input.ownerEoa)
         : ethers.Wallet.createRandom().address;
 
+    const ownerAddress = chain.vmType === 'TRON' ? evmToTronAddress(rawOwnerHex) : rawOwnerHex;
+    const relayerHex =
+      chain.vmType === 'TRON'
+        ? tronToEvmHex(chain.relayerVaultAddress) || '0x33e2b9d4c5e6f708192a3b4c5d6e7f8091a2b3c4'
+        : chain.relayerVaultAddress;
+
     const smartAccountAddress = deterministicCreate2Address(
-      chain.entryPoint4337,
-      `${cleanEmail}:${tenant.id}`,
-      `ERC4337Account:${ownerEoa}`
+      relayerHex,
+      `${cleanEmail}:${tenant.id}:${chain.chainId}`,
+      `${chain.vmType === 'TRON' ? 'TronDelegatedWallet' : 'ChainRailRelayerAccount'}:${rawOwnerHex}`,
+      chain.vmType
     );
 
-    const sponsoredGas = tenant.paymasterPolicy.enabled && tenant.paymasterPolicy.sponsorOnboarding ? chain.avgGasSponsorUsd : 0;
-    if (sponsoredGas > 0) {
-      tenant.paymasterPolicy.spentTodayUsd = Number((tenant.paymasterPolicy.spentTodayUsd + sponsoredGas).toFixed(4));
-    }
+    const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'onboarding');
+    const energyDelegatedUnits = chain.vmType === 'TRON' && feeSponsoredUsd > 0 ? 65_000 : 0;
 
     const tokenBalances: Record<string, number> = {};
     if (tenant.assignedTokenId) {
-      tokenBalances[tenant.assignedTokenId] = 100; // Welcome starter credit for sandbox UX
+      tokenBalances[tenant.assignedTokenId] = 100;
     }
 
     const wallet: SmartWalletAccount = {
       id: `wal_${crypto.randomBytes(4).toString('hex')}`,
       tenantId: tenant.id,
       chainId: chain.chainId,
+      vmType: chain.vmType,
       email: cleanEmail,
       authMethod: input.authMethod || 'email',
-      ownerEoa,
+      ownerEoa: ownerAddress,
       smartAccountAddress,
       usdcBalance: 500,
       tokenBalances,
-      gasSponsoredUsd: sponsoredGas,
+      feesSponsoredUsd: feeSponsoredUsd,
+      energyDelegatedUnits,
       createdAt: new Date().toISOString(),
     };
 
@@ -975,9 +1251,9 @@ class ChainEngineStore {
       type: 'WALLET_CREATED',
       chainId: chain.chainId,
       tenantId: tenant.id,
-      summary: `Deployed non-custodial ERC-4337 Smart Wallet for ${cleanEmail} (${smartAccountAddress.slice(0, 8)}...)`,
+      summary: `Provisioned non-custodial ${chain.vmType} wallet for ${cleanEmail} (${smartAccountAddress.slice(0, 8)}...)`,
       txHash: deterministicTxHash(`wallet:${wallet.id}`),
-      gasSponsoredUsd: sponsoredGas,
+      feeSponsoredUsd,
     });
 
     return wallet;
@@ -987,23 +1263,31 @@ class ChainEngineStore {
     walletId: string;
     tokenId: string;
     usdcAmount: number;
-  }): { wallet: SmartWalletAccount; tokenOut: number; gasSponsoredUsd: number; txHash: string } {
+  }): {
+    wallet: SmartWalletAccount;
+    tokenOut: number;
+    feeSponsoredUsd: number;
+    sponsorMechanism: string;
+    txHash: string;
+  } {
     const wallet = this.store.wallets.find((w) => w.id === input.walletId);
-    if (!wallet) throw new Error('Smart wallet not found.');
+    if (!wallet) throw new Error('Wallet not found.');
     const tenant = this.store.tenants.find((t) => t.id === wallet.tenantId);
     if (!tenant) throw new Error('Tenant not found.');
     const token = this.store.tokens.find((t) => t.id === input.tokenId);
     if (!token) throw new Error('Target token not found.');
     if (token.paused) throw new Error(`${token.symbol} transfers are currently paused by admin.`);
     if (!token.liquidityPool.initialized || token.liquidityPool.usdcReserve <= 0) {
-      throw new Error(`No active Uniswap V3 USDC liquidity pool for ${token.symbol}. Initialize LP first.`);
+      throw new Error(`No active ${token.liquidityPool.dex} USDC liquidity pool for ${token.symbol}.`);
     }
 
     const usdcIn = Number(input.usdcAmount);
     if (!Number.isFinite(usdcIn) || usdcIn <= 0) throw new Error('Swap amount must be positive.');
-    if (wallet.usdcBalance < usdcIn) throw new Error('Insufficient USDC balance in smart wallet.');
+    if (wallet.usdcBalance < usdcIn) throw new Error('Insufficient USDC balance in wallet.');
 
-    // Constant-product Uniswap V3 quote estimation with fee tier deduction
+    const chain = this.getChain(token.chainId) || this.store.chains[0];
+    const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'swap');
+
     const feeMultiplier = 1 - token.liquidityPool.feeTierBps / 1_000_000;
     const effectiveUsdc = usdcIn * feeMultiplier;
     const x = token.liquidityPool.usdcReserve;
@@ -1017,28 +1301,29 @@ class ChainEngineStore {
     token.liquidityPool.tokenReserve = Number((y - tokenOut).toFixed(2));
     token.liquidityPool.priceUsdc = Number((token.liquidityPool.usdcReserve / token.liquidityPool.tokenReserve).toFixed(6));
 
-    const chain = this.getChain(token.chainId);
-    const gasSponsoredUsd =
-      tenant.paymasterPolicy.enabled && tenant.paymasterPolicy.sponsorSwaps
-        ? chain?.avgGasSponsorUsd || 0.004
-        : 0;
-
-    if (gasSponsoredUsd > 0) {
-      wallet.gasSponsoredUsd = Number((wallet.gasSponsoredUsd + gasSponsoredUsd).toFixed(4));
-      tenant.paymasterPolicy.spentTodayUsd = Number((tenant.paymasterPolicy.spentTodayUsd + gasSponsoredUsd).toFixed(4));
+    if (feeSponsoredUsd > 0) {
+      wallet.feesSponsoredUsd = Number((wallet.feesSponsoredUsd + feeSponsoredUsd).toFixed(4));
+      if (chain.vmType === 'TRON') {
+        wallet.energyDelegatedUnits += 65_000;
+      }
     }
+
+    const sponsorMechanism =
+      chain.vmType === 'TRON'
+        ? 'TRON Energy & Bandwidth Delegation (0 TRX paid)'
+        : 'Custom EIP-2771 Meta-Tx Relayer Vault (0 POL/ETH paid)';
 
     const txHash = deterministicTxHash(`swap:${wallet.id}:${token.id}:${usdcIn}`);
     this.pushEvent({
       type: 'GASLESS_SWAP',
       chainId: token.chainId,
       tenantId: tenant.id,
-      summary: `Gasless Swap: ${usdcIn} USDC → ${tokenOut} ${token.symbol} for ${wallet.email}`,
+      summary: `Fee-Sponsored Swap: ${usdcIn} USDC → ${tokenOut} ${token.symbol} on ${token.liquidityPool.dex}`,
       txHash,
-      gasSponsoredUsd,
+      feeSponsoredUsd,
     });
 
-    return { wallet, tokenOut, gasSponsoredUsd, txHash };
+    return { wallet, tokenOut, feeSponsoredUsd, sponsorMechanism, txHash };
   }
 
   gaslessTransfer(input: {
@@ -1046,20 +1331,29 @@ class ChainEngineStore {
     tokenId: string;
     toAddress: string;
     amount: number;
-  }): { wallet: SmartWalletAccount; txHash: string; gasSponsoredUsd: number } {
+  }): { wallet: SmartWalletAccount; txHash: string; feeSponsoredUsd: number; sponsorMechanism: string } {
     const wallet = this.store.wallets.find((w) => w.id === input.walletId);
-    if (!wallet) throw new Error('Smart wallet not found.');
+    if (!wallet) throw new Error('Wallet not found.');
     const tenant = this.store.tenants.find((t) => t.id === wallet.tenantId);
     if (!tenant) throw new Error('Tenant not found.');
     const token = this.store.tokens.find((t) => t.id === input.tokenId);
     if (!token) throw new Error('Token not found.');
     if (token.paused) throw new Error(`${token.symbol} is currently paused.`);
-    if (!ethers.isAddress(input.toAddress)) throw new Error('Recipient must be a valid EVM address.');
+    if (!isValidChainAddress(input.toAddress, token.vmType)) {
+      throw new Error(
+        token.vmType === 'TRON'
+          ? 'Recipient must be a valid TRON Base58Check address starting with T.'
+          : 'Recipient must be a valid EVM 0x address.'
+      );
+    }
 
     const amount = Number(input.amount);
     if (!Number.isFinite(amount) || amount <= 0) throw new Error('Transfer amount must be positive.');
     const currentBal = wallet.tokenBalances[token.id] || 0;
     if (currentBal < amount) throw new Error(`Insufficient ${token.symbol} balance.`);
+
+    const chain = this.getChain(token.chainId) || this.store.chains[0];
+    const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'transfer');
 
     wallet.tokenBalances[token.id] = Number((currentBal - amount).toFixed(4));
     const recipientWallet = this.store.wallets.find(
@@ -1069,28 +1363,29 @@ class ChainEngineStore {
       recipientWallet.tokenBalances[token.id] = Number(((recipientWallet.tokenBalances[token.id] || 0) + amount).toFixed(4));
     }
 
-    const chain = this.getChain(token.chainId);
-    const gasSponsoredUsd =
-      tenant.paymasterPolicy.enabled && tenant.paymasterPolicy.sponsorTransfers
-        ? chain?.avgGasSponsorUsd || 0.004
-        : 0;
-
-    if (gasSponsoredUsd > 0) {
-      wallet.gasSponsoredUsd = Number((wallet.gasSponsoredUsd + gasSponsoredUsd).toFixed(4));
-      tenant.paymasterPolicy.spentTodayUsd = Number((tenant.paymasterPolicy.spentTodayUsd + gasSponsoredUsd).toFixed(4));
+    if (feeSponsoredUsd > 0) {
+      wallet.feesSponsoredUsd = Number((wallet.feesSponsoredUsd + feeSponsoredUsd).toFixed(4));
+      if (chain.vmType === 'TRON') {
+        wallet.energyDelegatedUnits += 32_000;
+      }
     }
+
+    const sponsorMechanism =
+      chain.vmType === 'TRON'
+        ? 'TRON Energy & Bandwidth Delegation'
+        : 'Custom EIP-2771 Meta-Tx Relayer';
 
     const txHash = deterministicTxHash(`transfer:${wallet.id}:${input.toAddress}:${amount}`);
     this.pushEvent({
       type: 'GASLESS_TRANSFER',
       chainId: token.chainId,
       tenantId: tenant.id,
-      summary: `Gasless Transfer: ${amount} ${token.symbol} → ${input.toAddress.slice(0, 8)}...`,
+      summary: `Fee-Sponsored Transfer: ${amount} ${token.symbol} → ${input.toAddress.slice(0, 8)}...`,
       txHash,
-      gasSponsoredUsd,
+      feeSponsoredUsd,
     });
 
-    return { wallet, txHash, gasSponsoredUsd };
+    return { wallet, txHash, feeSponsoredUsd, sponsorMechanism };
   }
 
   lockEscrow(input: {
@@ -1105,10 +1400,19 @@ class ChainEngineStore {
     const token = this.store.tokens.find((t) => t.id === input.tokenId);
     if (!token) throw new Error('Token not found.');
     if (token.paused) throw new Error(`${token.symbol} is paused.`);
-    if (!ethers.isAddress(input.depositorAddress)) throw new Error('Invalid depositor EVM address.');
+    if (!isValidChainAddress(input.depositorAddress, token.vmType)) {
+      throw new Error(
+        token.vmType === 'TRON'
+          ? 'Invalid TRON depositor address (must start with T).'
+          : 'Invalid depositor EVM address.'
+      );
+    }
 
     const amount = Number(input.amount);
     if (!Number.isFinite(amount) || amount <= 0) throw new Error('Lock amount must be positive.');
+
+    const chain = this.getChain(token.chainId) || this.store.chains[0];
+    const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'escrow');
 
     const wallet = this.store.wallets.find(
       (w) => w.smartAccountAddress.toLowerCase() === input.depositorAddress.toLowerCase()
@@ -1130,9 +1434,10 @@ class ChainEngineStore {
       escrowIdBytes32,
       tenantId: tenant.id,
       chainId: token.chainId,
+      vmType: token.vmType,
       tokenId: token.id,
       tokenSymbol: token.symbol,
-      depositorAddress: ethers.getAddress(input.depositorAddress),
+      depositorAddress: normalizeChainAddress(input.depositorAddress, token.vmType),
       recipientAddress: null,
       amount,
       payoutAmount: null,
@@ -1153,7 +1458,7 @@ class ChainEngineStore {
       tenantId: tenant.id,
       summary: `Locked ${amount} ${token.symbol} in Escrow (${escrowIdStr})`,
       txHash,
-      gasSponsoredUsd: 0.004,
+      feeSponsoredUsd,
     });
 
     return record;
@@ -1167,7 +1472,13 @@ class ChainEngineStore {
     const escrow = this.store.escrows.find((e) => e.id === input.escrowId || e.escrowIdBytes32 === input.escrowId);
     if (!escrow) throw new Error('Escrow position not found.');
     if (escrow.status !== 'LOCKED') throw new Error(`Escrow is already ${escrow.status}.`);
-    if (!ethers.isAddress(input.recipientAddress)) throw new Error('Invalid recipient EVM address.');
+    if (!isValidChainAddress(input.recipientAddress, escrow.vmType)) {
+      throw new Error(
+        escrow.vmType === 'TRON'
+          ? 'Invalid TRON recipient address (must start with T).'
+          : 'Invalid recipient EVM address.'
+      );
+    }
 
     const payoutAmount = Number(input.payoutAmount);
     if (!Number.isFinite(payoutAmount) || payoutAmount <= 0 || payoutAmount > escrow.amount) {
@@ -1176,16 +1487,32 @@ class ChainEngineStore {
 
     const token = this.store.tokens.find((t) => t.id === escrow.tokenId);
     const chain = this.getChain(escrow.chainId);
-    if (!token || !chain) throw new Error('Associated token or chain not found.');
+    const tenant = this.store.tenants.find((t) => t.id === escrow.tenantId);
+    if (!token || !chain || !tenant) throw new Error('Associated token, chain, or tenant not found.');
 
-    const recipient = ethers.getAddress(input.recipientAddress);
+    const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'escrow');
+
+    const recipientDisplay = normalizeChainAddress(input.recipientAddress, escrow.vmType);
+    const recipientEvmHex =
+      escrow.vmType === 'TRON'
+        ? tronToEvmHex(recipientDisplay) || checksum('0x0000000000000000000000000000000000000001')
+        : recipientDisplay;
+    const tokenEvmHex =
+      escrow.vmType === 'TRON'
+        ? tronToEvmHex(token.contractAddress) || checksum('0x0000000000000000000000000000000000000001')
+        : token.contractAddress;
+    const routerEvmHex =
+      escrow.vmType === 'TRON'
+        ? tronToEvmHex(chain.escrowRouterAddress) || checksum('0x0000000000000000000000000000000000000001')
+        : chain.escrowRouterAddress;
+
     const scaledPayout = ethers.parseUnits(payoutAmount.toString(), token.decimals);
 
     const domain = {
-      name: 'ChainRailEscrowRouter',
+      name: escrow.vmType === 'TRON' ? 'ChainRailTronEscrow' : 'ChainRailEscrowRouter',
       version: '1',
       chainId: chain.chainId,
-      verifyingContract: chain.escrowRouterAddress,
+      verifyingContract: routerEvmHex,
     };
 
     const types = {
@@ -1201,8 +1528,8 @@ class ChainEngineStore {
 
     const value = {
       escrowId: escrow.escrowIdBytes32,
-      token: token.contractAddress,
-      recipient,
+      token: tokenEvmHex,
+      recipient: recipientEvmHex,
       amount: scaledPayout,
       nonce: BigInt(escrow.nonce),
       deadline: BigInt(escrow.deadline),
@@ -1213,18 +1540,18 @@ class ChainEngineStore {
     const eip712DigestVerified = recoveredSigner.toLowerCase() === escrowSigner.address.toLowerCase();
 
     if (!eip712DigestVerified) {
-      throw new Error('EIP-712 verification mismatch.');
+      throw new Error('Typed-data signature verification mismatch.');
     }
 
-    escrow.recipientAddress = recipient;
+    escrow.recipientAddress = recipientDisplay;
     escrow.payoutAmount = payoutAmount;
     escrow.signature = signature;
     escrow.status = 'SETTLED';
     escrow.settledAt = new Date().toISOString();
-    escrow.txHash = deterministicTxHash(`escrow-settle:${escrow.escrowIdBytes32}:${recipient}`);
+    escrow.txHash = deterministicTxHash(`escrow-settle:${escrow.escrowIdBytes32}:${recipientDisplay}`);
 
     const recipientWallet = this.store.wallets.find(
-      (w) => w.smartAccountAddress.toLowerCase() === recipient.toLowerCase()
+      (w) => w.smartAccountAddress.toLowerCase() === recipientDisplay.toLowerCase()
     );
     if (recipientWallet) {
       recipientWallet.tokenBalances[token.id] = Number(((recipientWallet.tokenBalances[token.id] || 0) + payoutAmount).toFixed(4));
@@ -1244,9 +1571,9 @@ class ChainEngineStore {
       type: 'ESCROW_SETTLED',
       chainId: chain.chainId,
       tenantId: escrow.tenantId,
-      summary: `EIP-712 Settled ${payoutAmount} ${escrow.tokenSymbol} → ${recipient.slice(0, 8)}... (${escrow.id})`,
+      summary: `${escrow.vmType === 'TRON' ? 'TIP-712' : 'EIP-712'} Settled ${payoutAmount} ${escrow.tokenSymbol} → ${recipientDisplay.slice(0, 8)}... (${escrow.id})`,
       txHash: escrow.txHash,
-      gasSponsoredUsd: 0.004,
+      feeSponsoredUsd,
     });
 
     return { escrow, eip712DigestVerified, recoveredSigner };
@@ -1262,12 +1589,14 @@ class ChainEngineStore {
     const assignedToken = this.store.tokens.find((t) => t.id === tenant.assignedTokenId);
     return {
       tenantId: tenant.id,
+      vmType: wallet.vmType,
       smartAccountAddress: wallet.smartAccountAddress,
       chainId: wallet.chainId,
       usdcBalance: wallet.usdcBalance,
       token: assignedToken
         ? {
             id: assignedToken.id,
+            standard: assignedToken.tokenStandard,
             symbol: assignedToken.symbol,
             contractAddress: assignedToken.contractAddress,
             balance: wallet.tokenBalances[assignedToken.id] || 0,

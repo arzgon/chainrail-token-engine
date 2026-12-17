@@ -1,41 +1,28 @@
-# ChainRail — Multi-Chain Token, Non-Custodial Wallet & Gasless Swap Engine
+# ChainRail — Multi-Chain Token, Custom Relayer & Non-Custodial Wallet Engine
 
-ChainRail is a standalone, white-label Web3 token and wallet infrastructure platform anchored on **Polygon PoS / Polygon Amoy** with a **pluggable EVM adapter architecture** (`IChainAdapter`) allowing **Base**, **Arbitrum**, **Optimism**, and custom rollups/AppChains to be plugged in dynamically.
+ChainRail is a standalone, white-label Web3 token and wallet infrastructure platform anchored on **Polygon PoS** and **TRON**, with a **pluggable multi-chain adapter architecture** supporting both **EVM** (Polygon, Base, Arbitrum, Optimism) and **TRON TVM** (TRON Mainnet, Nile, Shasta).
 
 ## Core Capabilities
 
-1. **Solidity Smart Contracts (`/contracts`)**
-   - `MultiTokenFactory.sol`: Deterministic `CREATE2` ERC-20 factory deploying standard Uniswap V3 & ERC-4337 compatible tokens across chains.
-   - `ChainRailERC20.sol`: OpenZeppelin v5 ERC-20 with `ERC20Permit` (EIP-2612), `ERC20Burnable`, `Pausable`, and `AccessControl` (fixed cap or controlled mint).
-   - `EscrowSettlementRouter.sol`: Non-custodial token escrow vault verifying backend **EIP-712** typed-data signatures (`ECDSA.recover`) with nonce replay protection and expiry refunds.
-   - `IChainAdapter.sol`: Cross-chain registry interface for plugging new EVM chains.
+1. **Custom Fee Sponsor & Meta-Tx Relayer (No External Paymaster Dependency)**
+   - **EVM (`SponsorRelayerVault.sol`)**: In-house EIP-2771 / EIP-712 Meta-Transaction Relayer & Tenant Gas Tank. End-users sign zero-gas `ForwardRequest` payloads off-chain; your relayer executes them and charges the tenant's Sponsor Tank.
+   - **TRON (`TronTRC20AndSponsor.sol`)**: TRON Bandwidth & Energy delegation + TRC-20 factory so TRON users pay `0 TRX` during onboarding, SunSwap swaps, and transfers.
 
-2. **White-Label Admin Control Plane**
-   - **Pluggable Chain Registry**: Manage Polygon PoS, Polygon Amoy, Base, Base Sepolia, Arbitrum, or plug new EVM chains dynamically.
-   - **Token Factory & LP Helper**: Deploy tokens (via Sandbox Engine or connected browser EVM signer), mint/burn/pause supply, and initialize/calculate Uniswap V3 USDC liquidity pools.
-   - **Tenant Isolation & Branding**: Configure per-tenant primary colors, monograms, allowed CORS origins, webhook URLs, and **token-locked** wallet UI assignments.
-   - **Paymaster Policy Controls**: Configure daily USD gas budgets, max UserOp gas limits, and operation-level sponsorship toggles.
+2. **Two-Portal Architecture**
+   - **Admin Console (`/`):** Protected by `ADMIN_PASSCODE` env var or an inline first-run **Admin Bootstrap** claim (`scrypt`-hashed on the server with in-memory Bearer sessions). Includes Pluggable Chain Adapters, ERC-20 & TRC-20 Token Factory, Uniswap V3 / SunSwap V3 LP Helper, Tenant Branding & Sponsor Tank Top-Up, Escrow Bench, Contracts Inspector, and Admin Playbook.
+   - **Standalone End-User Web Wallet (`/?portal=wallet&tenant=ten_apexwager`):** A clean, public-facing non-custodial wallet web app for your players/customers with client-side key backup, zero-fee USDC swaps, and token-locked balances.
 
-3. **Embeddable Non-Custodial Wallet & Gasless Swap Widget**
-   - Client-side ECDSA owner key generation + counterfactual ERC-4337 Smart Account derivation.
-   - Token-locked UI displaying only the tenant's custom token and USDC funding balance.
-   - In-wallet gasless USDC-to-Token swap via Uniswap V3 constant-product routing with `$0.00` native gas paid by the end user.
+3. **Smart Contracts (`/contracts`)**
+   - `MultiTokenFactory.sol` & `ChainRailERC20.sol`
+   - `SponsorRelayerVault.sol` (Custom EIP-2771 Meta-Tx Relayer)
+   - `TronTRC20AndSponsor.sol` (TRON TVM TRC-20 Factory & Sponsor)
+   - `EscrowSettlementRouter.sol` (EIP-712 / TIP-712 Verified Escrow Payouts)
+   - `IChainAdapter.sol`
 
-4. **REST API (`/api/v1/*`)**
-   - `GET /api/v1/health`, `GET /api/v1/state`
-   - `GET / POST /api/v1/chains`, `PATCH /api/v1/chains/:chainId/status`
-   - `GET / POST /api/v1/tenants`, `PATCH /api/v1/tenants/:tenantId`
-   - `POST /api/v1/tenants/:tenantId/api-keys`, `DELETE /api/v1/api-keys/:keyId`
-   - `GET /api/v1/tokens`, `POST /api/v1/tokens/deploy`, `POST /api/v1/tokens/:tokenId/action`
-   - `POST /api/v1/wallet/auth`, `GET /api/v1/wallet/balance`, `POST /api/v1/wallet/gasless-swap`, `POST /api/v1/wallet/gasless-transfer`
-   - `GET /api/v1/escrows`, `POST /api/v1/escrows/lock`, `POST /api/v1/escrows/settle`
+## Environment Variables
 
-## Quick Start
-
-```bash
-npm install
-cp .env.example .env
-npm run dev
-```
-
-The server listens on `http://localhost:3000`.
+See `.env.example`:
+- `ADMIN_PASSCODE`: Admin Console passcode (optional; if unset, claim one via the first-run Admin Bootstrap form).
+- `ESCROW_SIGNER_KEY`: Optional hex private key for server-side EIP-712 / TIP-712 settlement signatures.
+- `RELAYER_PRIVATE_KEY`: Optional EVM hot-wallet key for live meta-transaction relaying.
+- `TRON_PRO_API_KEY`: Optional TronGrid API key for live TRON Mainnet / Nile RPC calls.

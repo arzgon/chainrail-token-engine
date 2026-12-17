@@ -1,7 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { chainEngine } from './server/chainEngine.ts';
 
@@ -13,15 +14,71 @@ const ALLOWED_CONTRACTS = new Set([
   'ChainRailERC20.sol',
   'MultiTokenFactory.sol',
   'EscrowSettlementRouter.sol',
+  'SponsorRelayerVault.sol',
+  'TronTRC20AndSponsor.sol',
   'IChainAdapter.sol',
 ]);
+
+// Server-side Admin Bootstrap & Session Store (held strictly in server memory; env ADMIN_PASSCODE overrides claimed hash)
+let claimedAdminHash: { salt: string; hash: string } | null = null;
+const activeAdminSessions = new Map<string, { createdAt: number; expiresAt: number }>();
+
+function hasEnvAdminPasscode(): boolean {
+  return Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+}
+
+function hashAdminPassword(password: string, saltHex?: string): { salt: string; hash: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash: derived };
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  const envPass = process.env.ADMIN_PASSCODE?.trim();
+  if (envPass && envPass.length > 0) {
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(envPass);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  if (!claimedAdminHash) return false;
+  const check = hashAdminPassword(candidate, claimedAdminHash.salt);
+  const a = Buffer.from(check.hash, 'hex');
+  const b = Buffer.from(claimedAdminHash.hash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function issueAdminSessionToken(): string {
+  const token = `cra_${crypto.randomBytes(32).toString('hex')}`;
+  const now = Date.now();
+  activeAdminSessions.set(token, {
+    createdAt: now,
+    expiresAt: now + 12 * 60 * 60 * 1000,
+  });
+  return token;
+}
+
+function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  const session = activeAdminSessions.get(token);
+  if (!session || session.expiresAt < Date.now()) {
+    activeAdminSessions.delete(token);
+    res.status(401).json({ error: 'Admin session expired or invalid. Please sign in again.' });
+    return;
+  }
+  next();
+}
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  // Health & Platform Snapshot
+  // Health
   app.get('/api/v1/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
@@ -31,16 +88,96 @@ async function startServer() {
     });
   });
 
-  app.get('/api/v1/state', (_req: Request, res: Response) => {
+  // Admin Auth Status, Bootstrap & Login
+  app.get('/api/v1/admin/auth-status', (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const session = token ? activeAdminSessions.get(token) : undefined;
+    const authenticated = Boolean(session && session.expiresAt >= Date.now());
+    res.json({
+      envConfigured: hasEnvAdminPasscode(),
+      bootstrapped: claimedAdminHash !== null,
+      authenticated,
+    });
+  });
+
+  app.post('/api/v1/admin/bootstrap', (req: Request, res: Response) => {
+    if (hasEnvAdminPasscode()) {
+      res.status(403).json({
+        error: 'ADMIN_PASSCODE environment secret is configured. Sign in with your configured passcode.',
+      });
+      return;
+    }
+    if (claimedAdminHash !== null) {
+      res.status(409).json({
+        error: 'Admin passcode has already been claimed. Please sign in.',
+      });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Admin passcode must be at least 6 characters.' });
+      return;
+    }
+    claimedAdminHash = hashAdminPassword(password);
+    const token = issueAdminSessionToken();
+    res.status(201).json({
+      token,
+      envConfigured: false,
+      bootstrapped: true,
+      authenticated: true,
+    });
+  });
+
+  app.post('/api/v1/admin/login', (req: Request, res: Response) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (!hasEnvAdminPasscode() && !claimedAdminHash) {
+      res.status(400).json({ error: 'No admin passcode configured yet. Claim admin access first.' });
+      return;
+    }
+    if (!password || !verifyAdminPassword(password)) {
+      res.status(401).json({ error: 'Invalid admin passcode.' });
+      return;
+    }
+    const token = issueAdminSessionToken();
+    res.json({
+      token,
+      envConfigured: hasEnvAdminPasscode(),
+      bootstrapped: claimedAdminHash !== null,
+      authenticated: true,
+    });
+  });
+
+  app.post('/api/v1/admin/logout', (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (token) activeAdminSessions.delete(token);
+    res.json({ ok: true });
+  });
+
+  // Public End-User Wallet Portal Snapshot (excludes API key metadata & admin secrets)
+  app.get('/api/v1/public/portal', (_req: Request, res: Response) => {
+    const full = chainEngine.getSnapshot();
+    res.json({
+      chains: full.chains,
+      tenants: full.tenants,
+      tokens: full.tokens,
+      wallets: full.wallets,
+      events: full.events.slice(0, 20),
+    });
+  });
+
+  // Admin Protected Snapshot
+  app.get('/api/v1/state', requireAdminAuth, (_req: Request, res: Response) => {
     res.json(chainEngine.getSnapshot());
   });
 
-  // Chain Adapters (Pluggable EVM Chains)
+  // Chain Adapters (Pluggable EVM & TRON Chains)
   app.get('/api/v1/chains', (_req: Request, res: Response) => {
     res.json({ chains: chainEngine.getSnapshot().chains });
   });
 
-  app.post('/api/v1/chains', (req: Request, res: Response) => {
+  app.post('/api/v1/chains', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const adapter = chainEngine.plugChain(req.body || {});
       res.status(201).json({ adapter, snapshot: chainEngine.getSnapshot() });
@@ -49,7 +186,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/v1/chains/:chainId/status', (req: Request, res: Response) => {
+  app.patch('/api/v1/chains/:chainId/status', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const chainId = Number(req.params.chainId);
       const status = req.body?.status;
@@ -64,12 +201,12 @@ async function startServer() {
     }
   });
 
-  // Tenants & White-Label Branding + Paymaster Policies
-  app.get('/api/v1/tenants', (_req: Request, res: Response) => {
+  // Tenants & White-Label Branding + Custom Fee Sponsor Tank
+  app.get('/api/v1/tenants', requireAdminAuth, (_req: Request, res: Response) => {
     res.json({ tenants: chainEngine.getSnapshot().tenants });
   });
 
-  app.post('/api/v1/tenants', (req: Request, res: Response) => {
+  app.post('/api/v1/tenants', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const tenant = chainEngine.createTenant(req.body || {});
       res.status(201).json({ tenant, snapshot: chainEngine.getSnapshot() });
@@ -78,7 +215,7 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/v1/tenants/:tenantId', (req: Request, res: Response) => {
+  app.patch('/api/v1/tenants/:tenantId', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const tenant = chainEngine.updateTenant(String(req.params.tenantId), req.body || {});
       res.json({ tenant, snapshot: chainEngine.getSnapshot() });
@@ -87,8 +224,17 @@ async function startServer() {
     }
   });
 
-  // API Keys
-  app.post('/api/v1/tenants/:tenantId/api-keys', (req: Request, res: Response) => {
+  app.post('/api/v1/tenants/:tenantId/fund-sponsor', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const tenant = chainEngine.fundSponsorTank(String(req.params.tenantId), Number(req.body?.amountUsd));
+      res.json({ tenant, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to fund sponsor tank.' });
+    }
+  });
+
+  // API Keys (Admin Only)
+  app.post('/api/v1/tenants/:tenantId/api-keys', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const { record, rawSecret } = chainEngine.createApiKey(
         String(req.params.tenantId),
@@ -101,7 +247,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/v1/api-keys/:keyId', (req: Request, res: Response) => {
+  app.delete('/api/v1/api-keys/:keyId', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const apiKey = chainEngine.revokeApiKey(String(req.params.keyId));
       res.json({ apiKey, snapshot: chainEngine.getSnapshot() });
@@ -115,7 +261,7 @@ async function startServer() {
     res.json({ tokens: chainEngine.getSnapshot().tokens });
   });
 
-  app.post('/api/v1/tokens/deploy', (req: Request, res: Response) => {
+  app.post('/api/v1/tokens/deploy', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const token = chainEngine.deployToken(req.body || {});
       res.status(201).json({ token, snapshot: chainEngine.getSnapshot() });
@@ -124,7 +270,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/tokens/:tokenId/action', (req: Request, res: Response) => {
+  app.post('/api/v1/tokens/:tokenId/action', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const token = chainEngine.tokenAdminAction(String(req.params.tokenId), req.body || {});
       res.json({ token, snapshot: chainEngine.getSnapshot() });
@@ -133,7 +279,7 @@ async function startServer() {
     }
   });
 
-  // Non-Custodial ERC-4337 Wallet & Gasless Engine
+  // Non-Custodial Wallet Portal & Fee-Sponsored Engine (End-User Accessible)
   app.post('/api/v1/wallet/auth', (req: Request, res: Response) => {
     try {
       const wallet = chainEngine.authenticateWallet(req.body || {});
@@ -159,7 +305,7 @@ async function startServer() {
       const result = chainEngine.gaslessSwap(req.body || {});
       res.json({ ...result, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gasless swap failed.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Fee-sponsored swap failed.' });
     }
   });
 
@@ -168,16 +314,16 @@ async function startServer() {
       const result = chainEngine.gaslessTransfer(req.body || {});
       res.json({ ...result, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gasless transfer failed.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Fee-sponsored transfer failed.' });
     }
   });
 
-  // Modular Escrow & EIP-712 Settlement Router
+  // Modular Escrow & EIP-712 / TIP-712 Settlement Router
   app.get('/api/v1/escrows', (_req: Request, res: Response) => {
     res.json({ escrows: chainEngine.getSnapshot().escrows });
   });
 
-  app.post('/api/v1/escrows/lock', (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/lock', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const escrow = chainEngine.lockEscrow(req.body || {});
       res.status(201).json({ escrow, snapshot: chainEngine.getSnapshot() });
@@ -186,7 +332,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/escrows/settle', async (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/settle', requireAdminAuth, async (req: Request, res: Response) => {
     try {
       const result = await chainEngine.settleEscrow(req.body || {});
       res.json({ ...result, snapshot: chainEngine.getSnapshot() });

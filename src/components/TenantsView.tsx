@@ -1,18 +1,22 @@
 import React, { useState } from 'react';
-import { Plus, Save, Check } from 'lucide-react';
+import { Plus, Save, Check, ExternalLink, Fuel } from 'lucide-react';
 import { api } from '../api';
-import type { PlatformSnapshot, TenantApp } from '../types';
+import type { FeeSponsorPolicy, PlatformSnapshot, TenantApp } from '../types';
 
 interface TenantsViewProps {
   snapshot: PlatformSnapshot;
   onSnapshot: (s: PlatformSnapshot) => void;
+  onOpenUserPortal: (tenantId: string) => void;
 }
 
-export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }) => {
+export const TenantsView: React.FC<TenantsViewProps> = ({
+  snapshot,
+  onSnapshot,
+  onOpenUserPortal,
+}) => {
   const [selectedId, setSelectedId] = useState(snapshot.tenants[0]?.id || '');
   const [showCreate, setShowCreate] = useState(false);
 
-  // Create form
   const [newName, setNewName] = useState('');
   const [newCategory, setNewCategory] = useState('Betting & Gaming');
   const [newColor, setNewColor] = useState('#1D4ED8');
@@ -32,26 +36,29 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
   const [editOrigins, setEditOrigins] = useState(activeTenant?.allowedOrigins.join(', ') || '');
   const [editTokenId, setEditTokenId] = useState(activeTenant?.assignedTokenId || '');
   const [editWebhook, setEditWebhook] = useState(activeTenant?.webhookUrl || '');
-  const [editPaymasterEnabled, setEditPaymasterEnabled] = useState(
-    activeTenant?.paymasterPolicy.enabled ?? true
+  const [editSponsorEnabled, setEditSponsorEnabled] = useState(
+    activeTenant?.sponsorPolicy.enabled ?? true
+  );
+  const [editSponsorMode, setEditSponsorMode] = useState<FeeSponsorPolicy['mode']>(
+    activeTenant?.sponsorPolicy.mode ?? 'hybrid-relayer'
   );
   const [editBudget, setEditBudget] = useState(
-    String(activeTenant?.paymasterPolicy.dailyBudgetUsd ?? 100)
+    String(activeTenant?.sponsorPolicy.dailyBudgetUsd ?? 100)
   );
-  const [editMaxUserOp, setEditMaxUserOp] = useState(
-    String(activeTenant?.paymasterPolicy.maxUserOpGasUsd ?? 0.15)
+  const [editMaxTxFee, setEditMaxTxFee] = useState(
+    String(activeTenant?.sponsorPolicy.maxTxFeeUsd ?? 0.15)
   );
   const [sponsorOnboarding, setSponsorOnboarding] = useState(
-    activeTenant?.paymasterPolicy.sponsorOnboarding ?? true
+    activeTenant?.sponsorPolicy.sponsorOnboarding ?? true
   );
   const [sponsorSwaps, setSponsorSwaps] = useState(
-    activeTenant?.paymasterPolicy.sponsorSwaps ?? true
+    activeTenant?.sponsorPolicy.sponsorSwaps ?? true
   );
   const [sponsorTransfers, setSponsorTransfers] = useState(
-    activeTenant?.paymasterPolicy.sponsorTransfers ?? true
+    activeTenant?.sponsorPolicy.sponsorTransfers ?? true
   );
   const [sponsorEscrow, setSponsorEscrow] = useState(
-    activeTenant?.paymasterPolicy.sponsorEscrow ?? true
+    activeTenant?.sponsorPolicy.sponsorEscrow ?? true
   );
 
   const selectTenant = (t: TenantApp) => {
@@ -61,13 +68,14 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
     setEditOrigins(t.allowedOrigins.join(', '));
     setEditTokenId(t.assignedTokenId || '');
     setEditWebhook(t.webhookUrl);
-    setEditPaymasterEnabled(t.paymasterPolicy.enabled);
-    setEditBudget(String(t.paymasterPolicy.dailyBudgetUsd));
-    setEditMaxUserOp(String(t.paymasterPolicy.maxUserOpGasUsd));
-    setSponsorOnboarding(t.paymasterPolicy.sponsorOnboarding);
-    setSponsorSwaps(t.paymasterPolicy.sponsorSwaps);
-    setSponsorTransfers(t.paymasterPolicy.sponsorTransfers);
-    setSponsorEscrow(t.paymasterPolicy.sponsorEscrow);
+    setEditSponsorEnabled(t.sponsorPolicy.enabled);
+    setEditSponsorMode(t.sponsorPolicy.mode);
+    setEditBudget(String(t.sponsorPolicy.dailyBudgetUsd));
+    setEditMaxTxFee(String(t.sponsorPolicy.maxTxFeeUsd));
+    setSponsorOnboarding(t.sponsorPolicy.sponsorOnboarding);
+    setSponsorSwaps(t.sponsorPolicy.sponsorSwaps);
+    setSponsorTransfers(t.sponsorPolicy.sponsorTransfers);
+    setSponsorEscrow(t.sponsorPolicy.sponsorEscrow);
     setStatusMsg(null);
     setError(null);
   };
@@ -111,10 +119,11 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
         allowedOrigins: editOrigins.split(',').map((s) => s.trim()).filter(Boolean),
         assignedTokenId: editTokenId || null,
         webhookUrl: editWebhook,
-        paymasterPolicy: {
-          enabled: editPaymasterEnabled,
+        sponsorPolicy: {
+          enabled: editSponsorEnabled,
+          mode: editSponsorMode,
           dailyBudgetUsd: Number(editBudget),
-          maxUserOpGasUsd: Number(editMaxUserOp),
+          maxTxFeeUsd: Number(editMaxTxFee),
           sponsorOnboarding,
           sponsorSwaps,
           sponsorTransfers,
@@ -122,9 +131,24 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
         },
       });
       onSnapshot(res.snapshot);
-      setStatusMsg('Tenant branding and Paymaster controls saved.');
+      setStatusMsg('Tenant branding and Custom Fee Sponsor Relayer rules saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save tenant.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTopUpTank = async (amountUsd: number) => {
+    if (!activeTenant) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.fundSponsorTank(activeTenant.id, amountUsd);
+      onSnapshot(res.snapshot);
+      setStatusMsg(`Deposited $${amountUsd.toFixed(2)} into ${activeTenant.name} Sponsor Tank.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to fund sponsor tank.');
     } finally {
       setBusy(false);
     }
@@ -135,11 +159,11 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            White-Label Tenants &amp; Paymaster Controls
+            White-Label Tenants &amp; Custom Relayer Sponsor Tank
           </h1>
           <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Isolate branding, allowed CORS origins, token-locked wallet assignments, and ERC-4337
-            gas sponsorship budgets per integrated app or partner game.
+            Configure custom app branding, token-locked wallet assets, and your in-house Fee Sponsor
+            Vault (EIP-2771 Meta-Tx Relayer on EVM + Energy Delegation on TRON) with zero external Paymaster lock-in.
           </p>
         </div>
         <button
@@ -205,7 +229,7 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">Daily Gas ($)</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">Daily Budget ($)</label>
                 <input
                   type="number"
                   value={newBudget}
@@ -233,7 +257,7 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
               >
                 {snapshot.chains.map((c) => (
                   <option key={c.id} value={c.chainId}>
-                    {c.name} (ID {c.chainId})
+                    {c.name} ({c.vmType})
                   </option>
                 ))}
               </select>
@@ -283,9 +307,9 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
                   </div>
                   <div className="min-w-0">
                     <div className="font-semibold text-slate-900 truncate">{t.name}</div>
-                    <div className="text-xs text-slate-500 truncate">
-                      {assigned ? `Locked: ${assigned.symbol}` : 'No token assigned'} ·{' '}
-                      ${t.paymasterPolicy.spentTodayUsd.toFixed(2)}/${t.paymasterPolicy.dailyBudgetUsd} gas
+                    <div className="text-xs text-slate-500 truncate tabular-nums">
+                      {assigned ? `${assigned.symbol} (${assigned.tokenStandard})` : 'No token'} · Tank $
+                      {t.sponsorPolicy.tankBalanceUsd.toFixed(2)}
                     </div>
                   </div>
                 </div>
@@ -300,18 +324,27 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
             onSubmit={handleSaveTenant}
             className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-6 space-y-6"
           >
-            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">{activeTenant.name} Configuration</h2>
                 <div className="text-xs font-mono text-slate-500 mt-0.5">Tenant ID: {activeTenant.id}</div>
               </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
-              >
-                <Save className="w-4 h-4" /> Save Changes
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onOpenUserPortal(activeTenant.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  Open User Wallet App <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
+                >
+                  <Save className="w-4 h-4" /> Save Changes
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -353,7 +386,7 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
                   <option value="">Unassigned (USDC only)</option>
                   {snapshot.tokens.map((tok) => (
                     <option key={tok.id} value={tok.id}>
-                      {tok.name} ({tok.symbol}) — {tok.chainName}
+                      {tok.name} ({tok.symbol} · {tok.tokenStandard}) — {tok.chainName}
                     </option>
                   ))}
                 </select>
@@ -385,28 +418,77 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
               />
             </div>
 
+            {/* Custom Fee Sponsor & Relayer Vault */}
             <div className="pt-4 border-t border-slate-200 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <h3 className="text-sm font-semibold text-slate-900">ERC-4337 Paymaster Sponsorship Policy</h3>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Custom Fee Sponsor Vault &amp; Relayer Policy
+                  </h3>
                   <p className="text-xs text-slate-500">
-                    Sponsor user gas fees in POL/ETH so players never hold native gas tokens.
+                    Replaces external Paymasters: sponsors EVM gas via SponsorRelayerVault.sol or TRON Energy/Bandwidth delegation.
                   </p>
                 </div>
-                <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer shrink-0">
                   <input
                     type="checkbox"
-                    checked={editPaymasterEnabled}
-                    onChange={(e) => setEditPaymasterEnabled(e.target.checked)}
+                    checked={editSponsorEnabled}
+                    onChange={(e) => setEditSponsorEnabled(e.target.checked)}
                     className="w-4 h-4 rounded border-slate-300 text-blue-600"
                   />
-                  Paymaster Active
+                  Sponsor Relayer Active
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Tank Balance & Top-Up */}
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <Fuel className="w-5 h-5 text-blue-600 shrink-0" />
+                  <div>
+                    <div className="text-xs text-slate-500">Sponsor Tank Reserve</div>
+                    <div className="text-lg font-semibold text-slate-900 font-mono tabular-nums">
+                      ${activeTenant.sponsorPolicy.tankBalanceUsd.toFixed(2)} USD
+                      <span className="text-xs font-normal text-slate-500 ml-2">
+                        (${activeTenant.sponsorPolicy.spentTodayUsd.toFixed(2)} spent today)
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleTopUpTank(100)}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
+                  >
+                    +$100 Tank
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleTopUpTank(500)}
+                    className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
+                  >
+                    +$500 Tank
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">Daily Gas Cap (USD)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">Relayer Mechanism</label>
+                  <select
+                    value={editSponsorMode}
+                    onChange={(e) => setEditSponsorMode(e.target.value as FeeSponsorPolicy['mode'])}
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="hybrid-relayer">Hybrid (EVM Meta-Tx + TRON Energy)</option>
+                    <option value="meta-tx-relayer">EVM Meta-Tx Relayer (EIP-2771)</option>
+                    <option value="tron-energy-delegation">TRON Energy &amp; Bandwidth</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">Daily Cap (USD)</label>
                   <input
                     type="number"
                     min="1"
@@ -416,13 +498,13 @@ export const TenantsView: React.FC<TenantsViewProps> = ({ snapshot, onSnapshot }
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">Max Gas per UserOp (USD)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">Max Fee / Tx (USD)</label>
                   <input
                     type="number"
                     step="0.01"
                     min="0.01"
-                    value={editMaxUserOp}
-                    onChange={(e) => setEditMaxUserOp(e.target.value)}
+                    value={editMaxTxFee}
+                    onChange={(e) => setEditMaxTxFee(e.target.value)}
                     className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
                   />
                 </div>

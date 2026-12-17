@@ -9,6 +9,7 @@ import {
   KeyRound,
   ShieldCheck,
   Code2,
+  ExternalLink,
 } from 'lucide-react';
 import { api } from '../api';
 import type { PlatformSnapshot, SmartWalletAccount } from '../types';
@@ -17,19 +18,22 @@ import { ChainIcon, shortHex } from './ChainIcon';
 interface WalletWidgetViewProps {
   snapshot: PlatformSnapshot;
   onSnapshot: (s: PlatformSnapshot) => void;
+  onOpenUserPortal: (tenantId: string) => void;
 }
 
-export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({ snapshot, onSnapshot }) => {
+export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
+  snapshot,
+  onSnapshot,
+  onOpenUserPortal,
+}) => {
   const [selectedTenantId, setSelectedTenantId] = useState(snapshot.tenants[0]?.id || '');
   const [selectedWalletId, setSelectedWalletId] = useState(snapshot.wallets[0]?.id || '');
   const [widgetTab, setWidgetTab] = useState<'assets' | 'swap' | 'send'>('assets');
 
-  // Non-custodial onboarding state
   const [loginEmail, setLoginEmail] = useState('');
   const [authMethod, setAuthMethod] = useState<'email' | 'google' | 'passkey'>('email');
   const [localPrivateKeyHint, setLocalPrivateKeyHint] = useState<string | null>(null);
 
-  // Swap & Send inputs
   const [swapUsdc, setSwapUsdc] = useState('50');
   const [sendTo, setSendTo] = useState('');
   const [sendAmount, setSendAmount] = useState('25');
@@ -61,9 +65,8 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({ snapshot, on
     setError(null);
     setLastReceipt(null);
     try {
-      // Generate real non-custodial client-side owner keypair (never leaves browser)
       const clientSigner = ethers.Wallet.createRandom();
-      setLocalPrivateKeyHint(`${clientSigner.address} (non-custodial owner key held client-side)`);
+      setLocalPrivateKeyHint(`${clientSigner.address} (non-custodial key held client-side)`);
 
       const res = await api.authWallet({
         tenantId: tenant.id,
@@ -75,7 +78,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({ snapshot, on
       onSnapshot(res.snapshot);
       setSelectedWalletId(res.wallet.id);
       setLoginEmail('');
-      setLastReceipt(`Non-custodial Smart Wallet ready · Owner EOA ${shortHex(clientSigner.address)}`);
+      setLastReceipt(`Non-custodial ${activeChain?.vmType || 'EVM'} wallet provisioned.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Onboarding failed.');
     } finally {
@@ -83,7 +86,6 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({ snapshot, on
     }
   };
 
-  // Estimate Uniswap V3 constant-product output
   const usdcNum = Number(swapUsdc) || 0;
   let estimatedOut = 0;
   if (assignedToken?.liquidityPool.initialized && usdcNum > 0) {
@@ -108,7 +110,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({ snapshot, on
       });
       onSnapshot(res.snapshot);
       setLastReceipt(
-        `Swapped ${swapUsdc} USDC → ${res.tokenOut} ${assignedToken.symbol} · Gas paid by user: $0.00 (Paymaster $${res.gasSponsoredUsd.toFixed(3)})`
+        `Swapped ${swapUsdc} USDC → ${res.tokenOut} ${assignedToken.symbol} · ${res.sponsorMechanism}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Swap failed.');
@@ -132,7 +134,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({ snapshot, on
       });
       onSnapshot(res.snapshot);
       setLastReceipt(
-        `Transferred ${sendAmount} ${assignedToken.symbol} → ${shortHex(sendTo)} · Gas paid by user: $0.00`
+        `Transferred ${sendAmount} ${assignedToken.symbol} → ${shortHex(sendTo)} · ${res.sponsorMechanism}`
       );
       setSendTo('');
     } catch (err) {
@@ -145,6 +147,8 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({ snapshot, on
   const reactEmbedSnippet = tenant
     ? `import { ChainRailWallet } from '@chainrail/widget';
 
+// Drop into your Betting App or link players directly to:
+// ${typeof window !== 'undefined' ? window.location.origin : ''}/?portal=wallet&tenant=${tenant.id}
 export function PlayerWalletModal() {
   return (
     <ChainRailWallet
@@ -152,8 +156,8 @@ export function PlayerWalletModal() {
       chainId={${assignedToken?.chainId || tenant.defaultChainId}}
       tokenAddress="${assignedToken?.contractAddress || '0x...'}"
       primaryColor="${tenant.primaryColor}"
-      sponsorGas={${tenant.paymasterPolicy.enabled}}
-      onAuthenticated={(smartAccount) => console.log(smartAccount)}
+      feeSponsorMode="${tenant.sponsorPolicy.mode}"
+      onAuthenticated={(account) => console.log(account)}
     />
   );
 }`
@@ -161,14 +165,24 @@ export function PlayerWalletModal() {
 
   return (
     <div className="space-y-6">
-      <div className="pb-5 border-b border-slate-200">
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-          White-Label Non-Custodial Wallet &amp; Gasless Swap
-        </h1>
-        <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-          Preview the embeddable ERC-4337 Smart Wallet widget styled per tenant. The widget is
-          token-locked to the tenant&apos;s custom ERC-20 asset and sponsors POL/ETH gas via Paymaster.
-        </p>
+      <div className="pb-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+            White-Label Wallet Widget &amp; Fee-Sponsored Swap
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+            Embed this token-locked widget inside your app or direct users to the standalone
+            End-User Web Wallet App powered by your Custom Meta-Tx Relayer &amp; TRON Energy Sponsor.
+          </p>
+        </div>
+        {tenant && (
+          <button
+            onClick={() => onOpenUserPortal(tenant.id)}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Launch Standalone User Wallet <ExternalLink className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
@@ -218,7 +232,9 @@ export function PlayerWalletModal() {
             {activeWallet && (
               <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">ERC-4337 Smart Account</span>
+                  <span className="text-slate-500">
+                    {activeWallet.vmType === 'TRON' ? 'TRON Account (T...)' : 'EVM Meta-Tx Account'}
+                  </span>
                   <button
                     onClick={() => handleCopy('sa', activeWallet.smartAccountAddress)}
                     className="inline-flex items-center gap-1 font-mono text-slate-800 hover:text-blue-600 cursor-pointer"
@@ -236,9 +252,12 @@ export function PlayerWalletModal() {
                   <span className="font-mono text-slate-700">{shortHex(activeWallet.ownerEoa, 8, 6)}</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Total Gas Sponsored</span>
+                  <span className="text-slate-500">Sponsored by Relayer</span>
                   <span className="font-mono tabular-nums text-emerald-700">
-                    ${activeWallet.gasSponsoredUsd.toFixed(3)} USD (0.00 {activeChain?.nativeSymbol} paid)
+                    ${activeWallet.feesSponsoredUsd.toFixed(3)} USD
+                    {activeWallet.vmType === 'TRON' && activeWallet.energyDelegatedUnits > 0
+                      ? ` · ${activeWallet.energyDelegatedUnits.toLocaleString()} Energy`
+                      : ` (0.00 ${activeChain?.nativeSymbol} user paid)`}
                   </span>
                 </div>
               </div>
@@ -255,8 +274,8 @@ export function PlayerWalletModal() {
               <KeyRound className="w-4 h-4 text-slate-400" />
             </div>
             <p className="text-xs text-slate-500">
-              Generates an ECDSA owner keypair in the browser and derives a counterfactual ERC-4337
-              Smart Account with $500 sandbox USDC to test gasless swaps.
+              Creates a client-owned {activeChain?.vmType === 'TRON' ? 'TRON Base58Check (T...)' : 'EVM Meta-Tx'} wallet
+              with $500 sandbox USDC to test fee-sponsored swaps.
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <input
@@ -286,7 +305,7 @@ export function PlayerWalletModal() {
                 disabled={busy}
                 className="px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Create Smart Wallet
+                Create Wallet
               </button>
             </div>
           </form>
@@ -323,13 +342,13 @@ export function PlayerWalletModal() {
         <div className="xl:col-span-6 flex flex-col items-center">
           <div className="w-full max-w-md bg-slate-900 rounded-2xl p-5 shadow-lg">
             <div className="flex items-center justify-between text-xs text-slate-400 mb-3 px-1">
-              <span>Embedded Iframe Preview · {tenant?.allowedOrigins[0] || 'localhost'}</span>
-              <span className="font-mono">ERC-4337</span>
+              <span>Embedded Widget Preview · {activeChain?.vmType || 'EVM'}</span>
+              <span className="font-mono">
+                {activeChain?.vmType === 'TRON' ? 'TRON Energy Sponsor' : 'Custom Relayer'}
+              </span>
             </div>
 
-            {/* White-label Widget Surface */}
             <div className="bg-white rounded-xl overflow-hidden border border-slate-200">
-              {/* Branded Header */}
               <div
                 className="px-5 py-4 text-white flex items-center justify-between"
                 style={{ backgroundColor: tenant?.primaryColor || '#1D4ED8' }}
@@ -362,7 +381,6 @@ export function PlayerWalletModal() {
                 )}
               </div>
 
-              {/* Navigation Tabs inside Widget */}
               <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50 text-xs font-medium">
                 {[
                   ['assets', 'Balance', Wallet],
@@ -411,7 +429,7 @@ export function PlayerWalletModal() {
                   <div className="space-y-4">
                     <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                       <div className="text-xs text-slate-500">
-                        Token-Locked Balance ({assignedToken ? assignedToken.symbol : 'No Token'})
+                        Token-Locked Balance ({assignedToken ? `${assignedToken.symbol} · ${assignedToken.tokenStandard}` : 'No Token'})
                       </div>
                       <div className="mt-1 text-3xl font-semibold text-slate-900 tabular-nums font-mono">
                         {assignedToken
@@ -439,7 +457,9 @@ export function PlayerWalletModal() {
                               <div className="text-sm font-medium text-slate-900">
                                 {assignedToken.name}
                               </div>
-                              <div className="text-xs text-slate-500">{assignedToken.chainName}</div>
+                              <div className="text-xs text-slate-500">
+                                {assignedToken.chainName} · {assignedToken.tokenStandard}
+                              </div>
                             </div>
                           </div>
                           <div className="text-right font-mono tabular-nums text-sm font-semibold text-slate-900">
@@ -467,7 +487,10 @@ export function PlayerWalletModal() {
 
                     <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
                       <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                        <ShieldCheck className="w-3.5 h-3.5" /> Paymaster Gasless Mode Active
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        {activeChain?.vmType === 'TRON'
+                          ? 'TRON Energy Sponsor Active'
+                          : 'Custom Relayer Active'}
                       </span>
                       <span>Unrelated tokens hidden</span>
                     </div>
@@ -493,7 +516,9 @@ export function PlayerWalletModal() {
 
                     <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
                       <div className="flex justify-between text-xs text-slate-500">
-                        <span>Receive {assignedToken?.symbol || 'Token'} (Uniswap V3 Route)</span>
+                        <span>
+                          Receive {assignedToken?.symbol || 'Token'} ({assignedToken?.liquidityPool.dex || 'DEX'})
+                        </span>
                         <span>0% User Gas</span>
                       </div>
                       <div className="text-xl font-mono font-semibold text-slate-900 tabular-nums">
@@ -502,9 +527,9 @@ export function PlayerWalletModal() {
                     </div>
 
                     <div className="text-xs text-slate-500 flex items-center justify-between px-1">
-                      <span>Network Gas Fee ({activeChain?.nativeSymbol})</span>
+                      <span>Network Fee ({activeChain?.nativeSymbol})</span>
                       <span className="font-mono text-emerald-700 font-medium">
-                        $0.00 (Sponsored by {tenant?.name})
+                        $0.00 (Relayer Sponsored)
                       </span>
                     </div>
 
@@ -514,20 +539,20 @@ export function PlayerWalletModal() {
                       className="w-full py-2.5 text-sm font-semibold text-white rounded-lg transition-opacity disabled:opacity-50 cursor-pointer"
                       style={{ backgroundColor: tenant?.primaryColor || '#1D4ED8' }}
                     >
-                      {busy ? 'Executing UserOp...' : `Gasless Swap USDC → ${assignedToken?.symbol || 'Token'}`}
+                      {busy ? 'Executing via Relayer...' : `Sponsored Swap USDC → ${assignedToken?.symbol || 'Token'}`}
                     </button>
                   </form>
                 ) : (
                   <form onSubmit={handleTransfer} className="space-y-4">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                        Recipient Smart Wallet / EVM Address
+                        Recipient ({activeChain?.vmType === 'TRON' ? 'T... TRON Address' : '0x... EVM Address'})
                       </label>
                       <input
                         required
                         value={sendTo}
                         onChange={(e) => setSendTo(e.target.value)}
-                        placeholder="0x..."
+                        placeholder={activeChain?.vmType === 'TRON' ? 'T...' : '0x...'}
                         className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
                       />
                     </div>
@@ -546,8 +571,8 @@ export function PlayerWalletModal() {
                       />
                     </div>
                     <div className="text-xs text-slate-500 flex items-center justify-between">
-                      <span>Paymaster Sponsorship</span>
-                      <span className="font-mono text-emerald-700 font-medium">Included ($0.00 user gas)</span>
+                      <span>Sponsor Relayer</span>
+                      <span className="font-mono text-emerald-700 font-medium">$0.00 user fee</span>
                     </div>
                     <button
                       type="submit"
@@ -555,7 +580,7 @@ export function PlayerWalletModal() {
                       className="w-full py-2.5 text-sm font-semibold text-white rounded-lg transition-opacity disabled:opacity-50 cursor-pointer"
                       style={{ backgroundColor: tenant?.primaryColor || '#1D4ED8' }}
                     >
-                      {busy ? 'Sending UserOp...' : `Send ${assignedToken?.symbol || 'Token'} Gaslessly`}
+                      {busy ? 'Relaying...' : `Send ${assignedToken?.symbol || 'Token'} Zero-Fee`}
                     </button>
                   </form>
                 )}
