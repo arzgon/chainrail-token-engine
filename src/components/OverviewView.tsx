@@ -50,7 +50,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snapshot, onNavigate
             liquidity routing, and typed-data escrow settlement.
           </p>
         </div>
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
           <button
             onClick={() => onNavigate('factory')}
             className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"

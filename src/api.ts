@@ -3,6 +3,7 @@ import type {
   DeployedToken,
   LedgerEvent,
   PlatformSnapshot,
+  RpcPingResult,
   SmartWalletAccount,
   TenantApp,
   VMType,
@@ -95,6 +96,11 @@ export const api = {
     request<{ snapshot: PlatformSnapshot }>(`/api/v1/chains/${chainId}/status`, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
+    }),
+
+  pingChainRpc: (chainId: number) =>
+    request<RpcPingResult>(`/api/v1/chains/${chainId}/ping`, {
+      method: 'POST',
     }),
 
   createTenant: (payload: {
@@ -201,6 +207,16 @@ export const api = {
       sponsorMechanism: string;
       snapshot: PlatformSnapshot;
     }>('/api/v1/wallet/gasless-transfer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  faucetUsdc: (payload: { walletId: string; amountUsd?: number }) =>
+    request<{
+      wallet: SmartWalletAccount;
+      creditedUsd: number;
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/wallet/faucet', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

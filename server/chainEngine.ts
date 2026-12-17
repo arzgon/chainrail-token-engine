@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ethers } from 'ethers';
 import type {
   ApiKeyRecord,
@@ -6,14 +8,22 @@ import type {
   DeployedToken,
   EscrowRecord,
   LedgerEvent,
+  LedgerEventType,
   PlatformSnapshot,
+  RpcPingResult,
   SmartWalletAccount,
   TenantApp,
   VMType,
+  WebhookDeliveryRecord,
 } from '../src/types.ts';
 
 interface StoredApiKey extends ApiKeyRecord {
   keyHash: string;
+}
+
+export interface AdminCredHash {
+  salt: string;
+  hash: string;
 }
 
 interface InternalStore {
@@ -24,8 +34,12 @@ interface InternalStore {
   wallets: SmartWalletAccount[];
   escrows: EscrowRecord[];
   events: LedgerEvent[];
+  webhookDeliveries: WebhookDeliveryRecord[];
   signerNonces: Record<string, number>;
+  adminCredHash: AdminCredHash | null;
 }
+
+const STORE_FILE = path.resolve(process.cwd(), 'data/chainrail-store.json');
 
 const rawSignerKey = process.env.ESCROW_SIGNER_KEY?.trim();
 const escrowSigner =
@@ -626,6 +640,29 @@ function createSeedStore(): InternalStore {
     },
   ];
 
+  const seedWebhooks: WebhookDeliveryRecord[] = [
+    {
+      id: 'wh_seed_1',
+      tenantId: tenantBetting.id,
+      eventType: 'ESCROW_LOCKED',
+      webhookUrl: tenantBetting.webhookUrl,
+      signatureHeader: 't=1765913400,v1=9f4a81c2e7701d9e8a45b2019c14f88721d33f7a0b6c4a129e8d01a3b7c25f04',
+      payloadPreview: '{"event":"ESCROW_LOCKED","escrowId":"esc_match_9041","amount":250,"symbol":"APX"}',
+      status: 'signed_dispatched',
+      timestamp: '2026-12-16T19:30:01.000Z',
+    },
+    {
+      id: 'wh_seed_2',
+      tenantId: tenantTronArcade.id,
+      eventType: 'GASLESS_SWAP',
+      webhookUrl: tenantTronArcade.webhookUrl,
+      signatureHeader: 't=1765905120,v1=3b2d9c8e14a7f6052218c90a4d5e6f718293a4b5c6d7e8f901a2b3c4d5e6f708',
+      payloadPreview: '{"event":"GASLESS_SWAP","usdcIn":100,"tokenOut":500,"symbol":"NVA"}',
+      status: 'signed_dispatched',
+      timestamp: '2026-12-16T17:12:01.000Z',
+    },
+  ];
+
   return {
     chains: DEFAULT_CHAINS,
     tenants: [tenantBetting, tenantTronArcade],
@@ -634,9 +671,11 @@ function createSeedStore(): InternalStore {
     wallets: [demoWallet1, demoWalletTron],
     escrows: seedEscrows,
     events: seedEvents,
+    webhookDeliveries: seedWebhooks,
     signerNonces: {
       [signerAddr]: 2,
     },
+    adminCredHash: null,
   };
 }
 
@@ -644,7 +683,59 @@ class ChainEngineStore {
   private store: InternalStore;
 
   constructor() {
-    this.store = createSeedStore();
+    this.store = this.loadPersistedStore() || createSeedStore();
+    this.persistStore();
+  }
+
+  private loadPersistedStore(): InternalStore | null {
+    try {
+      if (!fs.existsSync(STORE_FILE)) return null;
+      const raw = fs.readFileSync(STORE_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<InternalStore>;
+      if (!Array.isArray(parsed.chains) || !Array.isArray(parsed.tenants) || !Array.isArray(parsed.tokens)) {
+        return null;
+      }
+      const fallback = createSeedStore();
+      return {
+        chains: parsed.chains,
+        tenants: parsed.tenants,
+        apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : fallback.apiKeys,
+        tokens: parsed.tokens,
+        wallets: Array.isArray(parsed.wallets) ? parsed.wallets : fallback.wallets,
+        escrows: Array.isArray(parsed.escrows) ? parsed.escrows : fallback.escrows,
+        events: Array.isArray(parsed.events) ? parsed.events : fallback.events,
+        webhookDeliveries: Array.isArray(parsed.webhookDeliveries)
+          ? parsed.webhookDeliveries
+          : fallback.webhookDeliveries,
+        signerNonces: parsed.signerNonces || fallback.signerNonces,
+        adminCredHash: parsed.adminCredHash ?? null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private persistStore(): void {
+    try {
+      const dir = path.dirname(STORE_FILE);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const tmp = `${STORE_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.store, null, 2), 'utf8');
+      fs.renameSync(tmp, STORE_FILE);
+    } catch (err) {
+      console.error('ChainRail store persistence warning:', err);
+    }
+  }
+
+  getClaimedAdminHash(): AdminCredHash | null {
+    return this.store.adminCredHash;
+  }
+
+  setClaimedAdminHash(hash: AdminCredHash): void {
+    this.store.adminCredHash = hash;
+    this.persistStore();
   }
 
   getSnapshot(): PlatformSnapshot {
@@ -656,6 +747,7 @@ class ChainEngineStore {
       wallets: this.store.wallets,
       escrows: this.store.escrows,
       events: this.store.events,
+      webhookDeliveries: this.store.webhookDeliveries,
       escrowSignerAddress: escrowSigner.address,
     };
   }
@@ -668,6 +760,40 @@ class ChainEngineStore {
     };
     this.store.events = [full, ...this.store.events].slice(0, 80);
     return full;
+  }
+
+  private dispatchWebhook(
+    tenant: TenantApp,
+    eventType: LedgerEventType,
+    payload: Record<string, unknown>
+  ): void {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const bodyStr = JSON.stringify({ event: eventType, ...payload });
+    const signingKey = `${tenant.webhookSecretHint}:${escrowSigner.address.slice(0, 12)}`;
+    const sigHex = crypto
+      .createHmac('sha256', signingKey)
+      .update(`${timestamp}.${bodyStr}`)
+      .digest('hex');
+
+    let status: WebhookDeliveryRecord['status'] = 'signed_dispatched';
+    if (!tenant.webhookUrl) {
+      status = 'skipped_no_url';
+    } else if (!isSafeWebhookUrl(tenant.webhookUrl)) {
+      status = 'blocked_ssrf';
+    }
+
+    const record: WebhookDeliveryRecord = {
+      id: `wh_${crypto.randomBytes(4).toString('hex')}`,
+      tenantId: tenant.id,
+      eventType,
+      webhookUrl: tenant.webhookUrl || 'Not configured',
+      signatureHeader: `t=${timestamp},v1=${sigHex}`,
+      payloadPreview: bodyStr.slice(0, 180),
+      status,
+      timestamp: new Date().toISOString(),
+    };
+
+    this.store.webhookDeliveries = [record, ...this.store.webhookDeliveries].slice(0, 50);
   }
 
   private chargeSponsorTank(
@@ -793,7 +919,115 @@ class ChainEngineStore {
       txHash: deterministicTxHash(`plug:${adapter.chainId}`),
       feeSponsoredUsd: 0,
     });
+    this.persistStore();
     return adapter;
+  }
+
+  async pingChainRpc(chainId: number): Promise<RpcPingResult> {
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const checkedAt = new Date().toISOString();
+
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      return {
+        chainId,
+        ok: false,
+        blockHeight: null,
+        latencyMs: 0,
+        checkedAt,
+        error: 'Blocked unsafe or private RPC host',
+      };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4500);
+    const start = Date.now();
+
+    try {
+      if (chain.vmType === 'TRON') {
+        const endpoint = `${chain.rpcUrl.replace(/\/$/, '')}/wallet/getnowblock`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: controller.signal,
+        });
+        const latencyMs = Date.now() - start;
+        if (!res.ok) {
+          return {
+            chainId,
+            ok: false,
+            blockHeight: null,
+            latencyMs,
+            checkedAt,
+            error: `HTTP ${res.status}`,
+          };
+        }
+        const data = (await res.json()) as {
+          block_header?: { raw_data?: { number?: number } };
+        };
+        const blockHeight = data?.block_header?.raw_data?.number ?? null;
+        return {
+          chainId,
+          ok: blockHeight !== null,
+          blockHeight,
+          latencyMs,
+          checkedAt,
+        };
+      } else {
+        const res = await fetch(chain.rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_blockNumber',
+            params: [],
+          }),
+          signal: controller.signal,
+        });
+        const latencyMs = Date.now() - start;
+        if (!res.ok) {
+          return {
+            chainId,
+            ok: false,
+            blockHeight: null,
+            latencyMs,
+            checkedAt,
+            error: `HTTP ${res.status}`,
+          };
+        }
+        const data = (await res.json()) as { result?: string; error?: { message?: string } };
+        if (data?.result && typeof data.result === 'string') {
+          return {
+            chainId,
+            ok: true,
+            blockHeight: Number.parseInt(data.result, 16),
+            latencyMs,
+            checkedAt,
+          };
+        }
+        return {
+          chainId,
+          ok: false,
+          blockHeight: null,
+          latencyMs,
+          checkedAt,
+          error: data?.error?.message || 'Unexpected JSON-RPC response',
+        };
+      }
+    } catch (err) {
+      return {
+        chainId,
+        ok: false,
+        blockHeight: null,
+        latencyMs: Date.now() - start,
+        checkedAt,
+        error: err instanceof Error ? err.message : 'RPC ping failed',
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   updateChainStatus(chainId: number, status: ChainAdapter['status']): ChainAdapter {
@@ -808,6 +1042,7 @@ class ChainEngineStore {
       txHash: deterministicTxHash(`chain-status:${chainId}:${status}`),
       feeSponsoredUsd: 0,
     });
+    this.persistStore();
     return chain;
   }
 
@@ -875,6 +1110,7 @@ class ChainEngineStore {
       txHash: deterministicTxHash(`tenant:${tenant.id}`),
       feeSponsoredUsd: 0,
     });
+    this.persistStore();
     return tenant;
   }
 
@@ -911,6 +1147,7 @@ class ChainEngineStore {
       txHash: deterministicTxHash(`update-tenant:${tenant.id}`),
       feeSponsoredUsd: 0,
     });
+    this.persistStore();
     return tenant;
   }
 
@@ -929,6 +1166,7 @@ class ChainEngineStore {
       txHash: deterministicTxHash(`fund-tank:${tenant.id}:${amt}`),
       feeSponsoredUsd: 0,
     });
+    this.persistStore();
     return tenant;
   }
 
@@ -961,6 +1199,7 @@ class ChainEngineStore {
       txHash: deterministicTxHash(`apikey:${stored.id}`),
       feeSponsoredUsd: 0,
     });
+    this.persistStore();
 
     const { keyHash: _omit, ...record } = stored;
     return { record, rawSecret };
@@ -970,6 +1209,7 @@ class ChainEngineStore {
     const found = this.store.apiKeys.find((k) => k.id === keyId);
     if (!found) throw new Error('API key not found.');
     found.revoked = true;
+    this.persistStore();
     const { keyHash: _omit, ...record } = found;
     return record;
   }
@@ -1072,6 +1312,7 @@ class ChainEngineStore {
       txHash,
       feeSponsoredUsd: 0,
     });
+    this.persistStore();
 
     return token;
   }
@@ -1177,6 +1418,7 @@ class ChainEngineStore {
       });
     }
 
+    this.persistStore();
     return token;
   }
 
@@ -1255,8 +1497,27 @@ class ChainEngineStore {
       txHash: deterministicTxHash(`wallet:${wallet.id}`),
       feeSponsoredUsd,
     });
+    this.persistStore();
 
     return wallet;
+  }
+
+  faucetUsdc(walletId: string, requestedAmount = 250): { wallet: SmartWalletAccount; creditedUsd: number } {
+    const wallet = this.store.wallets.find((w) => w.id === walletId);
+    if (!wallet) throw new Error('Wallet not found.');
+    const creditedUsd = Math.min(250, Math.max(10, Number(requestedAmount) || 250));
+    wallet.usdcBalance = Number((wallet.usdcBalance + creditedUsd).toFixed(2));
+
+    this.pushEvent({
+      type: 'SPONSOR_FUNDED',
+      chainId: wallet.chainId,
+      tenantId: wallet.tenantId,
+      summary: `Sandbox USDC Faucet: +${creditedUsd} USDC → ${wallet.smartAccountAddress.slice(0, 8)}...`,
+      txHash: deterministicTxHash(`faucet:${wallet.id}:${creditedUsd}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return { wallet, creditedUsd };
   }
 
   gaslessSwap(input: {
@@ -1322,6 +1583,14 @@ class ChainEngineStore {
       txHash,
       feeSponsoredUsd,
     });
+    this.dispatchWebhook(tenant, 'GASLESS_SWAP', {
+      walletAddress: wallet.smartAccountAddress,
+      usdcIn,
+      tokenOut,
+      symbol: token.symbol,
+      txHash,
+    });
+    this.persistStore();
 
     return { wallet, tokenOut, feeSponsoredUsd, sponsorMechanism, txHash };
   }
@@ -1384,6 +1653,14 @@ class ChainEngineStore {
       txHash,
       feeSponsoredUsd,
     });
+    this.dispatchWebhook(tenant, 'GASLESS_TRANSFER', {
+      from: wallet.smartAccountAddress,
+      to: input.toAddress,
+      amount,
+      symbol: token.symbol,
+      txHash,
+    });
+    this.persistStore();
 
     return { wallet, txHash, feeSponsoredUsd, sponsorMechanism };
   }
@@ -1460,6 +1737,13 @@ class ChainEngineStore {
       txHash,
       feeSponsoredUsd,
     });
+    this.dispatchWebhook(tenant, 'ESCROW_LOCKED', {
+      escrowId: record.id,
+      depositor: record.depositorAddress,
+      amount: record.amount,
+      symbol: record.tokenSymbol,
+    });
+    this.persistStore();
 
     return record;
   }
@@ -1575,6 +1859,14 @@ class ChainEngineStore {
       txHash: escrow.txHash,
       feeSponsoredUsd,
     });
+    this.dispatchWebhook(tenant, 'ESCROW_SETTLED', {
+      escrowId: escrow.id,
+      recipient: recipientDisplay,
+      payoutAmount,
+      symbol: escrow.tokenSymbol,
+      signature: escrow.signature,
+    });
+    this.persistStore();
 
     return { escrow, eip712DigestVerified, recoveredSigner };
   }

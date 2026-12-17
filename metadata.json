@@ -1,6 +1,6 @@
 {
   "name": "ChainRail — Multi-Chain Token & Wallet Engine",
   "description": "White-label EVM token factory, non-custodial ERC-4337 smart wallet widget, Paymaster gasless swap, and EIP-712 escrow settlement suite built on Polygon with pluggable multi-chain adapters.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

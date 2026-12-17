@@ -105,8 +105,8 @@ const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
   })
 }).then(r => r.json());
 
-// 4. Direct players to their standalone non-custodial web wallet:
-// \${CHAINRAIL_URL}/?portal=wallet&tenant=${tenant?.id || 'ten_apexwager'}`;
+// 4. Direct players to their standalone non-custodial web wallet (default route):
+// \${CHAINRAIL_URL}/?tenant=${tenant?.id || 'ten_apexwager'}`;
 
   return (
     <div className="space-y-6">
@@ -143,10 +143,11 @@ const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
             </p>
           </div>
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-            <div className="font-semibold text-slate-900">Step 3 · User Web Wallet</div>
+            <div className="font-semibold text-slate-900">Step 3 · Edge View Separation</div>
             <p className="text-slate-600">
-              Send end users to <code className="font-mono text-[11px]">/?portal=wallet&amp;tenant=ID</code>{' '}
-              (or click <strong>End-User Wallet</strong> in the top bar) so they can sign in, back up their key, and swap USDC.
+              End users land directly on <code className="font-mono text-[11px]">/</code> (or{' '}
+              <code className="font-mono text-[11px]">/?tenant=ID</code>) with zero admin chrome.
+              Admins access this gated console explicitly at <code className="font-mono text-[11px]">/admin</code>.
             </p>
           </div>
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">

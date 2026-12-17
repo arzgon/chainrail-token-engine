@@ -10,10 +10,13 @@ import {
   ShieldCheck,
   Code2,
   ExternalLink,
+  QrCode,
+  ScanLine,
 } from 'lucide-react';
 import { api } from '../api';
 import type { PlatformSnapshot, SmartWalletAccount } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
+import { QrCodeDisplay, QrScannerModal, type ParsedQrPayload } from './QrComponents';
 
 interface WalletWidgetViewProps {
   snapshot: PlatformSnapshot;
@@ -28,7 +31,8 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
 }) => {
   const [selectedTenantId, setSelectedTenantId] = useState(snapshot.tenants[0]?.id || '');
   const [selectedWalletId, setSelectedWalletId] = useState(snapshot.wallets[0]?.id || '');
-  const [widgetTab, setWidgetTab] = useState<'assets' | 'swap' | 'send'>('assets');
+  const [widgetTab, setWidgetTab] = useState<'assets' | 'swap' | 'send' | 'qr'>('assets');
+  const [scannerOpen, setScannerOpen] = useState(false);
 
   const [loginEmail, setLoginEmail] = useState('');
   const [authMethod, setAuthMethod] = useState<'email' | 'google' | 'passkey'>('email');
@@ -144,11 +148,21 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
     }
   };
 
+  const handleQrScanned = (parsed: ParsedQrPayload) => {
+    setSendTo(parsed.address);
+    if (parsed.amount && Number(parsed.amount) > 0) {
+      setSendAmount(parsed.amount);
+    }
+    setWidgetTab('send');
+    setError(null);
+    setLastReceipt(`Scanned QR recipient ${shortHex(parsed.address, 6, 4)}`);
+  };
+
   const reactEmbedSnippet = tenant
     ? `import { ChainRailWallet } from '@chainrail/widget';
 
-// Drop into your Betting App or link players directly to:
-// ${typeof window !== 'undefined' ? window.location.origin : ''}/?portal=wallet&tenant=${tenant.id}
+// Drop into your Betting App or direct players to the default wallet URL:
+// ${typeof window !== 'undefined' ? window.location.origin : ''}/?tenant=${tenant.id}
 export function PlayerWalletModal() {
   return (
     <ChainRailWallet
@@ -381,11 +395,12 @@ export function PlayerWalletModal() {
                 )}
               </div>
 
-              <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50 text-xs font-medium">
+              <div className="grid grid-cols-4 border-b border-slate-200 bg-slate-50 text-xs font-medium">
                 {[
                   ['assets', 'Balance', Wallet],
-                  ['swap', 'Gasless Swap', ArrowDownUp],
+                  ['swap', 'Swap', ArrowDownUp],
                   ['send', 'Send', Send],
+                  ['qr', 'QR', QrCode],
                 ].map(([key, label, Icon]) => {
                   const active = widgetTab === key;
                   const IconComp = Icon as React.ComponentType<{ className?: string }>;
@@ -393,10 +408,10 @@ export function PlayerWalletModal() {
                     <button
                       key={key as string}
                       onClick={() => {
-                        setWidgetTab(key as 'assets' | 'swap' | 'send');
+                        setWidgetTab(key as 'assets' | 'swap' | 'send' | 'qr');
                         setError(null);
                       }}
-                      className={`py-3 flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+                      className={`py-3 flex items-center justify-center gap-1 border-b-2 transition-colors cursor-pointer ${
                         active
                           ? 'bg-white text-slate-900 border-slate-900'
                           : 'text-slate-500 border-transparent hover:text-slate-800'
@@ -542,12 +557,21 @@ export function PlayerWalletModal() {
                       {busy ? 'Executing via Relayer...' : `Sponsored Swap USDC → ${assignedToken?.symbol || 'Token'}`}
                     </button>
                   </form>
-                ) : (
+                ) : widgetTab === 'send' ? (
                   <form onSubmit={handleTransfer} className="space-y-4">
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                        Recipient ({activeChain?.vmType === 'TRON' ? 'T... TRON Address' : '0x... EVM Address'})
-                      </label>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-xs font-medium text-slate-700">
+                          Recipient ({activeChain?.vmType === 'TRON' ? 'T... TRON' : '0x... EVM'})
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setScannerOpen(true)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                        >
+                          <ScanLine className="w-3.5 h-3.5" /> Scan QR
+                        </button>
+                      </div>
                       <input
                         required
                         value={sendTo}
@@ -583,12 +607,32 @@ export function PlayerWalletModal() {
                       {busy ? 'Relaying...' : `Send ${assignedToken?.symbol || 'Token'} Zero-Fee`}
                     </button>
                   </form>
+                ) : (
+                  <div className="py-2 flex flex-col items-center space-y-3">
+                    <div className="text-xs text-slate-600 text-center">
+                      Scan to deposit {assignedToken?.symbol || 'USDC'} on {activeChain?.name}
+                    </div>
+                    <QrCodeDisplay
+                      value={activeWallet.smartAccountAddress}
+                      size={168}
+                      label={activeWallet.smartAccountAddress}
+                      fileName={`${tenant?.slug || 'wallet'}-address-qr.png`}
+                    />
+                  </div>
                 )}
               </div>
             </div>
           </div>
         </div>
       </div>
+
+      <QrScannerModal
+        isOpen={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onScan={handleQrScanned}
+        expectedVmType={activeChain?.vmType || 'EVM'}
+        accentColor={tenant?.primaryColor || '#1D4ED8'}
+      />
     </div>
   );
 };

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Plus, Copy, Check, Pause, Play } from 'lucide-react';
+import { Plus, Copy, Check, Pause, Play, Activity } from 'lucide-react';
 import { api } from '../api';
-import type { ChainAdapter, PlatformSnapshot, VMType } from '../types';
+import type { ChainAdapter, PlatformSnapshot, RpcPingResult, VMType } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
 
 interface ChainsViewProps {
@@ -55,6 +55,8 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [pingingId, setPingingId] = useState<number | null>(null);
+  const [pingResults, setPingResults] = useState<Record<number, RpcPingResult>>({});
 
   const handleCopy = (key: string, val: string) => {
     navigator.clipboard.writeText(val);
@@ -112,6 +114,28 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
       onSnapshot(res.snapshot);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update status.');
+    }
+  };
+
+  const handlePingRpc = async (chainId: number) => {
+    setPingingId(chainId);
+    try {
+      const res = await api.pingChainRpc(chainId);
+      setPingResults((prev) => ({ ...prev, [chainId]: res }));
+    } catch (err) {
+      setPingResults((prev) => ({
+        ...prev,
+        [chainId]: {
+          chainId,
+          ok: false,
+          blockHeight: null,
+          latencyMs: 0,
+          checkedAt: new Date().toISOString(),
+          error: err instanceof Error ? err.message : 'Ping failed',
+        },
+      }));
+    } finally {
+      setPingingId(null);
     }
   };
 
@@ -288,40 +312,70 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {snapshot.chains.map((chain) => {
           const tokenCount = snapshot.tokens.filter((t) => t.chainId === chain.chainId).length;
+          const ping = pingResults[chain.chainId];
           return (
-            <div key={chain.id} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <div className="flex items-start justify-between gap-4">
-                <div className="flex items-center gap-3">
+            <div key={chain.id} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
                   <ChainIcon chainId={chain.chainId} size={32} />
-                  <div>
-                    <h3 className="text-base font-semibold text-slate-900">{chain.name}</h3>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-semibold text-slate-900 truncate">{chain.name}</h3>
                     <div className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
                       {chain.vmType} · ID {chain.chainId} · {chain.gasModel} · {chain.dexName}
                     </div>
                   </div>
                 </div>
 
-                <button
-                  onClick={() => handleToggleStatus(chain)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                    chain.status === 'active'
-                      ? 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                      : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                  }`}
-                >
-                  {chain.status === 'active' ? (
-                    <>
-                      <Pause className="w-3.5 h-3.5" /> Pause Chain
-                    </>
-                  ) : (
-                    <>
-                      <Play className="w-3.5 h-3.5" /> Activate
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={pingingId === chain.chainId}
+                    onClick={() => handlePingRpc(chain.chainId)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer disabled:opacity-60"
+                  >
+                    <Activity className="w-3.5 h-3.5 text-blue-600" />
+                    {pingingId === chain.chainId ? 'Pinging...' : 'Ping RPC'}
+                  </button>
+
+                  <button
+                    onClick={() => handleToggleStatus(chain)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                      chain.status === 'active'
+                        ? 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                    }`}
+                  >
+                    {chain.status === 'active' ? (
+                      <>
+                        <Pause className="w-3.5 h-3.5" /> Pause
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5" /> Activate
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 pt-3 border-t border-slate-100 text-xs">
+              {ping && (
+                <div
+                  className={`px-3 py-2 rounded-lg text-xs font-mono tabular-nums flex items-center justify-between gap-2 ${
+                    ping.ok
+                      ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border border-rose-200 text-rose-800'
+                  }`}
+                >
+                  <span>
+                    {ping.ok
+                      ? `Live Block #${ping.blockHeight?.toLocaleString()}`
+                      : `RPC unreachable: ${ping.error || 'Timeout'}`}
+                  </span>
+                  <span>{ping.latencyMs}ms</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5 pt-3 border-t border-slate-100 text-xs">
                 {[
                   [chain.vmType === 'TRON' ? 'TRC-20 Factory' : 'ERC-20 Factory', chain.factoryAddress],
                   ['Escrow Router', chain.escrowRouterAddress],

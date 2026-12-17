@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Plus, Save, Check, ExternalLink, Fuel } from 'lucide-react';
+import { Plus, Save, Check, ExternalLink, Fuel, QrCode, Webhook } from 'lucide-react';
 import { api } from '../api';
 import type { FeeSponsorPolicy, PlatformSnapshot, TenantApp } from '../types';
+import { QrCodeDisplay } from './QrComponents';
 
 interface TenantsViewProps {
   snapshot: PlatformSnapshot;
@@ -530,6 +531,67 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                     {label as string}
                   </label>
                 ))}
+              </div>
+            </div>
+
+            {/* Tenant Wallet Launch QR & Webhook Log */}
+            <div className="pt-4 border-t border-slate-200 grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
+              <div className="md:col-span-5 p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <QrCode className="w-4 h-4 text-blue-600" />
+                  Player Wallet Launch QR
+                </div>
+                <p className="text-xs text-slate-500">
+                  Users scan this QR to open {activeTenant.name}&apos;s branded wallet directly.
+                </p>
+                <div className="flex justify-center">
+                  <QrCodeDisplay
+                    value={`${typeof window !== 'undefined' ? window.location.origin : ''}/?tenant=${activeTenant.id}`}
+                    size={132}
+                    fileName={`${activeTenant.slug}-launch-qr.png`}
+                  />
+                </div>
+              </div>
+
+              <div className="md:col-span-7 p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                    <Webhook className="w-4 h-4 text-blue-600" />
+                    Recent HMAC-SHA256 Webhook Log
+                  </div>
+                  <span className="text-[11px] text-slate-500 font-mono">X-ChainRail-Signature</span>
+                </div>
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {snapshot.webhookDeliveries.filter((w) => w.tenantId === activeTenant.id).length === 0 ? (
+                    <div className="text-xs text-slate-500 py-4 text-center">
+                      No webhook dispatches yet for {activeTenant.name}.
+                    </div>
+                  ) : (
+                    snapshot.webhookDeliveries
+                      .filter((w) => w.tenantId === activeTenant.id)
+                      .slice(0, 6)
+                      .map((w) => (
+                        <div key={w.id} className="p-2.5 rounded-lg bg-white border border-slate-200 text-[11px] space-y-1">
+                          <div className="flex items-center justify-between font-medium">
+                            <span className="text-slate-900">{w.eventType}</span>
+                            <span
+                              className={
+                                w.status === 'signed_dispatched'
+                                  ? 'text-emerald-700'
+                                  : w.status === 'blocked_ssrf'
+                                    ? 'text-rose-700'
+                                    : 'text-amber-700'
+                              }
+                            >
+                              {w.status}
+                            </span>
+                          </div>
+                          <div className="font-mono text-slate-500 truncate">{w.payloadPreview}</div>
+                          <div className="font-mono text-slate-400 truncate">{w.signatureHeader}</div>
+                        </div>
+                      ))
+                  )}
+                </div>
               </div>
             </div>
           </form>

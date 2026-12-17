@@ -160,6 +160,26 @@ export interface LedgerEvent {
   feeSponsoredUsd: number;
 }
 
+export interface WebhookDeliveryRecord {
+  id: string;
+  tenantId: string;
+  eventType: LedgerEventType;
+  webhookUrl: string;
+  signatureHeader: string;
+  payloadPreview: string;
+  status: 'signed_dispatched' | 'skipped_no_url' | 'blocked_ssrf';
+  timestamp: string;
+}
+
+export interface RpcPingResult {
+  chainId: number;
+  ok: boolean;
+  blockHeight: number | null;
+  latencyMs: number;
+  checkedAt: string;
+  error?: string;
+}
+
 export interface PlatformSnapshot {
   chains: ChainAdapter[];
   tenants: TenantApp[];
@@ -168,5 +188,7 @@ export interface PlatformSnapshot {
   wallets: SmartWalletAccount[];
   escrows: EscrowRecord[];
   events: LedgerEvent[];
+  webhookDeliveries: WebhookDeliveryRecord[];
   escrowSignerAddress: string;
 }
+

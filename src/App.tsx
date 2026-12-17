@@ -49,14 +49,27 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'api', label: 'Docs & API', icon: Terminal },
 ];
 
-export default function App() {
-  // Check URL query param (?portal=wallet&tenant=...) for direct End-User Web Wallet access
-  const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const initialPortal = params?.get('portal') === 'wallet' ? 'wallet' : 'admin';
-  const initialPortalTenant = params?.get('tenant') || undefined;
+function resolveRouteState(): { mode: 'admin' | 'wallet'; tenantId?: string } {
+  if (typeof window === 'undefined') {
+    return { mode: 'wallet' };
+  }
+  const pathname = window.location.pathname;
+  const params = new URLSearchParams(window.location.search);
+  const isAdmin =
+    pathname === '/admin' ||
+    pathname.startsWith('/admin/') ||
+    params.get('portal') === 'admin';
 
-  const [portalMode, setPortalMode] = useState<'admin' | 'wallet'>(initialPortal);
-  const [portalTenantId, setPortalTenantId] = useState<string | undefined>(initialPortalTenant);
+  return {
+    mode: isAdmin ? 'admin' : 'wallet',
+    tenantId: params.get('tenant') || undefined,
+  };
+}
+
+export default function App() {
+  const initial = resolveRouteState();
+  const [portalMode, setPortalMode] = useState<'admin' | 'wallet'>(initial.mode);
+  const [portalTenantId, setPortalTenantId] = useState<string | undefined>(initial.tenantId);
 
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   const [adminPassword, setAdminPassword] = useState('');
@@ -66,7 +79,7 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [snapshot, setSnapshot] = useState<PlatformSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [selectedChainId, setSelectedChainId] = useState<number>(137);
@@ -75,6 +88,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const loadAdminState = async () => {
+    setLoading(true);
     try {
       const data = await api.getState();
       setSnapshot(data);
@@ -87,6 +101,18 @@ export default function App() {
   };
 
   useEffect(() => {
+    const onPopState = () => {
+      const next = resolveRouteState();
+      setPortalMode(next.mode);
+      setPortalTenantId(next.tenantId);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (portalMode !== 'admin') return;
+    setLoading(true);
     api
       .getAdminAuthStatus()
       .then((status) => {
@@ -101,7 +127,7 @@ export default function App() {
         setLoadError(err instanceof Error ? err.message : 'Failed to reach backend.');
         setLoading(false);
       });
-  }, []);
+  }, [portalMode]);
 
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -125,7 +151,6 @@ export default function App() {
       });
       setAdminPassword('');
       setAdminPasswordConfirm('');
-      setLoading(true);
       await loadAdminState();
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Bootstrap failed.');
@@ -147,7 +172,6 @@ export default function App() {
         authenticated: true,
       });
       setAdminPassword('');
-      setLoading(true);
       await loadAdminState();
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
@@ -169,6 +193,10 @@ export default function App() {
   };
 
   const openUserPortal = (tenantId?: string) => {
+    const nextUrl = tenantId ? `/?tenant=${encodeURIComponent(tenantId)}` : '/';
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', nextUrl);
+    }
     setPortalTenantId(tenantId);
     setPortalMode('wallet');
   };
@@ -190,132 +218,141 @@ export default function App() {
     }
   };
 
+  // Edge separation: default '/' route renders ONLY the end-user Web Wallet App with zero admin links
   if (portalMode === 'wallet') {
-    return (
-      <UserWalletPortal
-        initialTenantId={portalTenantId}
-        onExitToAdmin={() => setPortalMode('admin')}
-      />
-    );
+    return <UserWalletPortal initialTenantId={portalTenantId} />;
   }
 
-  // Admin Bootstrap or Sign-In Gate
-  if (authStatus && !authStatus.authenticated) {
-    const needsBootstrap = !authStatus.envConfigured && !authStatus.bootstrapped;
+  // Admin Bootstrap or Sign-In Gate (only reachable on /admin or ?portal=admin)
+  if (!authStatus || !authStatus.authenticated) {
+    const needsBootstrap = authStatus ? !authStatus.envConfigured && !authStatus.bootstrapped : false;
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4">
-        <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-7 space-y-6">
-          <div className="flex items-center justify-between">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 sm:p-7 space-y-6">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <rect width="24" height="24" rx="6" fill="#0F172A" />
                 <path d="M7.5 12L12 7.5L16.5 12L12 16.5L7.5 12Z" stroke="#60A5FA" strokeWidth="1.75" />
                 <circle cx="12" cy="12" r="1.5" fill="#FFFFFF" />
               </svg>
-              <span className="font-display font-bold text-base text-slate-900">ChainRail</span>
+              <span className="font-display font-bold text-base text-slate-900">ChainRail Admin</span>
             </div>
             <button
+              type="button"
               onClick={() => openUserPortal()}
-              className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+              className="inline-flex items-center gap-1 min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
             >
               End-User Wallet <ExternalLink className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div>
-            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500">
-              <Lock className="w-3.5 h-3.5" />
-              {needsBootstrap ? 'First-Run Admin Setup' : 'Admin Console Sign-In'}
+          {!authStatus ? (
+            <div className="py-8 text-center text-sm text-slate-500">
+              {loadError ? (
+                <span className="text-rose-700">{loadError}</span>
+              ) : (
+                'Checking admin authentication...'
+              )}
             </div>
-            <h1 className="mt-1 text-xl font-semibold text-slate-900">
-              {needsBootstrap ? 'Claim Admin Access' : 'Sign in to ChainRail Admin'}
-            </h1>
-            <p className="mt-1 text-xs text-slate-600 leading-relaxed">
-              {needsBootstrap
-                ? 'No ADMIN_PASSCODE environment secret is set yet. Choose an admin passcode to claim control of this instance (hashed with scrypt on the server).'
-                : authStatus.envConfigured
-                  ? 'Enter the ADMIN_PASSCODE configured in your server environment.'
-                  : 'Enter your claimed admin passcode to unlock token factory, chain adapter, and relayer controls.'}
-            </p>
-          </div>
-
-          {authError && (
-            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
-              {authError}
-            </div>
-          )}
-
-          {needsBootstrap ? (
-            <form onSubmit={handleBootstrap} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  New Admin Passcode (min 6 chars)
-                </label>
-                <input
-                  required
-                  type="password"
-                  minLength={6}
-                  value={adminPassword}
-                  onChange={(e) => setAdminPassword(e.target.value)}
-                  placeholder="Enter admin passcode"
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Confirm Passcode
-                </label>
-                <input
-                  required
-                  type="password"
-                  minLength={6}
-                  value={adminPasswordConfirm}
-                  onChange={(e) => setAdminPasswordConfirm(e.target.value)}
-                  placeholder="Re-enter passcode"
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={authBusy}
-                className="w-full py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
-              >
-                {authBusy ? 'Claiming Admin...' : 'Claim & Open Admin Console'}
-              </button>
-            </form>
           ) : (
-            <form onSubmit={handleLogin} className="space-y-4">
+            <>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Admin Passcode
-                </label>
-                <input
-                  required
-                  type="password"
-                  value={adminPassword}
-                  onChange={(e) => setAdminPassword(e.target.value)}
-                  placeholder="Enter passcode"
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
+                <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500">
+                  <Lock className="w-3.5 h-3.5" />
+                  {needsBootstrap ? 'First-Run Admin Setup' : 'Admin Console Sign-In'}
+                </div>
+                <h1 className="mt-1 text-xl font-semibold text-slate-900">
+                  {needsBootstrap ? 'Claim Admin Access' : 'Sign in to ChainRail Admin'}
+                </h1>
+                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                  {needsBootstrap
+                    ? 'No ADMIN_PASSCODE environment secret is set yet. Choose an admin passcode to claim control of this instance (persisted with scrypt hashing on the server).'
+                    : authStatus.envConfigured
+                      ? 'Enter the ADMIN_PASSCODE configured in your server environment.'
+                      : 'Enter your claimed admin passcode to unlock token factory, chain adapter, and relayer controls.'}
+                </p>
               </div>
-              <button
-                type="submit"
-                disabled={authBusy}
-                className="w-full py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
-              >
-                {authBusy ? 'Verifying...' : 'Sign In'}
-              </button>
-            </form>
+
+              {authError && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                  {authError}
+                </div>
+              )}
+
+              {needsBootstrap ? (
+                <form onSubmit={handleBootstrap} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      New Admin Passcode (min 6 chars)
+                    </label>
+                    <input
+                      required
+                      type="password"
+                      minLength={6}
+                      value={adminPassword}
+                      onChange={(e) => setAdminPassword(e.target.value)}
+                      placeholder="Enter admin passcode"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Confirm Passcode
+                    </label>
+                    <input
+                      required
+                      type="password"
+                      minLength={6}
+                      value={adminPasswordConfirm}
+                      onChange={(e) => setAdminPasswordConfirm(e.target.value)}
+                      placeholder="Re-enter passcode"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full min-h-[44px] py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+                  >
+                    {authBusy ? 'Claiming Admin...' : 'Claim & Open Admin Console'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleLogin} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Admin Passcode
+                    </label>
+                    <input
+                      required
+                      type="password"
+                      value={adminPassword}
+                      onChange={(e) => setAdminPassword(e.target.value)}
+                      placeholder="Enter passcode"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full min-h-[44px] py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+                  >
+                    {authBusy ? 'Verifying...' : 'Sign In'}
+                  </button>
+                </form>
+              )}
+            </>
           )}
 
-          <div className="pt-4 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
+          <div className="pt-4 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between gap-2">
             <span>Are you an end user?</span>
             <button
               type="button"
               onClick={() => openUserPortal()}
               className="font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
             >
-              Open Standalone Web Wallet →
+              Return to Web Wallet →
             </button>
           </div>
         </div>
@@ -336,7 +373,7 @@ export default function App() {
             <circle cx="12" cy="12" r="1.5" fill="#FFFFFF" />
           </svg>
           <span className="font-display font-bold text-base tracking-tight text-slate-900 whitespace-nowrap">
-            ChainRail
+            ChainRail Admin
           </span>
         </div>
 
@@ -385,12 +422,12 @@ export default function App() {
             className="fixed inset-0 bg-slate-900/40"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative w-64 bg-white h-full border-r border-slate-200 flex flex-col z-10">
+          <aside className="relative w-72 max-w-[85vw] bg-white h-full border-r border-slate-200 flex flex-col z-10">
             <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200">
-              <span className="font-display font-bold text-base text-slate-900">ChainRail</span>
+              <span className="font-display font-bold text-base text-slate-900">ChainRail Admin</span>
               <button
                 onClick={() => setMobileNavOpen(false)}
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
                 aria-label="Close navigation"
               >
                 <X className="w-5 h-5" />
@@ -407,7 +444,7 @@ export default function App() {
                       setActiveTab(item.id);
                       setMobileNavOpen(false);
                     }}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium cursor-pointer ${
+                    className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium cursor-pointer ${
                       active
                         ? 'bg-slate-900 text-white'
                         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
@@ -419,17 +456,38 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-4 border-t border-slate-200 space-y-2">
+              <button
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  openUserPortal();
+                }}
+                className="w-full min-h-[44px] flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-blue-700 bg-blue-50 cursor-pointer"
+              >
+                <span>End-User Wallet App</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  handleLogout();
+                }}
+                className="w-full min-h-[44px] flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" /> Sign Out Admin
+              </button>
+            </div>
           </aside>
         </div>
       )}
 
       {/* Main Column */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-8 flex items-center justify-between gap-3 sticky top-0 z-20">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 rounded-lg text-slate-600 hover:bg-slate-100 cursor-pointer"
+              className="lg:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 cursor-pointer"
               aria-label="Open navigation"
             >
               <Menu className="w-5 h-5" />
@@ -441,15 +499,15 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {snapshot && (
-              <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 border border-slate-200 rounded-lg bg-slate-50">
-                <ChainIcon chainId={selectedChainId} size={18} />
+              <div className="flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-slate-50">
+                <ChainIcon chainId={selectedChainId} size={16} />
                 <select
                   value={selectedChainId}
                   onChange={(e) => setSelectedChainId(Number(e.target.value))}
                   aria-label="Active Chain"
-                  className="text-xs font-medium text-slate-800 bg-transparent focus:outline-none cursor-pointer"
+                  className="text-xs font-medium text-slate-800 bg-transparent focus:outline-none cursor-pointer max-w-[115px] sm:max-w-none"
                 >
                   {snapshot.chains.map((c) => (
                     <option key={c.id} value={c.chainId}>
@@ -462,7 +520,7 @@ export default function App() {
 
             <button
               onClick={handleConnectSigner}
-              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3.5 py-2 min-h-[40px] text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {connectedSigner ? `Signer ${shortHex(connectedSigner)}` : 'Connect Signer'}
             </button>
@@ -470,18 +528,18 @@ export default function App() {
         </header>
 
         {signerNotice && (
-          <div className="mx-4 sm:mx-8 mt-4 p-3 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 flex items-center justify-between">
+          <div className="mx-4 sm:mx-8 mt-4 p-3 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 flex items-center justify-between gap-3">
             <span>{signerNotice}</span>
             <button
               onClick={() => setSignerNotice(null)}
-              className="text-slate-500 hover:text-slate-900 font-medium cursor-pointer"
+              className="text-slate-500 hover:text-slate-900 font-medium cursor-pointer shrink-0"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        <main className="flex-1 px-4 sm:px-8 py-7 max-w-[1360px] w-full mx-auto">
+        <main className="flex-1 px-4 sm:px-8 py-6 sm:py-7 max-w-[1360px] w-full mx-auto">
           {loading ? (
             <div className="space-y-4">
               <div className="h-8 w-64 bg-slate-200 rounded animate-pulse" />

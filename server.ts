@@ -19,8 +19,7 @@ const ALLOWED_CONTRACTS = new Set([
   'IChainAdapter.sol',
 ]);
 
-// Server-side Admin Bootstrap & Session Store (held strictly in server memory; env ADMIN_PASSCODE overrides claimed hash)
-let claimedAdminHash: { salt: string; hash: string } | null = null;
+// Server-side Admin Bootstrap & Session Store (claimed scrypt hash persists via chainEngine; env ADMIN_PASSCODE overrides)
 const activeAdminSessions = new Map<string, { createdAt: number; expiresAt: number }>();
 
 function hasEnvAdminPasscode(): boolean {
@@ -40,10 +39,11 @@ function verifyAdminPassword(candidate: string): boolean {
     const b = Buffer.from(envPass);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
-  if (!claimedAdminHash) return false;
-  const check = hashAdminPassword(candidate, claimedAdminHash.salt);
+  const claimedHash = chainEngine.getClaimedAdminHash();
+  if (!claimedHash) return false;
+  const check = hashAdminPassword(candidate, claimedHash.salt);
   const a = Buffer.from(check.hash, 'hex');
-  const b = Buffer.from(claimedAdminHash.hash, 'hex');
+  const b = Buffer.from(claimedHash.hash, 'hex');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
@@ -96,7 +96,7 @@ async function startServer() {
     const authenticated = Boolean(session && session.expiresAt >= Date.now());
     res.json({
       envConfigured: hasEnvAdminPasscode(),
-      bootstrapped: claimedAdminHash !== null,
+      bootstrapped: chainEngine.getClaimedAdminHash() !== null,
       authenticated,
     });
   });
@@ -108,7 +108,7 @@ async function startServer() {
       });
       return;
     }
-    if (claimedAdminHash !== null) {
+    if (chainEngine.getClaimedAdminHash() !== null) {
       res.status(409).json({
         error: 'Admin passcode has already been claimed. Please sign in.',
       });
@@ -119,7 +119,7 @@ async function startServer() {
       res.status(400).json({ error: 'Admin passcode must be at least 6 characters.' });
       return;
     }
-    claimedAdminHash = hashAdminPassword(password);
+    chainEngine.setClaimedAdminHash(hashAdminPassword(password));
     const token = issueAdminSessionToken();
     res.status(201).json({
       token,
@@ -131,7 +131,7 @@ async function startServer() {
 
   app.post('/api/v1/admin/login', (req: Request, res: Response) => {
     const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (!hasEnvAdminPasscode() && !claimedAdminHash) {
+    if (!hasEnvAdminPasscode() && !chainEngine.getClaimedAdminHash()) {
       res.status(400).json({ error: 'No admin passcode configured yet. Claim admin access first.' });
       return;
     }
@@ -143,7 +143,7 @@ async function startServer() {
     res.json({
       token,
       envConfigured: hasEnvAdminPasscode(),
-      bootstrapped: claimedAdminHash !== null,
+      bootstrapped: chainEngine.getClaimedAdminHash() !== null,
       authenticated: true,
     });
   });
@@ -198,6 +198,16 @@ async function startServer() {
       res.json({ adapter, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update chain status.' });
+    }
+  });
+
+  app.post('/api/v1/chains/:chainId/ping', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      const result = await chainEngine.pingChainRpc(chainId);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'RPC ping failed.' });
     }
   });
 
@@ -315,6 +325,15 @@ async function startServer() {
       res.json({ ...result, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fee-sponsored transfer failed.' });
+    }
+  });
+
+  app.post('/api/v1/wallet/faucet', (req: Request, res: Response) => {
+    try {
+      const result = chainEngine.faucetUsdc(String(req.body?.walletId || ''), Number(req.body?.amountUsd));
+      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Sandbox faucet failed.' });
     }
   });
 
