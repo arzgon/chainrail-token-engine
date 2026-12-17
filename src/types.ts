@@ -95,7 +95,7 @@ export interface DeployedToken {
   paused: boolean;
   mintable: boolean;
   liquidityPool: LiquidityPoolInfo;
-  deploymentMode: 'sandbox-vm' | 'live-testnet' | 'live-mainnet';
+  deploymentMode: 'ledger-settlement' | 'live-testnet' | 'live-mainnet';
   createdAt: string;
 }
 
@@ -105,7 +105,7 @@ export interface SmartWalletAccount {
   chainId: number;
   vmType: VMType;
   email: string;
-  authMethod: 'email' | 'google' | 'passkey';
+  authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
   ownerEoa: string;
   smartAccountAddress: string;
   usdcBalance: number;
@@ -167,7 +167,9 @@ export interface WebhookDeliveryRecord {
   webhookUrl: string;
   signatureHeader: string;
   payloadPreview: string;
-  status: 'signed_dispatched' | 'skipped_no_url' | 'blocked_ssrf';
+  status: 'delivered' | 'failed' | 'skipped_no_url' | 'blocked_ssrf';
+  httpStatus?: number;
+  error?: string;
   timestamp: string;
 }
 
@@ -180,6 +182,30 @@ export interface RpcPingResult {
   error?: string;
 }
 
+export interface SmtpPublicConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  hasPassword: boolean;
+  passwordSource: 'env' | 'store' | 'unset';
+  fromName: string;
+  fromEmail: string;
+  rejectUnauthorized: boolean;
+}
+
+export interface MailDeliveryRecord {
+  id: string;
+  to: string;
+  subject: string;
+  kind: 'otp' | 'receipt' | 'test';
+  status: 'sent' | 'failed';
+  messageId?: string;
+  error?: string;
+  timestamp: string;
+}
+
 export interface PlatformSnapshot {
   chains: ChainAdapter[];
   tenants: TenantApp[];
@@ -189,6 +215,7 @@ export interface PlatformSnapshot {
   escrows: EscrowRecord[];
   events: LedgerEvent[];
   webhookDeliveries: WebhookDeliveryRecord[];
+  smtpConfig: SmtpPublicConfig;
+  mailLogs: MailDeliveryRecord[];
   escrowSignerAddress: string;
 }
-

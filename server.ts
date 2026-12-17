@@ -8,7 +8,7 @@ import { chainEngine } from './server/chainEngine.ts';
 
 dotenv.config();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000) || 3000;
 const CONTRACTS_DIR = path.resolve(process.cwd(), 'contracts');
 const ALLOWED_CONTRACTS = new Set([
   'ChainRailERC20.sol',
@@ -48,7 +48,7 @@ function verifyAdminPassword(candidate: string): boolean {
 }
 
 function issueAdminSessionToken(): string {
-  const token = `cra_${crypto.randomBytes(32).toString('hex')}`;
+  const token = `az_adm_${crypto.randomBytes(32).toString('hex')}`;
   const now = Date.now();
   activeAdminSessions.set(token, {
     createdAt: now,
@@ -57,20 +57,40 @@ function issueAdminSessionToken(): string {
   return token;
 }
 
+function isValidAdminToken(token: string): boolean {
+  if (!token) return false;
+  const session = activeAdminSessions.get(token);
+  if (!session || session.expiresAt < Date.now()) {
+    if (session) activeAdminSessions.delete(token);
+    return false;
+  }
+  return true;
+}
+
 function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (!token) {
+  if (!isValidAdminToken(token)) {
     res.status(401).json({ error: 'Admin authentication required.' });
     return;
   }
-  const session = activeAdminSessions.get(token);
-  if (!session || session.expiresAt < Date.now()) {
-    activeAdminSessions.delete(token);
-    res.status(401).json({ error: 'Admin session expired or invalid. Please sign in again.' });
-    return;
-  }
   next();
+}
+
+function requireAdminOrPartnerScope(requiredScope: string) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (isValidAdminToken(token)) {
+      next();
+      return;
+    }
+    if (token && chainEngine.verifyTenantApiKey(token, requiredScope)) {
+      next();
+      return;
+    }
+    res.status(401).json({ error: `Authentication required (Admin session or API key with scope ${requiredScope}).` });
+  };
 }
 
 async function startServer() {
@@ -82,7 +102,7 @@ async function startServer() {
   app.get('/api/v1/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
-      engine: 'ChainRail Multi-Chain Token & Wallet Infrastructure',
+      engine: 'ArzRail Multi-Chain Token & Wallet Infrastructure',
       escrowSignerAddress: chainEngine.getSnapshot().escrowSignerAddress,
       timestamp: new Date().toISOString(),
     });
@@ -92,12 +112,10 @@ async function startServer() {
   app.get('/api/v1/admin/auth-status', (req: Request, res: Response) => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const session = token ? activeAdminSessions.get(token) : undefined;
-    const authenticated = Boolean(session && session.expiresAt >= Date.now());
     res.json({
       envConfigured: hasEnvAdminPasscode(),
       bootstrapped: chainEngine.getClaimedAdminHash() !== null,
-      authenticated,
+      authenticated: isValidAdminToken(token),
     });
   });
 
@@ -155,16 +173,37 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Public End-User Wallet Portal Snapshot (excludes API key metadata & admin secrets)
+  // SMTP / Docker Mailserver Settings & Testing (Admin Protected)
+  app.patch('/api/v1/admin/smtp', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const smtpConfig = chainEngine.updateSmtpConfig(req.body || {});
+      res.json({ smtpConfig, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save SMTP settings.' });
+    }
+  });
+
+  app.post('/api/v1/admin/smtp/verify', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const result = await chainEngine.verifySmtp();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'SMTP verification failed.' });
+    }
+  });
+
+  app.post('/api/v1/admin/smtp/test', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const record = await chainEngine.sendTestMail(String(req.body?.to || ''));
+      res.json({ record, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send test email.' });
+    }
+  });
+
+  // Public End-User Wallet Portal Snapshot (excludes API key hashes & SMTP secrets)
   app.get('/api/v1/public/portal', (_req: Request, res: Response) => {
-    const full = chainEngine.getSnapshot();
-    res.json({
-      chains: full.chains,
-      tenants: full.tenants,
-      tokens: full.tokens,
-      wallets: full.wallets,
-      events: full.events.slice(0, 20),
-    });
+    res.json(chainEngine.getPublicPortalSnapshot());
   });
 
   // Admin Protected Snapshot
@@ -289,13 +328,37 @@ async function startServer() {
     }
   });
 
-  // Non-Custodial Wallet Portal & Fee-Sponsored Engine (End-User Accessible)
+  // Non-Custodial Wallet Auth (Email OTP via SMTP, Passkey, or Authenticated Partner API Key)
+  app.post('/api/v1/wallet/request-otp', async (req: Request, res: Response) => {
+    try {
+      const result = await chainEngine.requestWalletOtp(
+        String(req.body?.tenantId || ''),
+        String(req.body?.email || '')
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send verification code.' });
+    }
+  });
+
   app.post('/api/v1/wallet/auth', (req: Request, res: Response) => {
     try {
-      const wallet = chainEngine.authenticateWallet(req.body || {});
-      res.json({ wallet, snapshot: chainEngine.getSnapshot() });
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const trustedPartnerApiCall =
+        isValidAdminToken(token) || Boolean(token && chainEngine.verifyTenantApiKey(token, 'wallet:auth'));
+
+      const wallet = chainEngine.authenticateWallet({
+        ...(req.body || {}),
+        trustedPartnerApiCall,
+      });
+      res.json({
+        wallet,
+        portal: chainEngine.getPublicPortalSnapshot(),
+        ...(isValidAdminToken(token) ? { snapshot: chainEngine.getSnapshot() } : {}),
+      });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Wallet auth failed.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Wallet authentication failed.' });
     }
   });
 
@@ -310,10 +373,39 @@ async function startServer() {
     }
   });
 
+  app.post('/api/v1/wallet/sync-balance', async (req: Request, res: Response) => {
+    try {
+      const result = await chainEngine.syncWalletBalances(String(req.body?.walletId || ''));
+      res.json({ ...result, portal: chainEngine.getPublicPortalSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'On-chain balance sync failed.' });
+    }
+  });
+
+  app.post('/api/v1/admin/wallets/credit', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const wallet = chainEngine.adminCreditWallet(
+        String(req.body?.walletId || ''),
+        Number(req.body?.usdcDelta || 0),
+        req.body?.tokenId ? String(req.body.tokenId) : undefined,
+        req.body?.tokenDelta ? Number(req.body.tokenDelta) : undefined
+      );
+      res.json({ wallet, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Treasury credit failed.' });
+    }
+  });
+
   app.post('/api/v1/wallet/gasless-swap', (req: Request, res: Response) => {
     try {
       const result = chainEngine.gaslessSwap(req.body || {});
-      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      res.json({
+        ...result,
+        portal: chainEngine.getPublicPortalSnapshot(),
+        ...(isValidAdminToken(token) ? { snapshot: chainEngine.getSnapshot() } : {}),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fee-sponsored swap failed.' });
     }
@@ -322,27 +414,24 @@ async function startServer() {
   app.post('/api/v1/wallet/gasless-transfer', (req: Request, res: Response) => {
     try {
       const result = chainEngine.gaslessTransfer(req.body || {});
-      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      res.json({
+        ...result,
+        portal: chainEngine.getPublicPortalSnapshot(),
+        ...(isValidAdminToken(token) ? { snapshot: chainEngine.getSnapshot() } : {}),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fee-sponsored transfer failed.' });
     }
   });
 
-  app.post('/api/v1/wallet/faucet', (req: Request, res: Response) => {
-    try {
-      const result = chainEngine.faucetUsdc(String(req.body?.walletId || ''), Number(req.body?.amountUsd));
-      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Sandbox faucet failed.' });
-    }
-  });
-
-  // Modular Escrow & EIP-712 / TIP-712 Settlement Router
+  // Modular Escrow & EIP-712 / TIP-712 Settlement Router (Admin or Scoped API Key)
   app.get('/api/v1/escrows', (_req: Request, res: Response) => {
     res.json({ escrows: chainEngine.getSnapshot().escrows });
   });
 
-  app.post('/api/v1/escrows/lock', requireAdminAuth, (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/lock', requireAdminOrPartnerScope('escrow:settle'), (req: Request, res: Response) => {
     try {
       const escrow = chainEngine.lockEscrow(req.body || {});
       res.status(201).json({ escrow, snapshot: chainEngine.getSnapshot() });
@@ -351,7 +440,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/escrows/settle', requireAdminAuth, async (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/settle', requireAdminOrPartnerScope('escrow:settle'), async (req: Request, res: Response) => {
     try {
       const result = await chainEngine.settleEscrow(req.body || {});
       res.json({ ...result, snapshot: chainEngine.getSnapshot() });
@@ -387,11 +476,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ChainRail engine listening on http://0.0.0.0:${PORT}`);
+    console.log(`ArzRail engine listening on http://0.0.0.0:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start ChainRail server:', err);
+  console.error('Failed to start ArzRail server:', err);
   process.exit(1);
 });

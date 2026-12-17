@@ -36,7 +36,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   const [initialSupply, setInitialSupply] = useState('10000000');
   const [maxSupply, setMaxSupply] = useState('10000000');
   const [mintable, setMintable] = useState(false);
-  const [deployMode, setDeployMode] = useState<'sandbox' | 'wallet'>('sandbox');
+  const [deployMode, setDeployMode] = useState<'ledger' | 'wallet'>('ledger');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -69,15 +69,15 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
       let liveTxHash: string | undefined;
       let liveContractAddress: string | undefined;
       let liveDeployer: string | undefined;
-      let mode: DeployedToken['deploymentMode'] = 'sandbox-vm';
+      let mode: DeployedToken['deploymentMode'] = 'ledger-settlement';
 
       if (deployMode === 'wallet') {
         if (targetChain?.vmType === 'TRON') {
-          throw new Error('Live browser signer currently supports EVM wallets (Polygon/Base). Use Sandbox Engine for TRON TRC-20.');
+          throw new Error('Live browser signer currently supports EVM wallets (Polygon/Base). Use Ledger Mode for TRON TRC-20.');
         }
         const eth = (window as unknown as { ethereum?: ethers.Eip1193Provider }).ethereum;
         if (!eth) {
-          throw new Error('No browser EVM wallet detected. Connect MetaMask/Rabby or use Sandbox Engine.');
+          throw new Error('No browser EVM wallet detected. Connect MetaMask/Rabby or use Ledger Mode.');
         }
         const provider = new ethers.BrowserProvider(eth);
         const net = await provider.getNetwork();
@@ -124,7 +124,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               [liveDeployer, tenantId, symbol.trim().toUpperCase(), salt]
             )
           ),
-          ethers.keccak256(ethers.toUtf8Bytes(`ChainRailERC20:${symbol.trim().toUpperCase()}`))
+          ethers.keccak256(ethers.toUtf8Bytes(`ArzRailERC20:${symbol.trim().toUpperCase()}`))
         );
         mode = targetChain.role === 'Testnet' ? 'live-testnet' : 'live-mainnet';
       }
@@ -240,12 +240,12 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
             <button
               type="button"
-              onClick={() => setDeployMode('sandbox')}
+              onClick={() => setDeployMode('ledger')}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                deployMode === 'sandbox' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                deployMode === 'ledger' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
               }`}
             >
-              Sandbox Engine
+              Ledger Mode
             </button>
             <button
               type="button"
@@ -259,6 +259,12 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
           </div>
         </div>
 
+        {snapshot.tenants.length === 0 && (
+          <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            No App Tenants provisioned yet. Create a tenant in <strong>Tenants &amp; Relayer</strong> first before deploying tokens.
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">Assign to Tenant</label>
@@ -267,6 +273,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               onChange={(e) => setTenantId(e.target.value)}
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             >
+              {snapshot.tenants.length === 0 && <option value="">No tenants available</option>}
               {snapshot.tenants.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}
@@ -363,7 +370,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
 
             <button
               type="submit"
-              disabled={busy}
+              disabled={busy || !tenantId}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -399,7 +406,14 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
-                {filteredTokens.map((tok) => {
+                {filteredTokens.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 px-6 text-center text-sm text-slate-500">
+                      No tokens deployed yet. Create a tenant and deploy your first ERC-20 or TRC-20 above.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredTokens.map((tok) => {
                   const isSelected = activeToken?.id === tok.id;
                   return (
                     <tr
@@ -438,7 +452,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                       </td>
                     </tr>
                   );
-                })}
+                }))}
               </tbody>
             </table>
           </div>

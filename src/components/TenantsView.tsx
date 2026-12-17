@@ -284,6 +284,15 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {snapshot.tenants.length === 0 && (
+          <div className="lg:col-span-12 bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+            <h2 className="text-base font-semibold text-slate-900">No App Tenants Provisioned Yet</h2>
+            <p className="text-sm text-slate-600 max-w-lg mx-auto">
+              Click <strong>New App Tenant</strong> above to create your first white-label application, customize its branding colors, and fund its Custom Fee Sponsor Tank.
+            </p>
+          </div>
+        )}
+
         {/* Tenant List */}
         <div className="lg:col-span-4 space-y-3">
           {snapshot.tenants.map((t) => {
@@ -414,7 +423,7 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                 type="url"
                 value={editWebhook}
                 onChange={(e) => setEditWebhook(e.target.value)}
-                placeholder="https://api.myapp.io/webhooks/chainrail"
+                placeholder="https://api.myapp.io/webhooks/arzrail"
                 className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
               />
             </div>
@@ -559,7 +568,7 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                     <Webhook className="w-4 h-4 text-blue-600" />
                     Recent HMAC-SHA256 Webhook Log
                   </div>
-                  <span className="text-[11px] text-slate-500 font-mono">X-ChainRail-Signature</span>
+                  <span className="text-[11px] text-slate-500 font-mono">X-ArzRail-Signature</span>
                 </div>
                 <div className="space-y-2 max-h-56 overflow-y-auto">
                   {snapshot.webhookDeliveries.filter((w) => w.tenantId === activeTenant.id).length === 0 ? (
@@ -576,18 +585,21 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                             <span className="text-slate-900">{w.eventType}</span>
                             <span
                               className={
-                                w.status === 'signed_dispatched'
+                                w.status === 'delivered'
                                   ? 'text-emerald-700'
-                                  : w.status === 'blocked_ssrf'
+                                  : w.status === 'blocked_ssrf' || w.status === 'failed'
                                     ? 'text-rose-700'
                                     : 'text-amber-700'
                               }
                             >
                               {w.status}
+                              {w.httpStatus ? ` (${w.httpStatus})` : ''}
                             </span>
                           </div>
                           <div className="font-mono text-slate-500 truncate">{w.payloadPreview}</div>
-                          <div className="font-mono text-slate-400 truncate">{w.signatureHeader}</div>
+                          <div className="font-mono text-slate-400 truncate">
+                            {w.error ? w.error : w.signatureHeader}
+                          </div>
                         </div>
                       ))
                   )}

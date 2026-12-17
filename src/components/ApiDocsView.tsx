@@ -76,37 +76,37 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
   };
 
   const sdkExample = `// External App Integration (Polygon EVM or TRON TRC-20)
-const CHAINRAIL_URL = window.location.origin;
+const ARZRAIL_URL = window.location.origin;
 
 // 1. Authenticate user's non-custodial wallet (0x... on EVM or T... on TRON)
-const { wallet } = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/auth\`, {
+const { wallet } = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/auth\`, {
   method: 'POST',
-  headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer cr_live_...' },
+  headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer az_live_...' },
   body: JSON.stringify({
-    tenantId: '${tenant?.id || 'ten_apexwager'}',
-    email: 'player@domain.com',
+    tenantId: '${tenant?.id || '<TENANT_ID>'}',
+    email: 'user@domain.com',
     authMethod: 'email'
   })
 }).then(r => r.json());
 
 // 2. Query user's token-locked balance
 const bal = await fetch(
-  \`\${CHAINRAIL_URL}/api/v1/wallet/balance?tenantId=${tenant?.id || 'ten_apexwager'}&address=\${wallet.smartAccountAddress}\`
+  \`\${ARZRAIL_URL}/api/v1/wallet/balance?tenantId=${tenant?.id || '<TENANT_ID>'}&address=\${wallet.smartAccountAddress}\`
 ).then(r => r.json());
 
 // 3. Execute zero-fee swap (Custom Meta-Tx Relayer on EVM / Energy Delegation on TRON)
-const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
+const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
     walletId: wallet.id,
-    tokenId: '${tenant?.assignedTokenId || 'tok_apx_pol'}',
+    tokenId: '${tenant?.assignedTokenId || '<TOKEN_ID>'}',
     usdcAmount: 50
   })
 }).then(r => r.json());
 
-// 4. Direct players to their standalone non-custodial web wallet (default route):
-// \${CHAINRAIL_URL}/?tenant=${tenant?.id || 'ten_apexwager'}`;
+// 4. Direct users to their standalone non-custodial web wallet (default route):
+// \${ARZRAIL_URL}/?tenant=${tenant?.id || '<TENANT_ID>'}`;
 
   return (
     <div className="space-y-6">
@@ -151,12 +151,14 @@ const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
             </p>
           </div>
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-            <div className="font-semibold text-slate-900">Step 4 · Production Secrets</div>
+            <div className="font-semibold text-slate-900">Step 4 · SMTP &amp; Secrets</div>
             <p className="text-slate-600">
               Set <code className="font-mono text-[11px]">ADMIN_PASSCODE</code>,{' '}
+              <code className="font-mono text-[11px]">SMTP_HOST</code> /{' '}
+              <code className="font-mono text-[11px]">SMTP_PASS</code> (Docker Mailserver),{' '}
               <code className="font-mono text-[11px]">ESCROW_SIGNER_KEY</code>,{' '}
               <code className="font-mono text-[11px]">RELAYER_PRIVATE_KEY</code>, and{' '}
-              <code className="font-mono text-[11px]">TRON_PRO_API_KEY</code> in server environment variables.
+              <code className="font-mono text-[11px]">TRON_PRO_API_KEY</code>.
             </p>
           </div>
         </div>
@@ -175,6 +177,7 @@ const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
               onChange={(e) => setSelectedTenantId(e.target.value)}
               className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
             >
+              {snapshot.tenants.length === 0 && <option value="">No tenants yet</option>}
               {snapshot.tenants.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}
@@ -189,8 +192,8 @@ const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
             />
             <button
               type="submit"
-              disabled={busy}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer"
+              disabled={busy || !tenant}
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" /> Generate Key
             </button>
@@ -227,28 +230,36 @@ const swap = await fetch(\`\${CHAINRAIL_URL}/api/v1/wallet/gasless-swap\`, {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
-              {snapshot.apiKeys.map((k) => (
-                <tr key={k.id}>
-                  <td className="py-3 pr-4 font-medium text-slate-900">{k.label}</td>
-                  <td className="py-3 px-4 font-mono text-slate-600">{k.keyPrefix}...</td>
-                  <td className="py-3 px-4 font-mono text-slate-500">{k.scopes.join(' · ')}</td>
-                  <td className="py-3 px-4">
-                    <span className={k.revoked ? 'text-rose-700 font-medium' : 'text-emerald-700 font-medium'}>
-                      {k.revoked ? 'Revoked' : 'Active'}
-                    </span>
-                  </td>
-                  <td className="py-3 pl-4 text-right">
-                    {!k.revoked && (
-                      <button
-                        onClick={() => handleRevoke(k.id)}
-                        className="inline-flex items-center gap-1 text-rose-700 hover:text-rose-900 font-medium cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" /> Revoke
-                      </button>
-                    )}
+              {snapshot.apiKeys.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-6 text-center text-slate-500">
+                    No API keys issued yet. Create a tenant and generate an API key above.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                snapshot.apiKeys.map((k) => (
+                  <tr key={k.id}>
+                    <td className="py-3 pr-4 font-medium text-slate-900">{k.label}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600">{k.keyPrefix}...</td>
+                    <td className="py-3 px-4 font-mono text-slate-500">{k.scopes.join(' · ')}</td>
+                    <td className="py-3 px-4">
+                      <span className={k.revoked ? 'text-rose-700 font-medium' : 'text-emerald-700 font-medium'}>
+                        {k.revoked ? 'Revoked' : 'Active'}
+                      </span>
+                    </td>
+                    <td className="py-3 pl-4 text-right">
+                      {!k.revoked && (
+                        <button
+                          onClick={() => handleRevoke(k.id)}
+                          className="inline-flex items-center gap-1 text-rose-700 hover:text-rose-900 font-medium cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Revoke
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

@@ -12,6 +12,8 @@ import {
   ExternalLink,
   QrCode,
   ScanLine,
+  RefreshCw,
+  PlusCircle,
 } from 'lucide-react';
 import { api } from '../api';
 import type { PlatformSnapshot, SmartWalletAccount } from '../types';
@@ -35,7 +37,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
   const [scannerOpen, setScannerOpen] = useState(false);
 
   const [loginEmail, setLoginEmail] = useState('');
-  const [authMethod, setAuthMethod] = useState<'email' | 'google' | 'passkey'>('email');
+  const [authMethod, setAuthMethod] = useState<'email' | 'passkey' | 'browser-wallet'>('email');
   const [localPrivateKeyHint, setLocalPrivateKeyHint] = useState<string | null>(null);
 
   const [swapUsdc, setSwapUsdc] = useState('50');
@@ -79,12 +81,44 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
         chainId: assignedToken?.chainId || tenant.defaultChainId,
         ownerEoa: clientSigner.address,
       });
-      onSnapshot(res.snapshot);
+      onSnapshot(res.snapshot || (await api.getState()));
       setSelectedWalletId(res.wallet.id);
       setLoginEmail('');
       setLastReceipt(`Non-custodial ${activeChain?.vmType || 'EVM'} wallet provisioned.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Onboarding failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTreasuryCredit = async () => {
+    if (!activeWallet) return;
+    setBusy(true);
+    setError(null);
+    setLastReceipt(null);
+    try {
+      const res = await api.adminCreditWallet({ walletId: activeWallet.id, usdcDelta: 500 });
+      onSnapshot(res.snapshot);
+      setLastReceipt(`Treasury credited +$500 USDC to ${activeWallet.email}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Treasury credit failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncOnChain = async () => {
+    if (!activeWallet) return;
+    setBusy(true);
+    setError(null);
+    setLastReceipt(null);
+    try {
+      const res = await api.syncWalletBalances(activeWallet.id);
+      onSnapshot(await api.getState());
+      setLastReceipt(`Synced on-chain USDC balance: $${res.onChainUsdc} USDC.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'On-chain balance sync failed.');
     } finally {
       setBusy(false);
     }
@@ -112,7 +146,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
         tokenId: assignedToken.id,
         usdcAmount: Number(swapUsdc),
       });
-      onSnapshot(res.snapshot);
+      onSnapshot(res.snapshot || (await api.getState()));
       setLastReceipt(
         `Swapped ${swapUsdc} USDC → ${res.tokenOut} ${assignedToken.symbol} · ${res.sponsorMechanism}`
       );
@@ -136,7 +170,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
         toAddress: sendTo,
         amount: Number(sendAmount),
       });
-      onSnapshot(res.snapshot);
+      onSnapshot(res.snapshot || (await api.getState()));
       setLastReceipt(
         `Transferred ${sendAmount} ${assignedToken.symbol} → ${shortHex(sendTo)} · ${res.sponsorMechanism}`
       );
@@ -159,13 +193,13 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
   };
 
   const reactEmbedSnippet = tenant
-    ? `import { ChainRailWallet } from '@chainrail/widget';
+    ? `import { ArzRailWallet } from '@arzrail/widget';
 
-// Drop into your Betting App or direct players to the default wallet URL:
+// Drop into your app or direct users to the standalone end-user wallet URL:
 // ${typeof window !== 'undefined' ? window.location.origin : ''}/?tenant=${tenant.id}
 export function PlayerWalletModal() {
   return (
-    <ChainRailWallet
+    <ArzRailWallet
       tenantId="${tenant.id}"
       chainId={${assignedToken?.chainId || tenant.defaultChainId}}
       tokenAddress="${assignedToken?.contractAddress || '0x...'}"
@@ -175,7 +209,7 @@ export function PlayerWalletModal() {
     />
   );
 }`
-    : '';
+    : '// Create an App Tenant in Tenants & Relayer to generate an embed snippet.';
 
   return (
     <div className="space-y-6">
@@ -216,6 +250,7 @@ export function PlayerWalletModal() {
                   }}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
+                  {snapshot.tenants.length === 0 && <option value="">No tenants created yet</option>}
                   {snapshot.tenants.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.name}
@@ -226,7 +261,7 @@ export function PlayerWalletModal() {
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Active Player Wallet
+                  Active User Wallet
                 </label>
                 <select
                   value={activeWallet?.id || ''}
@@ -244,7 +279,7 @@ export function PlayerWalletModal() {
             </div>
 
             {activeWallet && (
-              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
+              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">
                     {activeWallet.vmType === 'TRON' ? 'TRON Account (T...)' : 'EVM Meta-Tx Account'}
@@ -274,6 +309,24 @@ export function PlayerWalletModal() {
                       : ` (0.00 ${activeChain?.nativeSymbol} user paid)`}
                   </span>
                 </div>
+                <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleSyncOnChain}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Sync On-Chain
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleTreasuryCredit}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" /> Credit +$500 Treasury USDC
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -284,12 +337,12 @@ export function PlayerWalletModal() {
             className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900">2. Onboard End-User (Non-Custodial)</h2>
+              <h2 className="text-base font-semibold text-slate-900">2. Provision Non-Custodial Wallet</h2>
               <KeyRound className="w-4 h-4 text-slate-400" />
             </div>
             <p className="text-xs text-slate-500">
               Creates a client-owned {activeChain?.vmType === 'TRON' ? 'TRON Base58Check (T...)' : 'EVM Meta-Tx'} wallet
-              with $500 sandbox USDC to test fee-sponsored swaps.
+              with zero-gas sponsorship. Credit Treasury USDC or deposit on-chain USDC above.
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <input
@@ -297,17 +350,17 @@ export function PlayerWalletModal() {
                 type="email"
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
-                placeholder="player@domain.com"
+                placeholder="user@domain.com"
                 className="sm:col-span-2 px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
               <select
                 value={authMethod}
-                onChange={(e) => setAuthMethod(e.target.value as 'email' | 'google' | 'passkey')}
+                onChange={(e) => setAuthMethod(e.target.value as 'email' | 'passkey' | 'browser-wallet')}
                 className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
               >
-                <option value="email">Email OTP</option>
-                <option value="google">Google OAuth</option>
+                <option value="email">Email (Admin Provision)</option>
                 <option value="passkey">WebAuthn Passkey</option>
+                <option value="browser-wallet">Browser Wallet</option>
               </select>
             </div>
             <div className="flex items-center justify-between gap-3">
@@ -316,8 +369,8 @@ export function PlayerWalletModal() {
               </span>
               <button
                 type="submit"
-                disabled={busy}
-                className="px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={busy || !tenant}
+                className="px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
               >
                 Create Wallet
               </button>
@@ -369,10 +422,10 @@ export function PlayerWalletModal() {
               >
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center font-bold text-xs">
-                    {tenant?.logoMonogram || 'CR'}
+                    {tenant?.logoMonogram || 'AZ'}
                   </div>
                   <div>
-                    <div className="font-semibold text-sm leading-tight">{tenant?.name}</div>
+                    <div className="font-semibold text-sm leading-tight">{tenant?.name || 'ArzRail Wallet'}</div>
                     <div className="text-xs text-white/80 flex items-center gap-1.5">
                       <span>{activeChain?.name || 'Polygon PoS'}</span>
                       <span aria-hidden="true">·</span>

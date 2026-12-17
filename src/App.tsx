@@ -14,6 +14,7 @@ import {
   Lock,
   ExternalLink,
   LogOut,
+  Mail,
 } from 'lucide-react';
 import { api, setAdminBearerToken, type AdminAuthStatus } from './api';
 import type { PlatformSnapshot } from './types';
@@ -26,6 +27,7 @@ import { WalletWidgetView } from './components/WalletWidgetView';
 import { EscrowView } from './components/EscrowView';
 import { ContractsView } from './components/ContractsView';
 import { ApiDocsView } from './components/ApiDocsView';
+import { MailSettingsView } from './components/MailSettingsView';
 import { UserWalletPortal } from './components/UserWalletPortal';
 
 type NavTab =
@@ -35,6 +37,7 @@ type NavTab =
   | 'tenants'
   | 'wallet'
   | 'escrow'
+  | 'mail'
   | 'contracts'
   | 'api';
 
@@ -45,6 +48,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'tenants', label: 'Tenants & Relayer', icon: Building2 },
   { id: 'wallet', label: 'Wallet & Swap', icon: Wallet },
   { id: 'escrow', label: 'Escrow & Settlement', icon: ShieldCheck },
+  { id: 'mail', label: 'SMTP & Mail', icon: Mail },
   { id: 'contracts', label: 'Smart Contracts', icon: FileCode2 },
   { id: 'api', label: 'Docs & API', icon: Terminal },
 ];
@@ -94,7 +98,7 @@ export default function App() {
       setSnapshot(data);
       setLoadError(null);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load ChainRail engine.');
+      setLoadError(err instanceof Error ? err.message : 'Failed to load ArzRail engine.');
     } finally {
       setLoading(false);
     }
@@ -205,7 +209,7 @@ export default function App() {
     setSignerNotice(null);
     const eth = (window as unknown as { ethereum?: ethers.Eip1193Provider }).ethereum;
     if (!eth) {
-      setSignerNotice('No browser EVM extension detected. Sandbox Engine remains fully active.');
+      setSignerNotice('No browser EVM extension detected. Ledger Settlement mode remains fully active.');
       return;
     }
     try {
@@ -236,7 +240,7 @@ export default function App() {
                 <path d="M7.5 12L12 7.5L16.5 12L12 16.5L7.5 12Z" stroke="#60A5FA" strokeWidth="1.75" />
                 <circle cx="12" cy="12" r="1.5" fill="#FFFFFF" />
               </svg>
-              <span className="font-display font-bold text-base text-slate-900">ChainRail Admin</span>
+              <span className="font-display font-bold text-base text-slate-900">ArzRail Admin</span>
             </div>
             <button
               type="button"
@@ -263,7 +267,7 @@ export default function App() {
                   {needsBootstrap ? 'First-Run Admin Setup' : 'Admin Console Sign-In'}
                 </div>
                 <h1 className="mt-1 text-xl font-semibold text-slate-900">
-                  {needsBootstrap ? 'Claim Admin Access' : 'Sign in to ChainRail Admin'}
+                  {needsBootstrap ? 'Claim Admin Access' : 'Sign in to ArzRail Admin'}
                 </h1>
                 <p className="mt-1 text-xs text-slate-600 leading-relaxed">
                   {needsBootstrap
@@ -373,7 +377,7 @@ export default function App() {
             <circle cx="12" cy="12" r="1.5" fill="#FFFFFF" />
           </svg>
           <span className="font-display font-bold text-base tracking-tight text-slate-900 whitespace-nowrap">
-            ChainRail Admin
+            ArzRail Admin
           </span>
         </div>
 
@@ -424,7 +428,7 @@ export default function App() {
           />
           <aside className="relative w-72 max-w-[85vw] bg-white h-full border-r border-slate-200 flex flex-col z-10">
             <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200">
-              <span className="font-display font-bold text-base text-slate-900">ChainRail Admin</span>
+              <span className="font-display font-bold text-base text-slate-900">ArzRail Admin</span>
               <button
                 onClick={() => setMobileNavOpen(false)}
                 className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
@@ -493,7 +497,7 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-slate-400 hidden sm:inline">ChainRail</span>
+              <span className="text-slate-400 hidden sm:inline">ArzRail</span>
               <span className="text-slate-300 hidden sm:inline">/</span>
               <span className="font-medium text-slate-900 truncate">{activeNav.label}</span>
             </div>
@@ -551,7 +555,7 @@ export default function App() {
             </div>
           ) : loadError || !snapshot ? (
             <div className="p-6 rounded-xl border border-rose-200 bg-rose-50 text-sm text-rose-800">
-              {loadError || 'Unable to reach ChainRail backend.'}
+              {loadError || 'Unable to reach ArzRail backend.'}
             </div>
           ) : (
             <>
@@ -588,6 +592,9 @@ export default function App() {
               )}
               {activeTab === 'escrow' && (
                 <EscrowView snapshot={snapshot} onSnapshot={setSnapshot} />
+              )}
+              {activeTab === 'mail' && (
+                <MailSettingsView snapshot={snapshot} onSnapshot={setSnapshot} />
               )}
               {activeTab === 'contracts' && <ContractsView />}
               {activeTab === 'api' && (

@@ -137,6 +137,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
                 onChange={(e) => setTenantId(e.target.value)}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
               >
+                {snapshot.tenants.length === 0 && <option value="">No tenants yet</option>}
                 {snapshot.tenants.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.name}
@@ -151,6 +152,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
                 onChange={(e) => handleTokenChange(e.target.value)}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
               >
+                {snapshot.tokens.length === 0 && <option value="">No tokens deployed yet</option>}
                 {snapshot.tokens.map((tok) => (
                   <option key={tok.id} value={tok.id}>
                     {tok.symbol} ({tok.tokenStandard} · {tok.chainName})
@@ -198,8 +200,8 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
 
           <button
             type="submit"
-            disabled={busy}
-            className="w-full py-2.5 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
+            disabled={busy || !tenantId || !tokenId}
+            className="w-full py-2.5 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
           >
             Lock Escrow Position
           </button>
@@ -226,6 +228,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
               }}
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             >
+              {snapshot.escrows.length === 0 && <option value="">No escrow positions locked yet</option>}
               {snapshot.escrows.map((esc) => (
                 <option key={esc.id} value={esc.id}>
                   {esc.id} — {esc.amount} {esc.tokenSymbol} ({esc.vmType}) [{esc.status}]
@@ -289,35 +292,43 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
-              {snapshot.escrows.map((esc) => (
-                <tr key={esc.id} className="hover:bg-slate-50/70">
-                  <td className="py-3 px-6 font-mono font-medium text-slate-900">{esc.id}</td>
-                  <td className="py-3 px-4 font-mono text-slate-600">{esc.vmType}</td>
-                  <td className="py-3 px-4 font-mono text-slate-600">{shortHex(esc.depositorAddress)}</td>
-                  <td className="py-3 px-4 font-mono text-slate-600">
-                    {esc.recipientAddress ? shortHex(esc.recipientAddress) : 'Pending settlement'}
-                  </td>
-                  <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-900">
-                    {esc.amount} {esc.tokenSymbol}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-slate-500">
-                    {esc.signature ? shortHex(esc.signature, 12, 8) : `Nonce #${esc.nonce}`}
-                  </td>
-                  <td className="py-3 px-6 text-right font-medium">
-                    <span
-                      className={
-                        esc.status === 'SETTLED'
-                          ? 'text-emerald-700'
-                          : esc.status === 'LOCKED'
-                            ? 'text-amber-700'
-                            : 'text-slate-600'
-                      }
-                    >
-                      {esc.status}
-                    </span>
+              {snapshot.escrows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-10 px-6 text-center text-sm text-slate-500">
+                    No escrow positions recorded yet. Deploy a token and lock an escrow position above.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                snapshot.escrows.map((esc) => (
+                  <tr key={esc.id} className="hover:bg-slate-50/70">
+                    <td className="py-3 px-6 font-mono font-medium text-slate-900">{esc.id}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600">{esc.vmType}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600">{shortHex(esc.depositorAddress)}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600">
+                      {esc.recipientAddress ? shortHex(esc.recipientAddress) : 'Pending settlement'}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums font-medium text-slate-900">
+                      {esc.amount} {esc.tokenSymbol}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-slate-500">
+                      {esc.signature ? shortHex(esc.signature, 12, 8) : `Nonce #${esc.nonce}`}
+                    </td>
+                    <td className="py-3 px-6 text-right font-medium">
+                      <span
+                        className={
+                          esc.status === 'SETTLED'
+                            ? 'text-emerald-700'
+                            : esc.status === 'LOCKED'
+                              ? 'text-amber-700'
+                              : 'text-slate-600'
+                        }
+                      >
+                        {esc.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

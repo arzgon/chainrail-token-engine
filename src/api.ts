@@ -2,9 +2,11 @@ import type {
   ChainAdapter,
   DeployedToken,
   LedgerEvent,
+  MailDeliveryRecord,
   PlatformSnapshot,
   RpcPingResult,
   SmartWalletAccount,
+  SmtpPublicConfig,
   TenantApp,
   VMType,
 } from './types';
@@ -52,6 +54,7 @@ export interface PublicPortalSnapshot {
   tokens: DeployedToken[];
   wallets: SmartWalletAccount[];
   events: LedgerEvent[];
+  mailEnabled: boolean;
 }
 
 export const api = {
@@ -69,6 +72,33 @@ export const api = {
   logoutAdmin: () =>
     request<{ ok: boolean }>('/api/v1/admin/logout', {
       method: 'POST',
+    }),
+
+  updateSmtpConfig: (payload: {
+    enabled: boolean;
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass?: string;
+    fromName: string;
+    fromEmail: string;
+    rejectUnauthorized: boolean;
+  }) =>
+    request<{ smtpConfig: SmtpPublicConfig; snapshot: PlatformSnapshot }>('/api/v1/admin/smtp', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  verifySmtp: () =>
+    request<{ ok: boolean; host: string; port: number; error?: string }>('/api/v1/admin/smtp/verify', {
+      method: 'POST',
+    }),
+
+  sendTestMail: (to: string) =>
+    request<{ record: MailDeliveryRecord; snapshot: PlatformSnapshot }>('/api/v1/admin/smtp/test', {
+      method: 'POST',
+      body: JSON.stringify({ to }),
     }),
 
   getPublicPortal: () => request<PublicPortalSnapshot>('/api/v1/public/portal'),
@@ -155,7 +185,7 @@ export const api = {
     contractAddress?: string;
     txHash?: string;
     deployerAddress?: string;
-    deploymentMode?: 'sandbox-vm' | 'live-testnet' | 'live-mainnet';
+    deploymentMode?: 'ledger-settlement' | 'live-testnet' | 'live-mainnet';
   }) =>
     request<{ snapshot: PlatformSnapshot }>('/api/v1/tokens/deploy', {
       method: 'POST',
@@ -176,14 +206,44 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  requestWalletOtp: (payload: { tenantId: string; email: string }) =>
+    request<{ sent: boolean; expiresInMinutes: number }>('/api/v1/wallet/request-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   authWallet: (payload: {
     tenantId: string;
     email: string;
-    authMethod: 'email' | 'google' | 'passkey';
+    authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
+    otpCode?: string;
     chainId?: number;
     ownerEoa?: string;
   }) =>
-    request<{ wallet: SmartWalletAccount; snapshot: PlatformSnapshot }>('/api/v1/wallet/auth', {
+    request<{ wallet: SmartWalletAccount; portal: PublicPortalSnapshot; snapshot?: PlatformSnapshot }>(
+      '/api/v1/wallet/auth',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  syncWalletBalances: (walletId: string) =>
+    request<{ wallet: SmartWalletAccount; onChainUsdc: number; syncedAt: string; portal: PublicPortalSnapshot }>(
+      '/api/v1/wallet/sync-balance',
+      {
+        method: 'POST',
+        body: JSON.stringify({ walletId }),
+      }
+    ),
+
+  adminCreditWallet: (payload: {
+    walletId: string;
+    usdcDelta?: number;
+    tokenId?: string;
+    tokenDelta?: number;
+  }) =>
+    request<{ wallet: SmartWalletAccount; snapshot: PlatformSnapshot }>('/api/v1/admin/wallets/credit', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -194,7 +254,8 @@ export const api = {
       feeSponsoredUsd: number;
       sponsorMechanism: string;
       txHash: string;
-      snapshot: PlatformSnapshot;
+      portal: PublicPortalSnapshot;
+      snapshot?: PlatformSnapshot;
     }>('/api/v1/wallet/gasless-swap', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -205,18 +266,9 @@ export const api = {
       txHash: string;
       feeSponsoredUsd: number;
       sponsorMechanism: string;
-      snapshot: PlatformSnapshot;
+      portal: PublicPortalSnapshot;
+      snapshot?: PlatformSnapshot;
     }>('/api/v1/wallet/gasless-transfer', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  faucetUsdc: (payload: { walletId: string; amountUsd?: number }) =>
-    request<{
-      wallet: SmartWalletAccount;
-      creditedUsd: number;
-      snapshot: PlatformSnapshot;
-    }>('/api/v1/wallet/faucet', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

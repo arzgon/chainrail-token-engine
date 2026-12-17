@@ -25,15 +25,17 @@ export function buildPaymentQrUri(opts: {
     params.set('to', opts.address);
     params.set('amount', String(amt));
     if (opts.tokenSymbol) params.set('token', opts.tokenSymbol);
-    return `chainrail:pay?${params.toString()}`;
+    return `arzrail:pay?${params.toString()}`;
   }
   return opts.address;
 }
 
 export function parsePaymentQrPayload(rawText: string): ParsedQrPayload {
   const trimmed = rawText.trim();
-  if (trimmed.toLowerCase().startsWith('chainrail:pay?')) {
-    const qs = trimmed.slice('chainrail:pay?'.length);
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('arzrail:pay?') || lower.startsWith('chainrail:pay?')) {
+    const prefixLen = lower.startsWith('arzrail:pay?') ? 'arzrail:pay?'.length : 'chainrail:pay?'.length;
+    const qs = trimmed.slice(prefixLen);
     const params = new URLSearchParams(qs);
     const to = (params.get('to') || '').trim();
     const amount = params.get('amount') || undefined;
@@ -78,7 +80,7 @@ export const QrCodeDisplay: React.FC<QrCodeDisplayProps> = ({
   value,
   size = 180,
   label,
-  fileName = 'chainrail-qr.png',
+  fileName = 'arzrail-qr.png',
   showActions = true,
 }) => {
   const [dataUrl, setDataUrl] = useState<string>('');
@@ -361,13 +363,13 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
 
           <form onSubmit={handleManualSubmit} className="pt-3 border-t border-slate-200 space-y-2">
             <label className="block text-xs font-medium text-slate-600">
-              Or paste scanned address / ChainRail payment URI
+              Or paste scanned address / ArzRail payment URI
             </label>
             <div className="flex gap-2">
               <input
                 value={manualUri}
                 onChange={(e) => setManualUri(e.target.value)}
-                placeholder={expectedVmType === 'TRON' ? 'chainrail:pay?to=T...' : 'chainrail:pay?to=0x...'}
+                placeholder={expectedVmType === 'TRON' ? 'arzrail:pay?to=T...' : 'arzrail:pay?to=0x...'}
                 className="flex-1 min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
               />
               <button

@@ -9,6 +9,7 @@ import type {
   EscrowRecord,
   LedgerEvent,
   LedgerEventType,
+  MailDeliveryRecord,
   PlatformSnapshot,
   RpcPingResult,
   SmartWalletAccount,
@@ -16,6 +17,15 @@ import type {
   VMType,
   WebhookDeliveryRecord,
 } from '../src/types.ts';
+import {
+  buildOtpEmailContent,
+  buildReceiptEmailContent,
+  resolveEffectiveSmtp,
+  sendMailViaSmtp,
+  toPublicSmtpConfig,
+  verifySmtpConnection,
+  type StoredSmtpConfig,
+} from './mailer.ts';
 
 interface StoredApiKey extends ApiKeyRecord {
   keyHash: string;
@@ -24,6 +34,12 @@ interface StoredApiKey extends ApiKeyRecord {
 export interface AdminCredHash {
   salt: string;
   hash: string;
+}
+
+interface PendingOtp {
+  codeHash: string;
+  expiresAt: number;
+  attempts: number;
 }
 
 interface InternalStore {
@@ -35,11 +51,13 @@ interface InternalStore {
   escrows: EscrowRecord[];
   events: LedgerEvent[];
   webhookDeliveries: WebhookDeliveryRecord[];
+  mailLogs: MailDeliveryRecord[];
+  smtpConfig: StoredSmtpConfig | null;
   signerNonces: Record<string, number>;
   adminCredHash: AdminCredHash | null;
 }
 
-const STORE_FILE = path.resolve(process.cwd(), 'data/chainrail-store.json');
+const STORE_FILE = path.resolve(process.cwd(), 'data/arzrail-store.json');
 
 const rawSignerKey = process.env.ESCROW_SIGNER_KEY?.trim();
 const escrowSigner =
@@ -63,7 +81,7 @@ function checksum(addr: string): string {
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 function encodeBase58(buffer: Buffer): string {
-  let digits = [0];
+  const digits = [0];
   for (let i = 0; i < buffer.length; i++) {
     let carry = buffer[i];
     for (let j = 0; j < digits.length; j++) {
@@ -87,7 +105,7 @@ function encodeBase58(buffer: Buffer): string {
 }
 
 function decodeBase58(str: string): Buffer | null {
-  let bytes = [0];
+  const bytes = [0];
   for (let i = 0; i < str.length; i++) {
     const value = BASE58_ALPHABET.indexOf(str[i]);
     if (value < 0) return null;
@@ -183,6 +201,7 @@ export function isSafeWebhookUrl(input: string): boolean {
   }
 }
 
+// Canonical EVM & TRON network infrastructure adapters (no mock tenants/tokens/wallets)
 const DEFAULT_CHAINS: ChainAdapter[] = [
   {
     id: 'polygon-pos',
@@ -340,350 +359,31 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
   },
 ];
 
-function createSeedStore(): InternalStore {
-  const signerAddr = escrowSigner.address;
-
-  const tenantBetting: TenantApp = {
-    id: 'ten_apexwager',
-    name: 'ApexWager Sportsbook',
-    slug: 'apexwager',
-    category: 'Betting & Gaming',
-    primaryColor: '#1D4ED8',
-    logoMonogram: 'AW',
-    allowedOrigins: ['https://play.apexwager.io', 'https://staging.apexwager.io'],
-    assignedTokenId: 'tok_apx_pol',
-    defaultChainId: 137,
-    sponsorPolicy: {
-      enabled: true,
-      mode: 'hybrid-relayer',
-      tankBalanceUsd: 1200,
-      dailyBudgetUsd: 250,
-      spentTodayUsd: 42.18,
-      maxTxFeeUsd: 0.15,
-      sponsorOnboarding: true,
-      sponsorSwaps: true,
-      sponsorTransfers: true,
-      sponsorEscrow: true,
-    },
-    webhookUrl: 'https://api.apexwager.io/webhooks/chainrail',
-    webhookSecretHint: 'whsec_...9f2a',
-    escrowSignerAddress: signerAddr,
-    createdAt: '2026-12-01T10:00:00.000Z',
-  };
-
-  const tenantTronArcade: TenantApp = {
-    id: 'ten_novaplay',
-    name: 'NovaPlay TRON & Base',
-    slug: 'novaplay',
-    category: 'Cross-Chain Arcade',
-    primaryColor: '#0F766E',
-    logoMonogram: 'NP',
-    allowedOrigins: ['https://novaplay.gg'],
-    assignedTokenId: 'tok_nva_tron',
-    defaultChainId: 728126428,
-    sponsorPolicy: {
-      enabled: true,
-      mode: 'tron-energy-delegation',
-      tankBalanceUsd: 680,
-      dailyBudgetUsd: 120,
-      spentTodayUsd: 14.92,
-      maxTxFeeUsd: 0.1,
-      sponsorOnboarding: true,
-      sponsorSwaps: true,
-      sponsorTransfers: true,
-      sponsorEscrow: true,
-    },
-    webhookUrl: 'https://hooks.novaplay.gg/settlements',
-    webhookSecretHint: 'whsec_...41c8',
-    escrowSignerAddress: signerAddr,
-    createdAt: '2026-12-05T14:30:00.000Z',
-  };
-
-  const tokenApx: DeployedToken = {
-    id: 'tok_apx_pol',
-    tenantId: tenantBetting.id,
-    chainId: 137,
-    vmType: 'EVM',
-    tokenStandard: 'ERC-20',
-    chainName: 'Polygon PoS',
-    name: 'Apex Chip',
-    symbol: 'APX',
-    decimals: 6,
-    initialSupply: 10_000_000,
-    maxSupply: 10_000_000,
-    circulatingSupply: 10_000_000,
-    contractAddress: deterministicCreate2Address(DEFAULT_CHAINS[0].factoryAddress, 'apexwager:APX:137', 'ChainRailERC20:APX'),
-    deployerAddress: DEFAULT_CHAINS[0].factoryAddress,
-    txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:deploy:APX:137')),
-    paused: false,
-    mintable: false,
-    liquidityPool: {
-      initialized: true,
-      dex: 'Uniswap V3',
-      poolAddress: deterministicCreate2Address(DEFAULT_CHAINS[0].dexFactoryAddress, 'APX:USDC:3000', 'UniV3Pool'),
-      feeTierBps: 3000,
-      usdcReserve: 125_000,
-      tokenReserve: 250_000,
-      priceUsdc: 0.5,
-    },
-    deploymentMode: 'sandbox-vm',
-    createdAt: '2026-12-01T10:15:00.000Z',
-  };
-
-  const tokenNvaTron: DeployedToken = {
-    id: 'tok_nva_tron',
-    tenantId: tenantTronArcade.id,
-    chainId: 728126428,
-    vmType: 'TRON',
-    tokenStandard: 'TRC-20',
-    chainName: 'TRON Mainnet',
-    name: 'Nova TRON Credit',
-    symbol: 'NVA',
-    decimals: 6,
-    initialSupply: 25_000_000,
-    maxSupply: 50_000_000,
-    circulatingSupply: 25_000_000,
-    contractAddress: deterministicCreate2Address(
-      '0x8b4d2c10e8a13f4b56c29d0a11b2c3d4e5f60718',
-      'novaplay:NVA:tron',
-      'ChainRailTRC20:NVA',
-      'TRON'
-    ),
-    deployerAddress: DEFAULT_CHAINS[2].factoryAddress,
-    txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:deploy:NVA:tron')),
-    paused: false,
-    mintable: true,
-    liquidityPool: {
-      initialized: true,
-      dex: 'SunSwap V3',
-      poolAddress: deterministicCreate2Address(
-        '0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3',
-        'NVA:USDC:3000:tron',
-        'SunSwapPool',
-        'TRON'
-      ),
-      feeTierBps: 3000,
-      usdcReserve: 95_000,
-      tokenReserve: 475_000,
-      priceUsdc: 0.2,
-    },
-    deploymentMode: 'sandbox-vm',
-    createdAt: '2026-12-05T15:00:00.000Z',
-  };
-
-  const tokenApxAmoy: DeployedToken = {
-    id: 'tok_apx_amoy',
-    tenantId: tenantBetting.id,
-    chainId: 80002,
-    vmType: 'EVM',
-    tokenStandard: 'ERC-20',
-    chainName: 'Polygon Amoy Testnet',
-    name: 'Apex Chip',
-    symbol: 'APX',
-    decimals: 6,
-    initialSupply: 1_000_000,
-    maxSupply: 5_000_000,
-    circulatingSupply: 1_000_000,
-    contractAddress: deterministicCreate2Address(DEFAULT_CHAINS[1].factoryAddress, 'apexwager:APX:80002', 'ChainRailERC20:APX'),
-    deployerAddress: DEFAULT_CHAINS[1].factoryAddress,
-    txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:deploy:APX:80002')),
-    paused: false,
-    mintable: true,
-    liquidityPool: {
-      initialized: true,
-      dex: 'Uniswap V3',
-      poolAddress: deterministicCreate2Address(DEFAULT_CHAINS[1].dexFactoryAddress, 'APX:USDC:3000:amoy', 'UniV3Pool'),
-      feeTierBps: 3000,
-      usdcReserve: 25_000,
-      tokenReserve: 50_000,
-      priceUsdc: 0.5,
-    },
-    deploymentMode: 'live-testnet',
-    createdAt: '2026-12-02T09:20:00.000Z',
-  };
-
-  const demoWallet1: SmartWalletAccount = {
-    id: 'wal_player_01',
-    tenantId: tenantBetting.id,
-    chainId: 137,
-    vmType: 'EVM',
-    email: 'alex.mercer@apexwager.io',
-    authMethod: 'email',
-    ownerEoa: checksum('0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'),
-    smartAccountAddress: deterministicCreate2Address(
-      DEFAULT_CHAINS[0].relayerVaultAddress,
-      'alex.mercer@apexwager.io:ten_apexwager',
-      'ChainRailRelayerAccount'
-    ),
-    usdcBalance: 1250.0,
-    tokenBalances: {
-      [tokenApx.id]: 1840.5,
-      [tokenApxAmoy.id]: 500,
-    },
-    feesSponsoredUsd: 0.084,
-    energyDelegatedUnits: 0,
-    createdAt: '2026-12-10T11:20:00.000Z',
-  };
-
-  const demoWalletTron: SmartWalletAccount = {
-    id: 'wal_player_02',
-    tenantId: tenantTronArcade.id,
-    chainId: 728126428,
-    vmType: 'TRON',
-    email: 'maya.lin@novaplay.gg',
-    authMethod: 'google',
-    ownerEoa: evmToTronAddress('0x90f79bf6eb2c4f870365e785982e1f101e93b906'),
-    smartAccountAddress: deterministicCreate2Address(
-      '0x33e2b9d4c5e6f708192a3b4c5d6e7f8091a2b3c4',
-      'maya.lin@novaplay.gg:ten_novaplay',
-      'TronDelegatedWallet',
-      'TRON'
-    ),
-    usdcBalance: 640.0,
-    tokenBalances: {
-      [tokenNvaTron.id]: 4200,
-    },
-    feesSponsoredUsd: 0.036,
-    energyDelegatedUnits: 130_000,
-    createdAt: '2026-12-11T16:40:00.000Z',
-  };
-
-  const seedKeys: StoredApiKey[] = [
-    {
-      id: 'key_apx_prod',
-      tenantId: tenantBetting.id,
-      label: 'ApexWager Match Settlement Server',
-      keyPrefix: 'cr_live_apx94f2',
-      keyHash: hashApiKey('cr_live_apx94f2_demo_only_rotate_in_prod'),
-      scopes: ['wallet:auth', 'token:read', 'gasless:swap', 'escrow:settle'],
-      lastUsedAt: '2026-12-16T20:42:00.000Z',
-      createdAt: '2026-12-01T10:05:00.000Z',
-      revoked: false,
-    },
-    {
-      id: 'key_nva_prod',
-      tenantId: tenantTronArcade.id,
-      label: 'NovaPlay TRON & Base Runner',
-      keyPrefix: 'cr_live_nva31c8',
-      keyHash: hashApiKey('cr_live_nva31c8_demo_only_rotate_in_prod'),
-      scopes: ['wallet:auth', 'token:read', 'gasless:swap', 'gasless:transfer'],
-      lastUsedAt: '2026-12-16T18:15:00.000Z',
-      createdAt: '2026-12-05T14:40:00.000Z',
-      revoked: false,
-    },
-  ];
-
-  const seedEscrows: EscrowRecord[] = [
-    {
-      id: 'esc_match_9041',
-      escrowIdBytes32: ethers.keccak256(ethers.toUtf8Bytes('match:9041:apexwager')),
-      tenantId: tenantBetting.id,
-      chainId: 137,
-      vmType: 'EVM',
-      tokenId: tokenApx.id,
-      tokenSymbol: 'APX',
-      depositorAddress: demoWallet1.smartAccountAddress,
-      recipientAddress: null,
-      amount: 250,
-      payoutAmount: null,
-      nonce: 1,
-      deadline: Math.floor(Date.now() / 1000) + 86400,
-      signature: null,
-      signerAddress: signerAddr,
-      status: 'LOCKED',
-      txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:escrow:9041')),
-      createdAt: '2026-12-16T19:30:00.000Z',
-      settledAt: null,
-    },
-  ];
-
-  const seedEvents: LedgerEvent[] = [
-    {
-      id: 'evt_1',
-      timestamp: '2026-12-16T19:30:00.000Z',
-      type: 'ESCROW_LOCKED',
-      chainId: 137,
-      tenantId: tenantBetting.id,
-      summary: 'Locked 250 APX via Meta-Tx Relayer for Match #9041',
-      txHash: seedEscrows[0].txHash,
-      feeSponsoredUsd: 0.004,
-    },
-    {
-      id: 'evt_2',
-      timestamp: '2026-12-16T17:12:00.000Z',
-      type: 'GASLESS_SWAP',
-      chainId: 728126428,
-      tenantId: tenantTronArcade.id,
-      summary: 'TRON Energy-Sponsored Swap: 100 USDC → 500 NVA on SunSwap V3 (0 TRX paid)',
-      txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:swap:tron:nva')),
-      feeSponsoredUsd: 0.002,
-    },
-    {
-      id: 'evt_3',
-      timestamp: '2026-12-15T14:20:00.000Z',
-      type: 'LP_FUNDED',
-      chainId: 728126428,
-      tenantId: tenantTronArcade.id,
-      summary: 'Initialized NVA/USDC SunSwap V3 pool on TRON Mainnet ($95,000 USDC)',
-      txHash: ethers.keccak256(ethers.toUtf8Bytes('seed:lp:NVA:tron')),
-      feeSponsoredUsd: 0,
-    },
-    {
-      id: 'evt_4',
-      timestamp: '2026-12-01T10:15:00.000Z',
-      type: 'TOKEN_DEPLOYED',
-      chainId: 137,
-      tenantId: tenantBetting.id,
-      summary: 'MultiTokenFactory deployed Apex Chip (APX) on Polygon PoS via CREATE2',
-      txHash: tokenApx.txHash,
-      feeSponsoredUsd: 0,
-    },
-  ];
-
-  const seedWebhooks: WebhookDeliveryRecord[] = [
-    {
-      id: 'wh_seed_1',
-      tenantId: tenantBetting.id,
-      eventType: 'ESCROW_LOCKED',
-      webhookUrl: tenantBetting.webhookUrl,
-      signatureHeader: 't=1765913400,v1=9f4a81c2e7701d9e8a45b2019c14f88721d33f7a0b6c4a129e8d01a3b7c25f04',
-      payloadPreview: '{"event":"ESCROW_LOCKED","escrowId":"esc_match_9041","amount":250,"symbol":"APX"}',
-      status: 'signed_dispatched',
-      timestamp: '2026-12-16T19:30:01.000Z',
-    },
-    {
-      id: 'wh_seed_2',
-      tenantId: tenantTronArcade.id,
-      eventType: 'GASLESS_SWAP',
-      webhookUrl: tenantTronArcade.webhookUrl,
-      signatureHeader: 't=1765905120,v1=3b2d9c8e14a7f6052218c90a4d5e6f718293a4b5c6d7e8f901a2b3c4d5e6f708',
-      payloadPreview: '{"event":"GASLESS_SWAP","usdcIn":100,"tokenOut":500,"symbol":"NVA"}',
-      status: 'signed_dispatched',
-      timestamp: '2026-12-16T17:12:01.000Z',
-    },
-  ];
-
+function createEmptyProductionStore(): InternalStore {
   return {
     chains: DEFAULT_CHAINS,
-    tenants: [tenantBetting, tenantTronArcade],
-    apiKeys: seedKeys,
-    tokens: [tokenApx, tokenNvaTron, tokenApxAmoy],
-    wallets: [demoWallet1, demoWalletTron],
-    escrows: seedEscrows,
-    events: seedEvents,
-    webhookDeliveries: seedWebhooks,
+    tenants: [],
+    apiKeys: [],
+    tokens: [],
+    wallets: [],
+    escrows: [],
+    events: [],
+    webhookDeliveries: [],
+    mailLogs: [],
+    smtpConfig: null,
     signerNonces: {
-      [signerAddr]: 2,
+      [escrowSigner.address]: 1,
     },
     adminCredHash: null,
   };
 }
 
-class ChainEngineStore {
+class ArzRailEngineStore {
   private store: InternalStore;
+  private pendingOtps = new Map<string, PendingOtp>();
 
   constructor() {
-    this.store = this.loadPersistedStore() || createSeedStore();
+    this.store = this.loadPersistedStore() || createEmptyProductionStore();
     this.persistStore();
   }
 
@@ -692,22 +392,19 @@ class ChainEngineStore {
       if (!fs.existsSync(STORE_FILE)) return null;
       const raw = fs.readFileSync(STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as Partial<InternalStore>;
-      if (!Array.isArray(parsed.chains) || !Array.isArray(parsed.tenants) || !Array.isArray(parsed.tokens)) {
-        return null;
-      }
-      const fallback = createSeedStore();
+      if (!Array.isArray(parsed.chains)) return null;
       return {
         chains: parsed.chains,
-        tenants: parsed.tenants,
-        apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : fallback.apiKeys,
-        tokens: parsed.tokens,
-        wallets: Array.isArray(parsed.wallets) ? parsed.wallets : fallback.wallets,
-        escrows: Array.isArray(parsed.escrows) ? parsed.escrows : fallback.escrows,
-        events: Array.isArray(parsed.events) ? parsed.events : fallback.events,
-        webhookDeliveries: Array.isArray(parsed.webhookDeliveries)
-          ? parsed.webhookDeliveries
-          : fallback.webhookDeliveries,
-        signerNonces: parsed.signerNonces || fallback.signerNonces,
+        tenants: Array.isArray(parsed.tenants) ? parsed.tenants : [],
+        apiKeys: Array.isArray(parsed.apiKeys) ? parsed.apiKeys : [],
+        tokens: Array.isArray(parsed.tokens) ? parsed.tokens : [],
+        wallets: Array.isArray(parsed.wallets) ? parsed.wallets : [],
+        escrows: Array.isArray(parsed.escrows) ? parsed.escrows : [],
+        events: Array.isArray(parsed.events) ? parsed.events : [],
+        webhookDeliveries: Array.isArray(parsed.webhookDeliveries) ? parsed.webhookDeliveries : [],
+        mailLogs: Array.isArray(parsed.mailLogs) ? parsed.mailLogs : [],
+        smtpConfig: parsed.smtpConfig ?? null,
+        signerNonces: parsed.signerNonces || { [escrowSigner.address]: 1 },
         adminCredHash: parsed.adminCredHash ?? null,
       };
     } catch {
@@ -725,7 +422,7 @@ class ChainEngineStore {
       fs.writeFileSync(tmp, JSON.stringify(this.store, null, 2), 'utf8');
       fs.renameSync(tmp, STORE_FILE);
     } catch (err) {
-      console.error('ChainRail store persistence warning:', err);
+      console.error('ArzRail store persistence warning:', err);
     }
   }
 
@@ -748,8 +445,48 @@ class ChainEngineStore {
       escrows: this.store.escrows,
       events: this.store.events,
       webhookDeliveries: this.store.webhookDeliveries,
+      smtpConfig: toPublicSmtpConfig(this.store.smtpConfig),
+      mailLogs: this.store.mailLogs,
       escrowSignerAddress: escrowSigner.address,
     };
+  }
+
+  getPublicPortalSnapshot() {
+    const smtp = toPublicSmtpConfig(this.store.smtpConfig);
+    return {
+      chains: this.store.chains,
+      tenants: this.store.tenants,
+      tokens: this.store.tokens,
+      wallets: this.store.wallets.map((w) => ({
+        id: w.id,
+        tenantId: w.tenantId,
+        chainId: w.chainId,
+        vmType: w.vmType,
+        email: w.email,
+        authMethod: w.authMethod,
+        ownerEoa: w.ownerEoa,
+        smartAccountAddress: w.smartAccountAddress,
+        usdcBalance: w.usdcBalance,
+        tokenBalances: w.tokenBalances,
+        feesSponsoredUsd: w.feesSponsoredUsd,
+        energyDelegatedUnits: w.energyDelegatedUnits,
+        createdAt: w.createdAt,
+      })),
+      events: this.store.events.slice(0, 20),
+      mailEnabled: smtp.enabled && Boolean(smtp.host),
+    };
+  }
+
+  verifyTenantApiKey(rawKey: string, requiredScope?: string): TenantApp | null {
+    const candidateHash = hashApiKey(rawKey);
+    const match = this.store.apiKeys.find((k) => !k.revoked && k.keyHash === candidateHash);
+    if (!match) return null;
+    if (requiredScope && !match.scopes.includes(requiredScope)) return null;
+    const tenant = this.store.tenants.find((t) => t.id === match.tenantId);
+    if (!tenant) return null;
+    match.lastUsedAt = new Date().toISOString();
+    this.persistStore();
+    return tenant;
   }
 
   private pushEvent(event: Omit<LedgerEvent, 'id' | 'timestamp'>): LedgerEvent {
@@ -758,28 +495,166 @@ class ChainEngineStore {
       id: `evt_${crypto.randomBytes(4).toString('hex')}`,
       timestamp: new Date().toISOString(),
     };
-    this.store.events = [full, ...this.store.events].slice(0, 80);
+    this.store.events = [full, ...this.store.events].slice(0, 100);
     return full;
   }
 
-  private dispatchWebhook(
+  private pushMailLog(record: MailDeliveryRecord): void {
+    this.store.mailLogs = [record, ...this.store.mailLogs].slice(0, 60);
+    this.persistStore();
+  }
+
+  updateSmtpConfig(input: Partial<StoredSmtpConfig>): ReturnType<typeof toPublicSmtpConfig> {
+    const current = resolveEffectiveSmtp(this.store.smtpConfig).config;
+    const next: StoredSmtpConfig = {
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : current.enabled,
+      host: input.host !== undefined ? input.host.trim() : current.host,
+      port: input.port !== undefined ? Math.min(65535, Math.max(1, Number(input.port) || 587)) : current.port,
+      secure: input.secure !== undefined ? Boolean(input.secure) : current.secure,
+      user: input.user !== undefined ? input.user.trim() : current.user,
+      pass: input.pass !== undefined && input.pass.length > 0 ? input.pass : this.store.smtpConfig?.pass || '',
+      fromName: input.fromName !== undefined ? input.fromName.trim() : current.fromName,
+      fromEmail: input.fromEmail !== undefined ? input.fromEmail.trim() : current.fromEmail,
+      rejectUnauthorized:
+        input.rejectUnauthorized !== undefined ? Boolean(input.rejectUnauthorized) : current.rejectUnauthorized,
+    };
+
+    if (next.enabled && !next.host) {
+      throw new Error('SMTP host is required when mail delivery is enabled.');
+    }
+
+    this.store.smtpConfig = next;
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId: 137,
+      tenantId: 'platform',
+      summary: `Updated SMTP / Docker Mailserver settings (${next.host || 'unconfigured'}:${next.port})`,
+      txHash: deterministicTxHash(`smtp:${next.host}:${next.port}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return toPublicSmtpConfig(this.store.smtpConfig);
+  }
+
+  async verifySmtp() {
+    return verifySmtpConnection(this.store.smtpConfig);
+  }
+
+  async sendTestMail(recipientEmail: string): Promise<MailDeliveryRecord> {
+    const cleanTo = recipientEmail.trim();
+    if (!cleanTo || !cleanTo.includes('@')) {
+      throw new Error('A valid recipient email address is required.');
+    }
+    const record = await sendMailViaSmtp(this.store.smtpConfig, {
+      to: cleanTo,
+      subject: 'ArzRail SMTP & Docker Mailserver Test',
+      text: `This is a live SMTP verification email from your ArzRail instance (${new Date().toISOString()}).`,
+      html: `<div style="font-family:sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:10px;max-width:480px">
+        <h2 style="margin:0 0 8px;font-size:18px;color:#0f172a">ArzRail Mail Delivery Verified</h2>
+        <p style="margin:0;font-size:14px;color:#334155">Your SMTP / Docker Mailserver relay is connected and ready for user OTP authentication and transaction receipts.</p>
+      </div>`,
+      kind: 'test',
+    });
+    this.pushMailLog(record);
+    if (record.status === 'failed') {
+      throw new Error(record.error || 'SMTP test email failed.');
+    }
+    return record;
+  }
+
+  async requestWalletOtp(tenantId: string, email: string): Promise<{ sent: boolean; expiresInMinutes: number }> {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Please enter a valid email address.');
+    }
+
+    const { config } = resolveEffectiveSmtp(this.store.smtpConfig);
+    if (!config.enabled || !config.host) {
+      throw new Error('SMTP mail delivery is not configured yet. Set up your Docker Mailserver in /admin -> SMTP & Mail.');
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const expiresMinutes = 10;
+    const key = `${tenant.id}:${cleanEmail}`;
+    this.pendingOtps.set(key, {
+      codeHash: crypto.createHash('sha256').update(`${key}:${code}`).digest('hex'),
+      expiresAt: Date.now() + expiresMinutes * 60 * 1000,
+      attempts: 0,
+    });
+
+    const content = buildOtpEmailContent({
+      tenantName: tenant.name,
+      code,
+      expiresMinutes,
+    });
+
+    const log = await sendMailViaSmtp(this.store.smtpConfig, {
+      to: cleanEmail,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+      kind: 'otp',
+    });
+    this.pushMailLog(log);
+
+    if (log.status === 'failed') {
+      this.pendingOtps.delete(key);
+      throw new Error(log.error || 'Failed to send verification email.');
+    }
+
+    return { sent: true, expiresInMinutes: expiresMinutes };
+  }
+
+  private async dispatchWebhook(
     tenant: TenantApp,
     eventType: LedgerEventType,
     payload: Record<string, unknown>
-  ): void {
+  ): Promise<void> {
     const timestamp = Math.floor(Date.now() / 1000);
-    const bodyStr = JSON.stringify({ event: eventType, ...payload });
+    const bodyStr = JSON.stringify({ event: eventType, tenantId: tenant.id, timestamp, ...payload });
     const signingKey = `${tenant.webhookSecretHint}:${escrowSigner.address.slice(0, 12)}`;
     const sigHex = crypto
       .createHmac('sha256', signingKey)
       .update(`${timestamp}.${bodyStr}`)
       .digest('hex');
+    const signatureHeader = `t=${timestamp},v1=${sigHex}`;
 
-    let status: WebhookDeliveryRecord['status'] = 'signed_dispatched';
-    if (!tenant.webhookUrl) {
-      status = 'skipped_no_url';
-    } else if (!isSafeWebhookUrl(tenant.webhookUrl)) {
-      status = 'blocked_ssrf';
+    let status: WebhookDeliveryRecord['status'] = 'skipped_no_url';
+    let httpStatus: number | undefined;
+    let errorMsg: string | undefined;
+
+    if (tenant.webhookUrl) {
+      if (!isSafeWebhookUrl(tenant.webhookUrl)) {
+        status = 'blocked_ssrf';
+        errorMsg = 'Blocked unsafe or private network URL';
+      } else {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4000);
+        try {
+          const res = await fetch(tenant.webhookUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-ArzRail-Signature': signatureHeader,
+            },
+            body: bodyStr,
+            signal: controller.signal,
+          });
+          httpStatus = res.status;
+          status = res.ok ? 'delivered' : 'failed';
+          if (!res.ok) {
+            errorMsg = `HTTP ${res.status}`;
+          }
+        } catch (err) {
+          status = 'failed';
+          errorMsg = err instanceof Error ? err.message : 'Delivery error';
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
     }
 
     const record: WebhookDeliveryRecord = {
@@ -787,13 +662,46 @@ class ChainEngineStore {
       tenantId: tenant.id,
       eventType,
       webhookUrl: tenant.webhookUrl || 'Not configured',
-      signatureHeader: `t=${timestamp},v1=${sigHex}`,
+      signatureHeader,
       payloadPreview: bodyStr.slice(0, 180),
       status,
+      httpStatus,
+      error: errorMsg,
       timestamp: new Date().toISOString(),
     };
 
     this.store.webhookDeliveries = [record, ...this.store.webhookDeliveries].slice(0, 50);
+    this.persistStore();
+  }
+
+  private maybeSendReceiptEmail(
+    wallet: SmartWalletAccount,
+    tenant: TenantApp,
+    chain: ChainAdapter,
+    title: string,
+    summary: string,
+    txHash: string
+  ): void {
+    const { config } = resolveEffectiveSmtp(this.store.smtpConfig);
+    if (!config.enabled || !config.host || !wallet.email) return;
+
+    const mail = buildReceiptEmailContent({
+      tenantName: tenant.name,
+      title,
+      summary,
+      txHash,
+      chainName: chain.name,
+    });
+
+    void sendMailViaSmtp(this.store.smtpConfig, {
+      to: wallet.email,
+      subject: mail.subject,
+      text: mail.text,
+      html: mail.html,
+      kind: 'receipt',
+    }).then((log) => {
+      this.pushMailLog(log);
+    });
   }
 
   private chargeSponsorTank(
@@ -820,7 +728,7 @@ class ChainEngineStore {
       throw new Error(`Tenant daily sponsor budget ($${policy.dailyBudgetUsd}) exhausted.`);
     }
     if (policy.tankBalanceUsd < feeUsd) {
-      throw new Error(`Tenant Sponsor Vault Tank is empty. Fund the Sponsor Tank in Tenants & Branding.`);
+      throw new Error('Tenant Sponsor Vault Tank has insufficient balance. Top up the Sponsor Tank in Tenants & Relayer.');
     }
 
     policy.spentTodayUsd = Number((policy.spentTodayUsd + feeUsd).toFixed(4));
@@ -946,56 +854,33 @@ class ChainEngineStore {
     try {
       if (chain.vmType === 'TRON') {
         const endpoint = `${chain.rpcUrl.replace(/\/$/, '')}/wallet/getnowblock`;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (process.env.TRON_PRO_API_KEY?.trim()) {
+          headers['TRON-PRO-API-KEY'] = process.env.TRON_PRO_API_KEY.trim();
+        }
         const res = await fetch(endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: '{}',
           signal: controller.signal,
         });
         const latencyMs = Date.now() - start;
         if (!res.ok) {
-          return {
-            chainId,
-            ok: false,
-            blockHeight: null,
-            latencyMs,
-            checkedAt,
-            error: `HTTP ${res.status}`,
-          };
+          return { chainId, ok: false, blockHeight: null, latencyMs, checkedAt, error: `HTTP ${res.status}` };
         }
-        const data = (await res.json()) as {
-          block_header?: { raw_data?: { number?: number } };
-        };
+        const data = (await res.json()) as { block_header?: { raw_data?: { number?: number } } };
         const blockHeight = data?.block_header?.raw_data?.number ?? null;
-        return {
-          chainId,
-          ok: blockHeight !== null,
-          blockHeight,
-          latencyMs,
-          checkedAt,
-        };
+        return { chainId, ok: blockHeight !== null, blockHeight, latencyMs, checkedAt };
       } else {
         const res = await fetch(chain.rpcUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'eth_blockNumber',
-            params: [],
-          }),
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }),
           signal: controller.signal,
         });
         const latencyMs = Date.now() - start;
         if (!res.ok) {
-          return {
-            chainId,
-            ok: false,
-            blockHeight: null,
-            latencyMs,
-            checkedAt,
-            error: `HTTP ${res.status}`,
-          };
+          return { chainId, ok: false, blockHeight: null, latencyMs, checkedAt, error: `HTTP ${res.status}` };
         }
         const data = (await res.json()) as { result?: string; error?: { message?: string } };
         if (data?.result && typeof data.result === 'string') {
@@ -1070,8 +955,7 @@ class ChainEngineStore {
         : cleanName.slice(0, 2).toUpperCase();
 
     const defaultChain = this.getChain(input.defaultChainId || 137);
-    const mode =
-      defaultChain?.vmType === 'TRON' ? 'tron-energy-delegation' : 'hybrid-relayer';
+    const mode = defaultChain?.vmType === 'TRON' ? 'tron-energy-delegation' : 'hybrid-relayer';
 
     const tenant: TenantApp = {
       id,
@@ -1086,7 +970,7 @@ class ChainEngineStore {
       sponsorPolicy: {
         enabled: true,
         mode,
-        tankBalanceUsd: 500,
+        tankBalanceUsd: Number(input.dailyBudgetUsd) || 100,
         dailyBudgetUsd: Math.max(10, Number(input.dailyBudgetUsd) || 100),
         spentTodayUsd: 0,
         maxTxFeeUsd: 0.15,
@@ -1106,7 +990,7 @@ class ChainEngineStore {
       type: 'ADMIN_ACTION',
       chainId: tenant.defaultChainId,
       tenantId: tenant.id,
-      summary: `Provisioned tenant "${tenant.name}" with Custom Fee Sponsor Tank ($500.00)`,
+      summary: `Provisioned tenant "${tenant.name}" with Custom Fee Sponsor Tank ($${tenant.sponsorPolicy.tankBalanceUsd.toFixed(2)})`,
       txHash: deterministicTxHash(`tenant:${tenant.id}`),
       feeSponsoredUsd: 0,
     });
@@ -1175,7 +1059,7 @@ class ChainEngineStore {
     if (!tenant) throw new Error('Tenant not found.');
 
     const randomSecret = crypto.randomBytes(20).toString('hex');
-    const prefix = `cr_live_${randomSecret.slice(0, 8)}`;
+    const prefix = `az_live_${randomSecret.slice(0, 8)}`;
     const rawSecret = `${prefix}_${randomSecret.slice(8)}`;
 
     const stored: StoredApiKey = {
@@ -1255,7 +1139,7 @@ class ChainEngineStore {
         : deterministicCreate2Address(
             factoryHex,
             `${tenant.id}:${symbol}:${chain.chainId}:${Date.now()}`,
-            `${chain.vmType === 'TRON' ? 'ChainRailTRC20' : 'ChainRailERC20'}:${symbol}`,
+            `${chain.vmType === 'TRON' ? 'ArzRailTRC20' : 'ArzRailERC20'}:${symbol}`,
             chain.vmType
           );
 
@@ -1295,7 +1179,7 @@ class ChainEngineStore {
         tokenReserve: 0,
         priceUsdc: 0,
       },
-      deploymentMode: input.deploymentMode || (chain.role === 'Testnet' ? 'live-testnet' : 'sandbox-vm'),
+      deploymentMode: input.deploymentMode || (chain.role === 'Testnet' ? 'live-testnet' : 'ledger-settlement'),
       createdAt: new Date().toISOString(),
     };
 
@@ -1425,9 +1309,11 @@ class ChainEngineStore {
   authenticateWallet(input: {
     tenantId: string;
     email: string;
-    authMethod: 'email' | 'google' | 'passkey';
+    authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
+    otpCode?: string;
     chainId?: number;
     ownerEoa?: string;
+    trustedPartnerApiCall?: boolean;
   }): SmartWalletAccount {
     const tenant = this.store.tenants.find((t) => t.id === input.tenantId);
     if (!tenant) throw new Error('Tenant not found.');
@@ -1435,6 +1321,29 @@ class ChainEngineStore {
     const cleanEmail = input.email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
       throw new Error('Valid email is required for wallet authentication.');
+    }
+
+    // Require real OTP verification when authenticating via email (unless called directly by an authenticated partner backend with a valid API key)
+    if (input.authMethod === 'email' && !input.trustedPartnerApiCall) {
+      const otpKey = `${tenant.id}:${cleanEmail}`;
+      const pending = this.pendingOtps.get(otpKey);
+      const code = (input.otpCode || '').trim();
+      if (!pending || pending.expiresAt < Date.now()) {
+        this.pendingOtps.delete(otpKey);
+        throw new Error('Verification code expired or not requested. Request an OTP code first.');
+      }
+      pending.attempts += 1;
+      if (pending.attempts > 5) {
+        this.pendingOtps.delete(otpKey);
+        throw new Error('Too many invalid OTP attempts. Request a new code.');
+      }
+      const candidateHash = crypto.createHash('sha256').update(`${otpKey}:${code}`).digest('hex');
+      const a = Buffer.from(candidateHash, 'hex');
+      const b = Buffer.from(pending.codeHash, 'hex');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        throw new Error('Invalid email verification code.');
+      }
+      this.pendingOtps.delete(otpKey);
     }
 
     const assignedToken = this.store.tokens.find((t) => t.id === tenant.assignedTokenId);
@@ -1460,17 +1369,12 @@ class ChainEngineStore {
     const smartAccountAddress = deterministicCreate2Address(
       relayerHex,
       `${cleanEmail}:${tenant.id}:${chain.chainId}`,
-      `${chain.vmType === 'TRON' ? 'TronDelegatedWallet' : 'ChainRailRelayerAccount'}:${rawOwnerHex}`,
+      `${chain.vmType === 'TRON' ? 'TronDelegatedWallet' : 'ArzRailRelayerAccount'}:${rawOwnerHex}`,
       chain.vmType
     );
 
     const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'onboarding');
     const energyDelegatedUnits = chain.vmType === 'TRON' && feeSponsoredUsd > 0 ? 65_000 : 0;
-
-    const tokenBalances: Record<string, number> = {};
-    if (tenant.assignedTokenId) {
-      tokenBalances[tenant.assignedTokenId] = 100;
-    }
 
     const wallet: SmartWalletAccount = {
       id: `wal_${crypto.randomBytes(4).toString('hex')}`,
@@ -1481,8 +1385,8 @@ class ChainEngineStore {
       authMethod: input.authMethod || 'email',
       ownerEoa: ownerAddress,
       smartAccountAddress,
-      usdcBalance: 500,
-      tokenBalances,
+      usdcBalance: 0,
+      tokenBalances: {},
       feesSponsoredUsd: feeSponsoredUsd,
       energyDelegatedUnits,
       createdAt: new Date().toISOString(),
@@ -1502,22 +1406,95 @@ class ChainEngineStore {
     return wallet;
   }
 
-  faucetUsdc(walletId: string, requestedAmount = 250): { wallet: SmartWalletAccount; creditedUsd: number } {
+  async syncWalletBalances(walletId: string): Promise<{
+    wallet: SmartWalletAccount;
+    onChainUsdc: number;
+    syncedAt: string;
+  }> {
     const wallet = this.store.wallets.find((w) => w.id === walletId);
     if (!wallet) throw new Error('Wallet not found.');
-    const creditedUsd = Math.min(250, Math.max(10, Number(requestedAmount) || 250));
-    wallet.usdcBalance = Number((wallet.usdcBalance + creditedUsd).toFixed(2));
+    const chain = this.getChain(wallet.chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('RPC endpoint blocked by host safety checks.');
+    }
 
+    let onChainUsdc = wallet.usdcBalance;
+    if (chain.vmType === 'EVM') {
+      const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true });
+      const usdcContract = new ethers.Contract(
+        chain.usdcAddress,
+        ['function balanceOf(address owner) view returns (uint256)'],
+        provider
+      );
+      const rawUsdc = (await usdcContract.balanceOf(wallet.smartAccountAddress)) as bigint;
+      onChainUsdc = Number(ethers.formatUnits(rawUsdc, 6));
+      wallet.usdcBalance = onChainUsdc;
+
+      const tenantTokens = this.store.tokens.filter(
+        (t) => t.tenantId === wallet.tenantId && t.chainId === chain.chainId && t.deploymentMode !== 'ledger-settlement'
+      );
+      for (const tok of tenantTokens) {
+        const tokContract = new ethers.Contract(
+          tok.contractAddress,
+          ['function balanceOf(address owner) view returns (uint256)'],
+          provider
+        );
+        const rawTok = (await tokContract.balanceOf(wallet.smartAccountAddress)) as bigint;
+        wallet.tokenBalances[tok.id] = Number(ethers.formatUnits(rawTok, tok.decimals));
+      }
+      this.persistStore();
+    } else {
+      const base = chain.rpcUrl.replace(/\/$/, '');
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (process.env.TRON_PRO_API_KEY?.trim()) {
+        headers['TRON-PRO-API-KEY'] = process.env.TRON_PRO_API_KEY.trim();
+      }
+      const res = await fetch(`${base}/v1/accounts/${encodeURIComponent(wallet.smartAccountAddress)}`, { headers });
+      if (res.ok) {
+        const data = (await res.json()) as { data?: Array<{ trc20?: Array<Record<string, string>> }> };
+        const trc20List = data?.data?.[0]?.trc20 || [];
+        for (const entry of trc20List) {
+          if (entry[chain.usdcAddress]) {
+            onChainUsdc = Number(entry[chain.usdcAddress]) / 1e6;
+            wallet.usdcBalance = onChainUsdc;
+          }
+        }
+        this.persistStore();
+      }
+    }
+
+    return {
+      wallet,
+      onChainUsdc,
+      syncedAt: new Date().toISOString(),
+    };
+  }
+
+  adminCreditWallet(walletId: string, usdcDelta: number, tokenId?: string, tokenDelta?: number): SmartWalletAccount {
+    const wallet = this.store.wallets.find((w) => w.id === walletId);
+    if (!wallet) throw new Error('Wallet not found.');
+    const usdcAmt = Number(usdcDelta) || 0;
+    if (usdcAmt !== 0) {
+      if (wallet.usdcBalance + usdcAmt < 0) throw new Error('Resulting USDC balance cannot be negative.');
+      wallet.usdcBalance = Number((wallet.usdcBalance + usdcAmt).toFixed(4));
+    }
+    if (tokenId && tokenDelta) {
+      const tokAmt = Number(tokenDelta);
+      const cur = wallet.tokenBalances[tokenId] || 0;
+      if (cur + tokAmt < 0) throw new Error('Resulting token balance cannot be negative.');
+      wallet.tokenBalances[tokenId] = Number((cur + tokAmt).toFixed(4));
+    }
     this.pushEvent({
-      type: 'SPONSOR_FUNDED',
+      type: 'ADMIN_ACTION',
       chainId: wallet.chainId,
       tenantId: wallet.tenantId,
-      summary: `Sandbox USDC Faucet: +${creditedUsd} USDC → ${wallet.smartAccountAddress.slice(0, 8)}...`,
-      txHash: deterministicTxHash(`faucet:${wallet.id}:${creditedUsd}`),
+      summary: `Treasury settlement credit to ${wallet.email} (${usdcAmt ? `+$${usdcAmt} USDC` : ''}${tokenDelta ? ` +${tokenDelta} tokens` : ''})`,
+      txHash: deterministicTxHash(`credit:${wallet.id}:${usdcAmt}`),
       feeSponsoredUsd: 0,
     });
     this.persistStore();
-    return { wallet, creditedUsd };
+    return wallet;
   }
 
   gaslessSwap(input: {
@@ -1575,21 +1552,23 @@ class ChainEngineStore {
         : 'Custom EIP-2771 Meta-Tx Relayer Vault (0 POL/ETH paid)';
 
     const txHash = deterministicTxHash(`swap:${wallet.id}:${token.id}:${usdcIn}`);
+    const summary = `Fee-Sponsored Swap: ${usdcIn} USDC → ${tokenOut} ${token.symbol} on ${token.liquidityPool.dex}`;
     this.pushEvent({
       type: 'GASLESS_SWAP',
       chainId: token.chainId,
       tenantId: tenant.id,
-      summary: `Fee-Sponsored Swap: ${usdcIn} USDC → ${tokenOut} ${token.symbol} on ${token.liquidityPool.dex}`,
+      summary,
       txHash,
       feeSponsoredUsd,
     });
-    this.dispatchWebhook(tenant, 'GASLESS_SWAP', {
+    void this.dispatchWebhook(tenant, 'GASLESS_SWAP', {
       walletAddress: wallet.smartAccountAddress,
       usdcIn,
       tokenOut,
       symbol: token.symbol,
       txHash,
     });
+    this.maybeSendReceiptEmail(wallet, tenant, chain, `Swapped ${usdcIn} USDC → ${tokenOut} ${token.symbol}`, summary, txHash);
     this.persistStore();
 
     return { wallet, tokenOut, feeSponsoredUsd, sponsorMechanism, txHash };
@@ -1645,21 +1624,23 @@ class ChainEngineStore {
         : 'Custom EIP-2771 Meta-Tx Relayer';
 
     const txHash = deterministicTxHash(`transfer:${wallet.id}:${input.toAddress}:${amount}`);
+    const summary = `Fee-Sponsored Transfer: ${amount} ${token.symbol} → ${input.toAddress.slice(0, 8)}...`;
     this.pushEvent({
       type: 'GASLESS_TRANSFER',
       chainId: token.chainId,
       tenantId: tenant.id,
-      summary: `Fee-Sponsored Transfer: ${amount} ${token.symbol} → ${input.toAddress.slice(0, 8)}...`,
+      summary,
       txHash,
       feeSponsoredUsd,
     });
-    this.dispatchWebhook(tenant, 'GASLESS_TRANSFER', {
+    void this.dispatchWebhook(tenant, 'GASLESS_TRANSFER', {
       from: wallet.smartAccountAddress,
       to: input.toAddress,
       amount,
       symbol: token.symbol,
       txHash,
     });
+    this.maybeSendReceiptEmail(wallet, tenant, chain, `Sent ${amount} ${token.symbol}`, summary, txHash);
     this.persistStore();
 
     return { wallet, txHash, feeSponsoredUsd, sponsorMechanism };
@@ -1737,7 +1718,7 @@ class ChainEngineStore {
       txHash,
       feeSponsoredUsd,
     });
-    this.dispatchWebhook(tenant, 'ESCROW_LOCKED', {
+    void this.dispatchWebhook(tenant, 'ESCROW_LOCKED', {
       escrowId: record.id,
       depositor: record.depositorAddress,
       amount: record.amount,
@@ -1793,7 +1774,7 @@ class ChainEngineStore {
     const scaledPayout = ethers.parseUnits(payoutAmount.toString(), token.decimals);
 
     const domain = {
-      name: escrow.vmType === 'TRON' ? 'ChainRailTronEscrow' : 'ChainRailEscrowRouter',
+      name: escrow.vmType === 'TRON' ? 'ArzRailTronEscrow' : 'ArzRailEscrowRouter',
       version: '1',
       chainId: chain.chainId,
       verifyingContract: routerEvmHex,
@@ -1859,7 +1840,7 @@ class ChainEngineStore {
       txHash: escrow.txHash,
       feeSponsoredUsd,
     });
-    this.dispatchWebhook(tenant, 'ESCROW_SETTLED', {
+    void this.dispatchWebhook(tenant, 'ESCROW_SETTLED', {
       escrowId: escrow.id,
       recipient: recipientDisplay,
       payoutAmount,
@@ -1898,4 +1879,4 @@ class ChainEngineStore {
   }
 }
 
-export const chainEngine = new ChainEngineStore();
+export const chainEngine = new ArzRailEngineStore();

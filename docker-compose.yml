@@ -1,0 +1,75 @@
+services:
+  arzrail:
+    image: ${ARZRAIL_IMAGE:-ghcr.io/arzgon/chainrail-token-engine:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: arzrail-engine
+    restart: unless-stopped
+    ports:
+      - "${ARZRAIL_BIND_IP:-0.0.0.0}:${ARZRAIL_PORT:-3000}:${PORT:-3000}"
+    environment:
+      NODE_ENV: production
+      PORT: ${PORT:-3000}
+      APP_URL: ${APP_URL:-http://localhost:${ARZRAIL_PORT:-3000}}
+      ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
+      ESCROW_SIGNER_KEY: ${ESCROW_SIGNER_KEY:-}
+      RELAYER_PRIVATE_KEY: ${RELAYER_PRIVATE_KEY:-}
+      TRON_PRO_API_KEY: ${TRON_PRO_API_KEY:-}
+      SMTP_ENABLED: ${SMTP_ENABLED:-true}
+      SMTP_HOST: ${SMTP_HOST:-mailserver}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-noreply@arzrail.local}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-ArzRail Wallet}
+      SMTP_TLS_REJECT_UNAUTHORIZED: ${SMTP_TLS_REJECT_UNAUTHORIZED:-false}
+    volumes:
+      - arzrail_data:/app/data
+    depends_on:
+      - mailserver
+    networks:
+      - arzrail_net
+
+  mailserver:
+    image: ghcr.io/docker-mailserver/docker-mailserver:latest
+    container_name: arzrail-mailserver
+    hostname: ${MAIL_HOSTNAME:-mail.arzrail.local}
+    restart: unless-stopped
+    ports:
+      - "${MAIL_SMTP_PORT:-25}:25"
+      - "${MAIL_SMTPS_PORT:-465}:465"
+      - "${MAIL_SUBMISSION_PORT:-587}:587"
+      - "${MAIL_IMAPS_PORT:-993}:993"
+    environment:
+      ENABLE_OPENDKIM: "1"
+      ENABLE_OPENDMARC: "1"
+      ENABLE_POLICYD_SPF: "1"
+      ENABLE_RSPAMD: "0"
+      ENABLE_CLAMAV: "0"
+      ENABLE_FAIL2BAN: "1"
+      ONE_DIR: "1"
+      SSL_TYPE: ${MAIL_SSL_TYPE:-self-signed}
+      PERMIT_DOCKER: connected-networks
+      DMS_DEBUG: "0"
+    volumes:
+      - dms_data:/var/mail
+      - dms_state:/var/mail-state
+      - dms_logs:/var/log/mail
+      - dms_config:/tmp/docker-mailserver
+    cap_add:
+      - NET_ADMIN
+    networks:
+      - arzrail_net
+
+volumes:
+  arzrail_data:
+  dms_data:
+  dms_state:
+  dms_logs:
+  dms_config:
+
+networks:
+  arzrail_net:
+    driver: bridge
