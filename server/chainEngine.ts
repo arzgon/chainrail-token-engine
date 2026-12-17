@@ -53,6 +53,7 @@ interface InternalStore {
   webhookDeliveries: WebhookDeliveryRecord[];
   mailLogs: MailDeliveryRecord[];
   smtpConfig: StoredSmtpConfig | null;
+  webhookSecrets: Record<string, string>;
   signerNonces: Record<string, number>;
   adminCredHash: AdminCredHash | null;
 }
@@ -177,12 +178,23 @@ export function hashApiKey(rawKey: string): string {
   return crypto.createHash('sha256').update(rawKey).digest('hex');
 }
 
-export function isSafeWebhookUrl(input: string): boolean {
+export function isSafeWebhookUrl(input: string, allowInternal = false): boolean {
   if (!input) return true;
   try {
     const parsed = new URL(input);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
     const host = parsed.hostname.toLowerCase();
+    if (
+      host === '169.254.169.254' ||
+      host.startsWith('169.254.') ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata'
+    ) {
+      return false;
+    }
+    if (allowInternal) {
+      return true;
+    }
     if (
       host === 'localhost' ||
       host === '127.0.0.1' ||
@@ -190,7 +202,6 @@ export function isSafeWebhookUrl(input: string): boolean {
       host === '::1' ||
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
-      host === '169.254.169.254' ||
       /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
     ) {
       return false;
@@ -371,6 +382,7 @@ function createEmptyProductionStore(): InternalStore {
     webhookDeliveries: [],
     mailLogs: [],
     smtpConfig: null,
+    webhookSecrets: {},
     signerNonces: {
       [escrowSigner.address]: 1,
     },
@@ -384,6 +396,7 @@ class ArzRailEngineStore {
 
   constructor() {
     this.store = this.loadPersistedStore() || createEmptyProductionStore();
+    this.bootstrapPartnerEnv();
     this.persistStore();
   }
 
@@ -404,6 +417,7 @@ class ArzRailEngineStore {
         webhookDeliveries: Array.isArray(parsed.webhookDeliveries) ? parsed.webhookDeliveries : [],
         mailLogs: Array.isArray(parsed.mailLogs) ? parsed.mailLogs : [],
         smtpConfig: parsed.smtpConfig ?? null,
+        webhookSecrets: parsed.webhookSecrets && typeof parsed.webhookSecrets === 'object' ? parsed.webhookSecrets : {},
         signerNonces: parsed.signerNonces || { [escrowSigner.address]: 1 },
         adminCredHash: parsed.adminCredHash ?? null,
       };
@@ -423,6 +437,119 @@ class ArzRailEngineStore {
       fs.renameSync(tmp, STORE_FILE);
     } catch (err) {
       console.error('ArzRail store persistence warning:', err);
+    }
+  }
+
+  private bootstrapPartnerEnv(): void {
+    const rawApiKey = process.env.ARZRAIL_BOOTSTRAP_API_KEY?.trim();
+    if (!rawApiKey) return;
+
+    const tenantId = 'ten_arzgon_hub';
+    const tokenId = 'tok_arzg_pol';
+    const webhookUrl = process.env.ARZRAIL_BOOTSTRAP_WEBHOOK_URL?.trim() || '';
+    const webhookSecret = process.env.ARZRAIL_BOOTSTRAP_WEBHOOK_SECRET?.trim() || `whsec_${crypto.randomBytes(24).toString('hex')}`;
+
+    let tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) {
+      const polygon = this.getChain(137) || this.store.chains[0];
+      tenant = {
+        id: tenantId,
+        name: 'Arzgon Game Hub',
+        slug: 'arzgon-game-hub',
+        category: 'Cloud Gaming & Virtual Console',
+        primaryColor: '#1D4ED8',
+        logoMonogram: 'AG',
+        allowedOrigins: ['http://localhost:3000', 'http://localhost:8080'],
+        assignedTokenId: tokenId,
+        defaultChainId: polygon?.chainId || 137,
+        sponsorPolicy: {
+          enabled: true,
+          mode: 'hybrid-relayer',
+          tankBalanceUsd: 500,
+          dailyBudgetUsd: 250,
+          spentTodayUsd: 0,
+          maxTxFeeUsd: 0.25,
+          sponsorOnboarding: true,
+          sponsorSwaps: true,
+          sponsorTransfers: true,
+          sponsorEscrow: true,
+        },
+        webhookUrl,
+        webhookSecretHint: `whsec_...${webhookSecret.slice(-4)}`,
+        escrowSignerAddress: escrowSigner.address,
+        createdAt: new Date().toISOString(),
+      };
+      this.store.tenants.push(tenant);
+    } else if (webhookUrl && !tenant.webhookUrl) {
+      tenant.webhookUrl = webhookUrl;
+    }
+
+    if (!this.store.webhookSecrets[tenant.id] || process.env.ARZRAIL_BOOTSTRAP_WEBHOOK_SECRET?.trim()) {
+      this.store.webhookSecrets[tenant.id] = webhookSecret;
+      tenant.webhookSecretHint = `whsec_...${webhookSecret.slice(-4)}`;
+    }
+
+    let token = this.store.tokens.find((t) => t.id === tokenId);
+    if (!token) {
+      const chain = this.getChain(tenant.defaultChainId) || this.store.chains[0];
+      const factoryHex =
+        chain.vmType === 'TRON'
+          ? tronToEvmHex(chain.factoryAddress) || '0x000000000000000000000000000000000000dEaD'
+          : chain.factoryAddress;
+      const contractAddress = deterministicCreate2Address(factoryHex, `${tenant.id}:ARZG:${chain.chainId}`, 'ArzRailERC20:ARZG', chain.vmType);
+      const dexFactoryHex =
+        chain.vmType === 'TRON'
+          ? tronToEvmHex(chain.dexFactoryAddress) || '0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3'
+          : chain.dexFactoryAddress;
+      const poolAddress = deterministicCreate2Address(dexFactoryHex, `${contractAddress}:USDC:3000`, 'UniV3Pool', chain.vmType);
+      token = {
+        id: tokenId,
+        tenantId: tenant.id,
+        chainId: chain.chainId,
+        vmType: chain.vmType,
+        tokenStandard: chain.vmType === 'TRON' ? 'TRC-20' : 'ERC-20',
+        chainName: chain.name,
+        name: 'Arzgon Hub Token',
+        symbol: 'ARZG',
+        decimals: 18,
+        initialSupply: 10000000,
+        maxSupply: 100000000,
+        circulatingSupply: 10000000,
+        contractAddress,
+        deployerAddress: escrowSigner.address,
+        txHash: deterministicTxHash(`bootstrap-token:${tokenId}`),
+        paused: false,
+        mintable: true,
+        liquidityPool: {
+          initialized: true,
+          dex: chain.dexName,
+          poolAddress,
+          feeTierBps: 3000,
+          usdcReserve: 100000,
+          tokenReserve: 1000000,
+          priceUsdc: 0.1,
+        },
+        deploymentMode: 'ledger-settlement',
+        createdAt: new Date().toISOString(),
+      };
+      this.store.tokens.push(token);
+      tenant.assignedTokenId = token.id;
+    }
+
+    const keyHash = hashApiKey(rawApiKey);
+    const hasKey = this.store.apiKeys.some((k) => !k.revoked && k.tenantId === tenantId && k.keyHash === keyHash);
+    if (!hasKey) {
+      this.store.apiKeys.unshift({
+        id: 'key_arzgon_bootstrap',
+        tenantId: tenant.id,
+        label: 'Arzgon Game Hub Backend Integration',
+        keyPrefix: rawApiKey.slice(0, Math.min(16, rawApiKey.length)),
+        keyHash,
+        scopes: ['wallet:auth', 'token:read', 'gasless:swap', 'escrow:settle'],
+        lastUsedAt: null,
+        createdAt: new Date().toISOString(),
+        revoked: false,
+      });
     }
   }
 
@@ -478,8 +605,12 @@ class ArzRailEngineStore {
   }
 
   verifyTenantApiKey(rawKey: string, requiredScope?: string): TenantApp | null {
-    const candidateHash = hashApiKey(rawKey);
-    const match = this.store.apiKeys.find((k) => !k.revoked && k.keyHash === candidateHash);
+    const candidateBuf = Buffer.from(hashApiKey(rawKey), 'hex');
+    const match = this.store.apiKeys.find((k) => {
+      if (k.revoked) return false;
+      const storedBuf = Buffer.from(k.keyHash, 'hex');
+      return storedBuf.length === candidateBuf.length && crypto.timingSafeEqual(storedBuf, candidateBuf);
+    });
     if (!match) return null;
     if (requiredScope && !match.scopes.includes(requiredScope)) return null;
     const tenant = this.store.tenants.find((t) => t.id === match.tenantId);
@@ -487,6 +618,35 @@ class ArzRailEngineStore {
     match.lastUsedAt = new Date().toISOString();
     this.persistStore();
     return tenant;
+  }
+
+  getWalletTenantId(walletId: string): string | null {
+    return this.store.wallets.find((w) => w.id === walletId)?.tenantId ?? null;
+  }
+
+  getEscrowTenantId(escrowId: string): string | null {
+    return (
+      this.store.escrows.find((e) => e.id === escrowId || e.escrowIdBytes32 === escrowId)?.tenantId ??
+      null
+    );
+  }
+
+  rotateTenantWebhookSecret(tenantId: string): string {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const secret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+    this.store.webhookSecrets[tenant.id] = secret;
+    tenant.webhookSecretHint = `whsec_...${secret.slice(-4)}`;
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId: tenant.defaultChainId,
+      tenantId: tenant.id,
+      summary: `Rotated HMAC-SHA256 webhook secret for ${tenant.name}`,
+      txHash: deterministicTxHash(`whsec:${tenant.id}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return secret;
   }
 
   private pushEvent(event: Omit<LedgerEvent, 'id' | 'timestamp'>): LedgerEvent {
@@ -622,7 +782,11 @@ class ArzRailEngineStore {
   ): Promise<void> {
     const timestamp = Math.floor(Date.now() / 1000);
     const bodyStr = JSON.stringify({ event: eventType, tenantId: tenant.id, timestamp, ...payload });
-    const signingKey = `${tenant.webhookSecretHint}:${escrowSigner.address.slice(0, 12)}`;
+    if (!this.store.webhookSecrets[tenant.id]) {
+      this.store.webhookSecrets[tenant.id] = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+      tenant.webhookSecretHint = `whsec_...${this.store.webhookSecrets[tenant.id].slice(-4)}`;
+    }
+    const signingKey = this.store.webhookSecrets[tenant.id];
     const sigHex = crypto
       .createHmac('sha256', signingKey)
       .update(`${timestamp}.${bodyStr}`)
@@ -634,7 +798,8 @@ class ArzRailEngineStore {
     let errorMsg: string | undefined;
 
     if (tenant.webhookUrl) {
-      if (!isSafeWebhookUrl(tenant.webhookUrl)) {
+      const allowInternal = process.env.ARZRAIL_ALLOW_INTERNAL_WEBHOOKS === 'true';
+      if (!isSafeWebhookUrl(tenant.webhookUrl, allowInternal)) {
         status = 'blocked_ssrf';
         errorMsg = 'Blocked unsafe or private network URL';
       } else {
@@ -949,12 +1114,15 @@ class ArzRailEngineStore {
   }): TenantApp {
     const cleanName = input.name.trim();
     if (!cleanName) throw new Error('Tenant name is required.');
-    if (input.webhookUrl && !isSafeWebhookUrl(input.webhookUrl)) {
+    const allowInternal = process.env.ARZRAIL_ALLOW_INTERNAL_WEBHOOKS === 'true';
+    if (input.webhookUrl && !isSafeWebhookUrl(input.webhookUrl, allowInternal)) {
       throw new Error('Webhook URL must use http/https and cannot target private/loopback networks.');
     }
 
     const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
     const id = `ten_${slug.slice(0, 12)}_${crypto.randomBytes(2).toString('hex')}`;
+    const rawWhSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+    this.store.webhookSecrets[id] = rawWhSecret;
     const words = cleanName.split(/\s+/).filter(Boolean);
     const monogram =
       words.length >= 2
@@ -987,7 +1155,7 @@ class ArzRailEngineStore {
         sponsorEscrow: true,
       },
       webhookUrl: input.webhookUrl?.trim() || '',
-      webhookSecretHint: `whsec_...${crypto.randomBytes(2).toString('hex')}`,
+      webhookSecretHint: `whsec_...${rawWhSecret.slice(-4)}`,
       escrowSignerAddress: escrowSigner.address,
       createdAt: new Date().toISOString(),
     };
@@ -1014,7 +1182,8 @@ class ArzRailEngineStore {
     const tenant = this.store.tenants.find((t) => t.id === tenantId);
     if (!tenant) throw new Error('Tenant not found.');
 
-    if (patch.webhookUrl !== undefined && !isSafeWebhookUrl(patch.webhookUrl)) {
+    const allowInternal = process.env.ARZRAIL_ALLOW_INTERNAL_WEBHOOKS === 'true';
+    if (patch.webhookUrl !== undefined && !isSafeWebhookUrl(patch.webhookUrl, allowInternal)) {
       throw new Error('Webhook URL must use http/https and cannot target private/loopback networks.');
     }
 
@@ -1679,16 +1848,22 @@ class ArzRailEngineStore {
     const chain = this.getChain(token.chainId) || this.store.chains[0];
     const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'escrow');
 
-    const wallet = this.store.wallets.find(
-      (w) => w.smartAccountAddress.toLowerCase() === input.depositorAddress.toLowerCase()
-    );
-    if (wallet) {
-      const bal = wallet.tokenBalances[token.id] || 0;
-      if (bal < amount) throw new Error(`Wallet has insufficient ${token.symbol} balance (${bal}).`);
-      wallet.tokenBalances[token.id] = Number((bal - amount).toFixed(4));
+    const escrowIdStr = input.referenceId?.trim() || `esc_${crypto.randomBytes(4).toString('hex')}`;
+    if (this.store.escrows.some((e) => e.id === escrowIdStr)) {
+      throw new Error(`Duplicate escrow referenceId (${escrowIdStr}).`);
     }
 
-    const escrowIdStr = input.referenceId?.trim() || `esc_${crypto.randomBytes(4).toString('hex')}`;
+    const wallet = this.store.wallets.find(
+      (w) =>
+        w.tenantId === tenant.id &&
+        w.smartAccountAddress.toLowerCase() === input.depositorAddress.toLowerCase()
+    );
+    if (!wallet) {
+      throw new Error('Depositor smart wallet not registered for this tenant. Authenticate wallet first.');
+    }
+    const bal = wallet.tokenBalances[token.id] || 0;
+    if (bal < amount) throw new Error(`Wallet has insufficient ${token.symbol} balance (${bal}).`);
+    wallet.tokenBalances[token.id] = Number((bal - amount).toFixed(4));
     const escrowIdBytes32 = ethers.keccak256(ethers.toUtf8Bytes(`${tenant.id}:${escrowIdStr}:${Date.now()}`));
     const currentNonce = this.store.signerNonces[escrowSigner.address] || 1;
     this.store.signerNonces[escrowSigner.address] = currentNonce + 1;
@@ -1740,6 +1915,8 @@ class ArzRailEngineStore {
     escrowId: string;
     recipientAddress: string;
     payoutAmount: number;
+    feeRecipientAddress?: string;
+    feeAmount?: number;
   }): Promise<{ escrow: EscrowRecord; eip712DigestVerified: boolean; recoveredSigner: string }> {
     const escrow = this.store.escrows.find((e) => e.id === input.escrowId || e.escrowIdBytes32 === input.escrowId);
     if (!escrow) throw new Error('Escrow position not found.');
@@ -1753,8 +1930,15 @@ class ArzRailEngineStore {
     }
 
     const payoutAmount = Number(input.payoutAmount);
-    if (!Number.isFinite(payoutAmount) || payoutAmount <= 0 || payoutAmount > escrow.amount) {
-      throw new Error(`Payout must be between 0 and ${escrow.amount} ${escrow.tokenSymbol}.`);
+    const feeAmount = input.feeAmount ? Number(input.feeAmount) : 0;
+    if (!Number.isFinite(payoutAmount) || payoutAmount <= 0 || !Number.isFinite(feeAmount) || feeAmount < 0) {
+      throw new Error('Invalid payout or fee amount.');
+    }
+    if (Number((payoutAmount + feeAmount).toFixed(4)) > escrow.amount) {
+      throw new Error(`Payout + fee (${payoutAmount + feeAmount}) exceeds locked ${escrow.amount} ${escrow.tokenSymbol}.`);
+    }
+    if (feeAmount > 0 && (!input.feeRecipientAddress || !isValidChainAddress(input.feeRecipientAddress, escrow.vmType))) {
+      throw new Error('Valid feeRecipientAddress is required when feeAmount > 0.');
     }
 
     const token = this.store.tokens.find((t) => t.id === escrow.tokenId);
@@ -1815,21 +1999,37 @@ class ArzRailEngineStore {
       throw new Error('Typed-data signature verification mismatch.');
     }
 
+    const feeDisplay =
+      feeAmount > 0 && input.feeRecipientAddress
+        ? normalizeChainAddress(input.feeRecipientAddress, escrow.vmType)
+        : null;
+
     escrow.recipientAddress = recipientDisplay;
     escrow.payoutAmount = payoutAmount;
+    escrow.feeRecipientAddress = feeDisplay;
+    escrow.feeAmount = feeAmount > 0 ? feeAmount : null;
     escrow.signature = signature;
     escrow.status = 'SETTLED';
     escrow.settledAt = new Date().toISOString();
     escrow.txHash = deterministicTxHash(`escrow-settle:${escrow.escrowIdBytes32}:${recipientDisplay}`);
 
     const recipientWallet = this.store.wallets.find(
-      (w) => w.smartAccountAddress.toLowerCase() === recipientDisplay.toLowerCase()
+      (w) => w.tenantId === escrow.tenantId && w.smartAccountAddress.toLowerCase() === recipientDisplay.toLowerCase()
     );
     if (recipientWallet) {
       recipientWallet.tokenBalances[token.id] = Number(((recipientWallet.tokenBalances[token.id] || 0) + payoutAmount).toFixed(4));
     }
 
-    const remainder = escrow.amount - payoutAmount;
+    if (feeDisplay && feeAmount > 0) {
+      const feeWallet = this.store.wallets.find(
+        (w) => w.tenantId === escrow.tenantId && w.smartAccountAddress.toLowerCase() === feeDisplay.toLowerCase()
+      );
+      if (feeWallet) {
+        feeWallet.tokenBalances[token.id] = Number(((feeWallet.tokenBalances[token.id] || 0) + feeAmount).toFixed(4));
+      }
+    }
+
+    const remainder = Number((escrow.amount - payoutAmount - feeAmount).toFixed(4));
     if (remainder > 0) {
       const depositorWallet = this.store.wallets.find(
         (w) => w.smartAccountAddress.toLowerCase() === escrow.depositorAddress.toLowerCase()
@@ -1857,6 +2057,47 @@ class ArzRailEngineStore {
     this.persistStore();
 
     return { escrow, eip712DigestVerified, recoveredSigner };
+  }
+
+  refundEscrow(input: { escrowId: string; reason?: string }): EscrowRecord {
+    const escrow = this.store.escrows.find((e) => e.id === input.escrowId || e.escrowIdBytes32 === input.escrowId);
+    if (!escrow) throw new Error('Escrow position not found.');
+    if (escrow.status !== 'LOCKED') throw new Error(`Escrow is already ${escrow.status}.`);
+
+    const token = this.store.tokens.find((t) => t.id === escrow.tokenId);
+    const chain = this.getChain(escrow.chainId) || this.store.chains[0];
+    const tenant = this.store.tenants.find((t) => t.id === escrow.tenantId);
+    if (!token || !tenant) throw new Error('Associated token or tenant not found.');
+
+    const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'escrow');
+    const depositorWallet = this.store.wallets.find(
+      (w) => w.tenantId === escrow.tenantId && w.smartAccountAddress.toLowerCase() === escrow.depositorAddress.toLowerCase()
+    );
+    if (depositorWallet) {
+      depositorWallet.tokenBalances[token.id] = Number(((depositorWallet.tokenBalances[token.id] || 0) + escrow.amount).toFixed(4));
+    }
+
+    escrow.status = 'REFUNDED';
+    escrow.settledAt = new Date().toISOString();
+    escrow.txHash = deterministicTxHash(`escrow-refund:${escrow.escrowIdBytes32}`);
+
+    this.pushEvent({
+      type: 'ESCROW_REFUNDED',
+      chainId: chain.chainId,
+      tenantId: escrow.tenantId,
+      summary: `Refunded ${escrow.amount} ${escrow.tokenSymbol} → ${escrow.depositorAddress.slice(0, 8)}... (${escrow.id}${input.reason ? `: ${input.reason}` : ''})`,
+      txHash: escrow.txHash,
+      feeSponsoredUsd,
+    });
+    void this.dispatchWebhook(tenant, 'ESCROW_REFUNDED', {
+      escrowId: escrow.id,
+      depositor: escrow.depositorAddress,
+      amount: escrow.amount,
+      symbol: escrow.tokenSymbol,
+      reason: input.reason || 'refund',
+    });
+    this.persistStore();
+    return escrow;
   }
 
   getWalletBalanceForApi(tenantId: string, walletAddress: string) {

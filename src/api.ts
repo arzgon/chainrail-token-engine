@@ -1,6 +1,7 @@
 import type {
   ChainAdapter,
   DeployedToken,
+  EscrowRecord,
   LedgerEvent,
   MailDeliveryRecord,
   PlatformSnapshot,
@@ -286,7 +287,24 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  settleEscrow: (payload: { escrowId: string; recipientAddress: string; payoutAmount: number }) =>
+  rotateWebhookSecret: (tenantId: string) =>
+    request<{ webhookSecret: string; snapshot: PlatformSnapshot }>(`/api/v1/tenants/${tenantId}/rotate-webhook-secret`, {
+      method: 'POST',
+    }),
+
+  refundEscrow: (payload: { escrowId: string; reason?: string }) =>
+    request<{ escrow: EscrowRecord; snapshot: PlatformSnapshot }>('/api/v1/escrows/refund', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  settleEscrow: (payload: {
+    escrowId: string;
+    recipientAddress: string;
+    payoutAmount: number;
+    feeRecipientAddress?: string;
+    feeAmount?: number;
+  }) =>
     request<{
       eip712DigestVerified: boolean;
       recoveredSigner: string;

@@ -127,6 +127,8 @@ export interface EscrowRecord {
   recipientAddress: string | null;
   amount: number;
   payoutAmount: number | null;
+  feeRecipientAddress?: string | null;
+  feeAmount?: number | null;
   nonce: number;
   deadline: number;
   signature: string | null;
@@ -145,6 +147,7 @@ export type LedgerEventType =
   | 'GASLESS_TRANSFER'
   | 'ESCROW_LOCKED'
   | 'ESCROW_SETTLED'
+  | 'ESCROW_REFUNDED'
   | 'CHAIN_PLUGGED'
   | 'SPONSOR_FUNDED'
   | 'ADMIN_ACTION';

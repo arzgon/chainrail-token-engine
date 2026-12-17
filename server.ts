@@ -77,17 +77,35 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction): void
   next();
 }
 
+type ScopedRequest = Request & {
+  partnerTenantId?: string;
+  isAdminRequest?: boolean;
+};
+
+function extractAuthToken(req: Request): string {
+  const apiKeyHeader = req.headers['x-api-key'];
+  if (typeof apiKeyHeader === 'string' && apiKeyHeader.trim()) {
+    return apiKeyHeader.trim();
+  }
+  const authHeader = req.headers.authorization || '';
+  return authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+}
+
 function requireAdminOrPartnerScope(requiredScope: string) {
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  return (req: ScopedRequest, res: Response, next: NextFunction): void => {
+    const token = extractAuthToken(req);
     if (isValidAdminToken(token)) {
+      req.isAdminRequest = true;
       next();
       return;
     }
-    if (token && chainEngine.verifyTenantApiKey(token, requiredScope)) {
-      next();
-      return;
+    if (token) {
+      const tenant = chainEngine.verifyTenantApiKey(token, requiredScope);
+      if (tenant) {
+        req.partnerTenantId = tenant.id;
+        next();
+        return;
+      }
     }
     res.status(401).json({ error: `Authentication required (Admin session or API key with scope ${requiredScope}).` });
   };
@@ -283,6 +301,15 @@ async function startServer() {
   });
 
   // API Keys (Admin Only)
+  app.post('/api/v1/tenants/:tenantId/rotate-webhook-secret', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const webhookSecret = chainEngine.rotateTenantWebhookSecret(String(req.params.tenantId));
+      res.json({ webhookSecret, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Tenant not found.' });
+    }
+  });
+
   app.post('/api/v1/tenants/:tenantId/api-keys', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const { record, rawSecret } = chainEngine.createApiKey(
@@ -343,10 +370,14 @@ async function startServer() {
 
   app.post('/api/v1/wallet/auth', (req: Request, res: Response) => {
     try {
-      const authHeader = req.headers.authorization || '';
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const trustedPartnerApiCall =
-        isValidAdminToken(token) || Boolean(token && chainEngine.verifyTenantApiKey(token, 'wallet:auth'));
+      const token = extractAuthToken(req);
+      const isAdmin = isValidAdminToken(token);
+      const partnerTenant = !isAdmin && token ? chainEngine.verifyTenantApiKey(token, 'wallet:auth') : null;
+      if (partnerTenant && req.body?.tenantId && String(req.body.tenantId) !== partnerTenant.id) {
+        res.status(403).json({ error: 'API key tenant scope mismatch.' });
+        return;
+      }
+      const trustedPartnerApiCall = isAdmin || Boolean(partnerTenant);
 
       const wallet = chainEngine.authenticateWallet({
         ...(req.body || {}),
@@ -382,15 +413,23 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/admin/wallets/credit', requireAdminAuth, (req: Request, res: Response) => {
+  app.post('/api/v1/admin/wallets/credit', requireAdminOrPartnerScope('escrow:settle'), (req: ScopedRequest, res: Response) => {
     try {
+      const walletId = String(req.body?.walletId || '');
+      if (req.partnerTenantId) {
+        const walletTenant = chainEngine.getWalletTenantId(walletId);
+        if (!walletTenant || walletTenant !== req.partnerTenantId) {
+          res.status(403).json({ error: 'Forbidden: wallet belongs to another tenant.' });
+          return;
+        }
+      }
       const wallet = chainEngine.adminCreditWallet(
-        String(req.body?.walletId || ''),
+        walletId,
         Number(req.body?.usdcDelta || 0),
         req.body?.tokenId ? String(req.body.tokenId) : undefined,
         req.body?.tokenDelta ? Number(req.body.tokenDelta) : undefined
       );
-      res.json({ wallet, snapshot: chainEngine.getSnapshot() });
+      res.json({ wallet, ...(req.isAdminRequest ? { snapshot: chainEngine.getSnapshot() } : {}) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Treasury credit failed.' });
     }
@@ -398,9 +437,16 @@ async function startServer() {
 
   app.post('/api/v1/wallet/gasless-swap', (req: Request, res: Response) => {
     try {
+      const token = extractAuthToken(req);
+      const partnerTenant = token && !isValidAdminToken(token) ? chainEngine.verifyTenantApiKey(token, 'gasless:swap') : null;
+      if (partnerTenant) {
+        const ownerTenant = chainEngine.getWalletTenantId(String(req.body?.walletId || ''));
+        if (ownerTenant && ownerTenant !== partnerTenant.id) {
+          res.status(403).json({ error: 'Forbidden: wallet belongs to another tenant.' });
+          return;
+        }
+      }
       const result = chainEngine.gaslessSwap(req.body || {});
-      const authHeader = req.headers.authorization || '';
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       res.json({
         ...result,
         portal: chainEngine.getPublicPortalSnapshot(),
@@ -413,9 +459,16 @@ async function startServer() {
 
   app.post('/api/v1/wallet/gasless-transfer', (req: Request, res: Response) => {
     try {
+      const token = extractAuthToken(req);
+      const partnerTenant = token && !isValidAdminToken(token) ? chainEngine.verifyTenantApiKey(token, 'gasless:swap') : null;
+      if (partnerTenant) {
+        const ownerTenant = chainEngine.getWalletTenantId(String(req.body?.walletId || ''));
+        if (ownerTenant && ownerTenant !== partnerTenant.id) {
+          res.status(403).json({ error: 'Forbidden: wallet belongs to another tenant.' });
+          return;
+        }
+      }
       const result = chainEngine.gaslessTransfer(req.body || {});
-      const authHeader = req.headers.authorization || '';
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       res.json({
         ...result,
         portal: chainEngine.getPublicPortalSnapshot(),
@@ -427,25 +480,56 @@ async function startServer() {
   });
 
   // Modular Escrow & EIP-712 / TIP-712 Settlement Router (Admin or Scoped API Key)
-  app.get('/api/v1/escrows', (_req: Request, res: Response) => {
-    res.json({ escrows: chainEngine.getSnapshot().escrows });
+  app.get('/api/v1/escrows', requireAdminOrPartnerScope('escrow:settle'), (req: ScopedRequest, res: Response) => {
+    const allEscrows = chainEngine.getSnapshot().escrows;
+    const escrows = req.partnerTenantId
+      ? allEscrows.filter((e) => e.tenantId === req.partnerTenantId)
+      : allEscrows;
+    res.json({ escrows });
   });
 
-  app.post('/api/v1/escrows/lock', requireAdminOrPartnerScope('escrow:settle'), (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/lock', requireAdminOrPartnerScope('escrow:settle'), (req: ScopedRequest, res: Response) => {
     try {
+      if (req.partnerTenantId && String(req.body?.tenantId || '') !== req.partnerTenantId) {
+        res.status(403).json({ error: 'Forbidden: cannot lock escrow for another tenant.' });
+        return;
+      }
       const escrow = chainEngine.lockEscrow(req.body || {});
-      res.status(201).json({ escrow, snapshot: chainEngine.getSnapshot() });
+      res.status(201).json({ escrow, ...(req.isAdminRequest ? { snapshot: chainEngine.getSnapshot() } : {}) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Escrow lock failed.' });
     }
   });
 
-  app.post('/api/v1/escrows/settle', requireAdminOrPartnerScope('escrow:settle'), async (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/settle', requireAdminOrPartnerScope('escrow:settle'), async (req: ScopedRequest, res: Response) => {
     try {
+      if (req.partnerTenantId) {
+        const ownerTenant = chainEngine.getEscrowTenantId(String(req.body?.escrowId || ''));
+        if (!ownerTenant || ownerTenant !== req.partnerTenantId) {
+          res.status(403).json({ error: 'Forbidden: escrow belongs to another tenant.' });
+          return;
+        }
+      }
       const result = await chainEngine.settleEscrow(req.body || {});
-      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+      res.json({ ...result, ...(req.isAdminRequest ? { snapshot: chainEngine.getSnapshot() } : {}) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Escrow settlement failed.' });
+    }
+  });
+
+  app.post('/api/v1/escrows/refund', requireAdminOrPartnerScope('escrow:settle'), (req: ScopedRequest, res: Response) => {
+    try {
+      if (req.partnerTenantId) {
+        const ownerTenant = chainEngine.getEscrowTenantId(String(req.body?.escrowId || ''));
+        if (!ownerTenant || ownerTenant !== req.partnerTenantId) {
+          res.status(403).json({ error: 'Forbidden: escrow belongs to another tenant.' });
+          return;
+        }
+      }
+      const escrow = chainEngine.refundEscrow(req.body || {});
+      res.json({ escrow, ...(req.isAdminRequest ? { snapshot: chainEngine.getSnapshot() } : {}) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Escrow refund failed.' });
     }
   });
 

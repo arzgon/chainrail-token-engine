@@ -93,6 +93,25 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
     }
   };
 
+  const handleRefund = async () => {
+    if (!selectedEscrow) return;
+    setBusy(true);
+    setError(null);
+    setVerificationNotice(null);
+    try {
+      const res = await api.refundEscrow({
+        escrowId: selectedEscrow.id,
+        reason: 'Operator refund to depositor',
+      });
+      onSnapshot(res.snapshot);
+      setVerificationNotice(`Refunded ${selectedEscrow.amount} ${selectedEscrow.tokenSymbol} to depositor`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Escrow refund failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="pb-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -264,13 +283,23 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
             />
           </div>
 
-          <button
-            type="submit"
-            disabled={busy || !selectedEscrow || selectedEscrow.status !== 'LOCKED'}
-            className="w-full py-2.5 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
-          >
-            Sign &amp; Release Payout
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="submit"
+              disabled={busy || !selectedEscrow || selectedEscrow.status !== 'LOCKED'}
+              className="w-full py-2.5 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+            >
+              Sign &amp; Release Payout
+            </button>
+            <button
+              type="button"
+              onClick={handleRefund}
+              disabled={busy || !selectedEscrow || selectedEscrow.status !== 'LOCKED'}
+              className="w-full py-2.5 text-sm font-medium text-slate-700 bg-slate-100 border border-slate-300 rounded-lg hover:bg-slate-200 disabled:opacity-50 cursor-pointer"
+            >
+              Refund Depositor
+            </button>
+          </div>
         </form>
       </div>
 
