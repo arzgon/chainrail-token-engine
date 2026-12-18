@@ -16,6 +16,12 @@ interface MailSettingsViewProps {
   onSnapshot: (s: PlatformSnapshot) => void;
 }
 
+const inputClass =
+  'w-full min-h-[44px] px-3 py-2 text-base sm:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors';
+
+const monoInputClass =
+  'w-full min-h-[44px] px-3 py-2 text-base sm:text-sm font-mono border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors';
+
 export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
   snapshot,
   onSnapshot,
@@ -53,6 +59,25 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
   }, [cfg]);
 
   const dockerSetupCmd = `docker exec -ti arzrail-mailserver setup email add ${fromEmail || 'noreply@arzrail.local'} 'CHANGE_ME_PASSWORD'`;
+
+  const handleToggleSecure = (checked: boolean) => {
+    setSecure(checked);
+    if (checked && (port === '587' || port === '25' || !port)) {
+      setPort('465');
+    } else if (!checked && port === '465') {
+      setPort('587');
+    }
+  };
+
+  const handleUserChange = (nextUser: string) => {
+    setUser(nextUser);
+    if (
+      nextUser.includes('@') &&
+      (!fromEmail || fromEmail === 'noreply@arzrail.local' || fromEmail === user)
+    ) {
+      setFromEmail(nextUser.trim());
+    }
+  };
 
   const applyDockerMailserverPreset = () => {
     setEnabled(true);
@@ -157,7 +182,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
         <button
           type="button"
           onClick={applyDockerMailserverPreset}
-          className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[44px] text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Server className="w-4 h-4 text-blue-600" />
           Docker Mailserver Preset
@@ -176,10 +201,10 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
         </div>
       )}
 
-      <form onSubmit={handleSave} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+      <form onSubmit={handleSave} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div className="flex items-center gap-2.5">
-            <Mail className="w-5 h-5 text-blue-600" />
+            <Mail className="w-5 h-5 text-blue-600 shrink-0" />
             <div>
               <h2 className="text-base font-semibold text-slate-900">Mail Transport Configuration</h2>
               <div className="text-xs text-slate-500">
@@ -199,7 +224,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             </div>
           </div>
 
-          <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+          <label className="inline-flex items-center gap-2 min-h-[40px] text-sm font-medium text-slate-800 cursor-pointer">
             <input
               type="checkbox"
               checked={enabled}
@@ -217,31 +242,32 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
               value={host}
               onChange={(e) => setHost(e.target.value)}
               placeholder="mailserver or smtp.yourdomain.com"
-              className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+              className={monoInputClass}
             />
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">SMTP Port</label>
             <input
               type="number"
+              inputMode="numeric"
               min="1"
               max="65535"
               value={port}
               onChange={(e) => setPort(e.target.value)}
-              className="w-full min-h-[42px] px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
+              className={`${monoInputClass} tabular-nums`}
             />
           </div>
           <div className="flex flex-col justify-end gap-2 pb-1">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+            <label className="inline-flex items-center gap-2 min-h-[36px] text-xs font-medium text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
                 checked={secure}
-                onChange={(e) => setSecure(e.target.checked)}
+                onChange={(e) => handleToggleSecure(e.target.checked)}
                 className="w-4 h-4 rounded border-slate-300 text-blue-600"
               />
               Implicit TLS (Port 465)
             </label>
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+            <label className="inline-flex items-center gap-2 min-h-[36px] text-xs font-medium text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
                 checked={rejectUnauthorized}
@@ -258,9 +284,10 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             <label className="block text-xs font-medium text-slate-700 mb-1.5">SMTP Username</label>
             <input
               value={user}
-              onChange={(e) => setUser(e.target.value)}
+              onChange={(e) => handleUserChange(e.target.value)}
               placeholder="noreply@arzrail.local (optional for internal relay)"
-              className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+              autoComplete="username"
+              className={monoInputClass}
             />
           </div>
           <div>
@@ -280,6 +307,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             </div>
             <input
               type="password"
+              autoComplete="new-password"
               disabled={clearPassword}
               value={pass}
               onChange={(e) => setPass(e.target.value)}
@@ -290,7 +318,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
                     ? '•••••••• (leave blank to keep existing)'
                     : 'Enter SMTP mailbox password'
               }
-              className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:bg-slate-100"
+              className={`${inputClass} disabled:bg-slate-100`}
             />
           </div>
           <div>
@@ -299,7 +327,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
               value={fromName}
               onChange={(e) => setFromName(e.target.value)}
               placeholder="ArzRail"
-              className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              className={inputClass}
             />
           </div>
           <div>
@@ -309,17 +337,17 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
               value={fromEmail}
               onChange={(e) => setFromEmail(e.target.value)}
               placeholder="noreply@arzrail.local"
-              className="w-full min-h-[42px] px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+              className={monoInputClass}
             />
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+        <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-3 pt-2">
           <button
             type="button"
             disabled={verifying || busy}
             onClick={handleVerify}
-            className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[42px] text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[44px] text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${verifying ? 'animate-spin' : ''}`} />
             {verifying ? 'Saving & Verifying...' : 'Save & Verify Connection'}
@@ -327,7 +355,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
           <button
             type="submit"
             disabled={busy || verifying}
-            className="px-5 py-2 min-h-[42px] text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+            className="w-full sm:w-auto px-5 py-2 min-h-[44px] text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer disabled:opacity-50"
           >
             {busy ? 'Saving...' : 'Save SMTP Settings'}
           </button>
@@ -336,7 +364,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-5 space-y-5">
-          <form onSubmit={handleSendTest} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <form onSubmit={handleSendTest} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
             <h2 className="text-base font-semibold text-slate-900">Send Live Test Email</h2>
             <p className="text-xs text-slate-600">
               Dispatch a real verification email through your configured SMTP / Docker Mailserver to confirm inbox delivery.
@@ -349,43 +377,46 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
                 value={testTo}
                 onChange={(e) => setTestTo(e.target.value)}
                 placeholder="admin@yourdomain.com"
-                className="w-full min-h-[42px] px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                className={inputClass}
               />
             </div>
             <button
               type="submit"
               disabled={testingMail}
-              className="w-full inline-flex items-center justify-center gap-2 min-h-[42px] py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-50"
             >
               <Send className="w-4 h-4" />
               {testingMail ? 'Sending...' : 'Send Test Email'}
             </button>
           </form>
 
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs text-slate-600">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs text-slate-600 leading-relaxed">
             <div className="flex items-center gap-2 font-semibold text-slate-900">
               <ShieldAlert className="w-4 h-4 text-blue-600" />
-              Docker Mailserver Provisioning Hint
+              Docker Mailserver &amp; Enterprise Deliverability
             </div>
             <p>
-              After running <code className="font-mono text-[11px]">docker compose up -d</code>, create the relay mailbox inside the <code className="font-mono text-[11px]">arzrail-mailserver</code> container:
+              After running <code className="font-mono text-[11px]">docker compose up -d</code>, create the relay mailbox inside <code className="font-mono text-[11px]">arzrail-mailserver</code>:
             </p>
             <div className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono text-[11px] flex items-center justify-between gap-2">
               <span className="break-all">{dockerSetupCmd}</span>
               <button
                 type="button"
                 onClick={handleCopyCmd}
-                className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 shrink-0 cursor-pointer"
+                className="p-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 shrink-0 cursor-pointer"
                 aria-label="Copy Docker command"
               >
                 {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
+            <p>
+              <strong>Production DNS Checklist:</strong> Configure <code className="font-mono text-[11px]">MX</code>, reverse <code className="font-mono text-[11px]">PTR</code>, <code className="font-mono text-[11px]">SPF</code>, <code className="font-mono text-[11px]">DKIM</code> (<code className="font-mono text-[11px]">setup config dkim</code>), and <code className="font-mono text-[11px]">DMARC</code> TXT records, and enable <strong>Strict TLS Cert Validation</strong> when using CA-signed certificates or external SMTP relays.
+            </p>
           </div>
         </div>
 
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex items-center justify-between">
             <h2 className="text-base font-semibold text-slate-900">Mail Delivery Log</h2>
             <span className="text-xs text-slate-500 tabular-nums">{snapshot.mailLogs.length} messages</span>
           </div>
@@ -397,7 +428,7 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
           ) : (
             <div className="divide-y divide-slate-100">
               {snapshot.mailLogs.slice(0, 20).map((log) => (
-                <div key={log.id} className="px-6 py-3.5 flex items-start justify-between gap-4 text-xs">
+                <div key={log.id} className="px-5 sm:px-6 py-3.5 flex items-start justify-between gap-4 text-xs">
                   <div className="min-w-0 space-y-0.5">
                     <div className="font-medium text-slate-900 truncate">{log.subject}</div>
                     <div className="text-slate-500 font-mono truncate">

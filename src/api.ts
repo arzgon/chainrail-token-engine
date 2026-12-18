@@ -1,18 +1,20 @@
 import type {
   ChainAdapter,
   DeployedToken,
-  EscrowRecord,
   LedgerEvent,
   MailDeliveryRecord,
+  NativePriceQuote,
   PlatformSnapshot,
   RpcPingResult,
   SmartWalletAccount,
   SmtpPublicConfig,
   TenantApp,
+  UserPortfolioSummary,
   VMType,
 } from './types';
 
 let adminBearerToken: string | null = null;
+let walletSessionToken: string | null = null;
 
 export function setAdminBearerToken(token: string | null): void {
   adminBearerToken = token;
@@ -22,12 +24,19 @@ export function getAdminBearerToken(): string | null {
   return adminBearerToken;
 }
 
+export function setWalletSessionToken(token: string | null): void {
+  walletSessionToken = token;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
   if (adminBearerToken) {
     headers.Authorization = `Bearer ${adminBearerToken}`;
+  }
+  if (walletSessionToken) {
+    headers['X-Wallet-Token'] = walletSessionToken;
   }
   const res = await fetch(url, {
     ...options,
@@ -56,6 +65,7 @@ export interface PublicPortalSnapshot {
   wallets: SmartWalletAccount[];
   events: LedgerEvent[];
   mailEnabled: boolean;
+  matchedTenantId: string | null;
 }
 
 export const api = {
@@ -124,6 +134,23 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  updateChainAdapter: (
+    chainId: number,
+    payload: {
+      rpcUrl?: string;
+      explorerUrl?: string;
+      factoryAddress?: string;
+      escrowRouterAddress?: string;
+      usdcAddress?: string;
+      dexFactoryAddress?: string;
+      relayerVaultAddress?: string;
+    }
+  ) =>
+    request<{ snapshot: PlatformSnapshot }>(`/api/v1/chains/${chainId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
   updateChainStatus: (chainId: number, status: 'active' | 'standby' | 'paused') =>
     request<{ snapshot: PlatformSnapshot }>(`/api/v1/chains/${chainId}/status`, {
       method: 'PATCH',
@@ -140,6 +167,7 @@ export const api = {
     category: string;
     primaryColor: string;
     allowedOrigins: string[];
+    walletUrl?: string;
     defaultChainId: number;
     webhookUrl?: string;
     dailyBudgetUsd?: number;
@@ -194,6 +222,22 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  importOnChainToken: (payload: {
+    tenantId: string;
+    chainId: number;
+    contractAddress: string;
+    txHash?: string;
+  }) =>
+    request<{ token: DeployedToken; snapshot: PlatformSnapshot }>('/api/v1/tokens/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  syncTokenOnChain: (tokenId: string) =>
+    request<{ token: DeployedToken; snapshot: PlatformSnapshot }>(`/api/v1/tokens/${tokenId}/sync-onchain`, {
+      method: 'POST',
+    }),
+
   tokenAction: (
     tokenId: string,
     payload:
@@ -214,6 +258,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  refreshMarketPrices: () =>
+    request<{
+      nativePrices: Record<string, NativePriceQuote>;
+      status: 'live' | 'cached' | 'partial';
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/admin/market/refresh', {
+      method: 'POST',
+    }),
+
   authWallet: (payload: {
     tenantId: string;
     email: string;
@@ -222,22 +275,54 @@ export const api = {
     chainId?: number;
     ownerEoa?: string;
   }) =>
-    request<{ wallet: SmartWalletAccount; portal: PublicPortalSnapshot; snapshot?: PlatformSnapshot }>(
-      '/api/v1/wallet/auth',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    request<{
+      wallet: SmartWalletAccount;
+      walletToken: string;
+      portfolio: UserPortfolioSummary;
+      portal: PublicPortalSnapshot;
+      snapshot?: PlatformSnapshot;
+    }>('/api/v1/wallet/auth', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  syncUserPortfolio: (payload: { tenantId: string; email: string; syncOnChain?: boolean }) =>
+    request<{
+      portfolio: UserPortfolioSummary;
+      portal: PublicPortalSnapshot;
+      snapshot?: PlatformSnapshot;
+    }>('/api/v1/wallet/portfolio', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  activateWalletChain: (payload: {
+    tenantId: string;
+    email: string;
+    chainId: number;
+    ownerEoa?: string;
+  }) =>
+    request<{
+      wallet: SmartWalletAccount;
+      portfolio: UserPortfolioSummary;
+      portal: PublicPortalSnapshot;
+    }>('/api/v1/wallet/activate-chain', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   syncWalletBalances: (walletId: string) =>
-    request<{ wallet: SmartWalletAccount; onChainUsdc: number; syncedAt: string; portal: PublicPortalSnapshot }>(
-      '/api/v1/wallet/sync-balance',
-      {
-        method: 'POST',
-        body: JSON.stringify({ walletId }),
-      }
-    ),
+    request<{
+      wallet: SmartWalletAccount;
+      onChainUsdc: number;
+      nativeBalance: number;
+      syncedAt: string;
+      portfolio: UserPortfolioSummary;
+      portal: PublicPortalSnapshot;
+    }>('/api/v1/wallet/sync-balance', {
+      method: 'POST',
+      body: JSON.stringify({ walletId }),
+    }),
 
   adminCreditWallet: (payload: {
     walletId: string;
@@ -252,10 +337,12 @@ export const api = {
 
   gaslessSwap: (payload: { walletId: string; tokenId: string; usdcAmount: number }) =>
     request<{
+      wallet: SmartWalletAccount;
       tokenOut: number;
       feeSponsoredUsd: number;
       sponsorMechanism: string;
       txHash: string;
+      portfolio: UserPortfolioSummary;
       portal: PublicPortalSnapshot;
       snapshot?: PlatformSnapshot;
     }>('/api/v1/wallet/gasless-swap', {
@@ -265,9 +352,11 @@ export const api = {
 
   gaslessTransfer: (payload: { walletId: string; tokenId: string; toAddress: string; amount: number }) =>
     request<{
+      wallet: SmartWalletAccount;
       txHash: string;
       feeSponsoredUsd: number;
       sponsorMechanism: string;
+      portfolio: UserPortfolioSummary;
       portal: PublicPortalSnapshot;
       snapshot?: PlatformSnapshot;
     }>('/api/v1/wallet/gasless-transfer', {
@@ -287,25 +376,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  rotateWebhookSecret: (tenantId: string) =>
-    request<{ webhookSecret: string; snapshot: PlatformSnapshot }>(`/api/v1/tenants/${tenantId}/rotate-webhook-secret`, {
-      method: 'POST',
-    }),
-
-  refundEscrow: (payload: { escrowId: string; reason?: string }) =>
-    request<{ escrow: EscrowRecord; snapshot: PlatformSnapshot }>('/api/v1/escrows/refund', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  settleEscrow: (payload: {
-    escrowId: string;
-    recipientAddress: string;
-    payoutAmount: number;
-    feeRecipientAddress?: string;
-    feeAmount?: number;
-  }) =>
+  settleEscrow: (payload: { escrowId: string; recipientAddress: string; payoutAmount: number }) =>
     request<{
+      escrow: { executionMode?: 'on-chain' | 'ledger-settlement'; txHash: string };
       eip712DigestVerified: boolean;
       recoveredSigner: string;
       snapshot: PlatformSnapshot;

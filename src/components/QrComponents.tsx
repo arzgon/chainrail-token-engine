@@ -370,7 +370,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                 value={manualUri}
                 onChange={(e) => setManualUri(e.target.value)}
                 placeholder={expectedVmType === 'TRON' ? 'arzrail:pay?to=T...' : 'arzrail:pay?to=0x...'}
-                className="flex-1 min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
+                className="flex-1 min-h-[44px] px-3 py-2 text-base sm:text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors"
               />
               <button
                 type="submit"

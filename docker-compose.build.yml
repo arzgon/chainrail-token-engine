@@ -1,0 +1,7 @@
+# Optional Compose override to build the ArzRail image locally from source:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  arzrail:
+    build:
+      context: .
+      dockerfile: Dockerfile

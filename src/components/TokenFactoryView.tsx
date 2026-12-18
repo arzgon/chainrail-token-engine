@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ethers } from 'ethers';
 import {
   Copy,
@@ -10,10 +10,13 @@ import {
   Flame,
   Droplets,
   Coins,
+  RefreshCw,
+  DownloadCloud,
 } from 'lucide-react';
 import { api } from '../api';
 import type { DeployedToken, PlatformSnapshot } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
+import { getAddressExplorerUrl, getTxExplorerUrl, isAddressValidForVm } from '../utils/explorer';
 
 interface TokenFactoryViewProps {
   snapshot: PlatformSnapshot;
@@ -22,6 +25,12 @@ interface TokenFactoryViewProps {
   onSnapshot: (s: PlatformSnapshot) => void;
 }
 
+const inputClass =
+  'w-full min-h-[44px] px-3 py-2 text-base sm:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors';
+
+const monoInputClass =
+  'w-full min-h-[44px] px-3 py-2 text-base sm:text-sm font-mono tabular-nums border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors';
+
 export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   snapshot,
   selectedChainId,
@@ -29,15 +38,20 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   onSnapshot,
 }) => {
   const [tenantId, setTenantId] = useState(snapshot.tenants[0]?.id || '');
-  const [chainId, setChainId] = useState(selectedChainId || 137);
+  const [chainId, setChainId] = useState(selectedChainId || snapshot.tenants[0]?.defaultChainId || 137);
   const [name, setName] = useState('');
   const [symbol, setSymbol] = useState('');
   const [decimals, setDecimals] = useState('6');
   const [initialSupply, setInitialSupply] = useState('10000000');
   const [maxSupply, setMaxSupply] = useState('10000000');
+  const [maxSupplyEdited, setMaxSupplyEdited] = useState(false);
   const [mintable, setMintable] = useState(false);
-  const [deployMode, setDeployMode] = useState<'ledger' | 'wallet'>('ledger');
+  const [deployMode, setDeployMode] = useState<'ledger' | 'wallet' | 'import'>('ledger');
+  const [importAddress, setImportAddress] = useState('');
+  const [importTxHash, setImportTxHash] = useState('');
+
   const [busy, setBusy] = useState(false);
+  const [syncingTokenId, setSyncingTokenId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -49,9 +63,57 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  // Sync top-header chain selection automatically
+  useEffect(() => {
+    if (selectedChainId) {
+      setChainId(selectedChainId);
+    }
+  }, [selectedChainId]);
+
+  // Auto-select first tenant when snapshot tenants populate
+  useEffect(() => {
+    if (!tenantId && snapshot.tenants.length > 0) {
+      const first = snapshot.tenants[0];
+      setTenantId(first.id);
+      if (first.defaultChainId) setChainId(first.defaultChainId);
+    }
+  }, [snapshot.tenants, tenantId]);
+
+  // Keep selected token valid when list updates
+  useEffect(() => {
+    if (!selectedTokenId && snapshot.tokens.length > 0) {
+      setSelectedTokenId(snapshot.tokens[0].id);
+    }
+  }, [snapshot.tokens, selectedTokenId]);
+
   const targetChain = snapshot.chains.find((c) => c.chainId === chainId);
   const activeToken: DeployedToken | undefined =
     snapshot.tokens.find((t) => t.id === selectedTokenId) || snapshot.tokens[0];
+
+  const handleTenantChange = (nextTenantId: string) => {
+    setTenantId(nextTenantId);
+    const t = snapshot.tenants.find((item) => item.id === nextTenantId);
+    if (t?.defaultChainId) {
+      setChainId(t.defaultChainId);
+      const ch = snapshot.chains.find((c) => c.chainId === t.defaultChainId);
+      if (ch?.vmType === 'TRON') setDecimals('6');
+    }
+  };
+
+  const handleChainChange = (nextChainId: number) => {
+    setChainId(nextChainId);
+    const ch = snapshot.chains.find((c) => c.chainId === nextChainId);
+    if (ch?.vmType === 'TRON') {
+      setDecimals('6');
+    }
+  };
+
+  const handleInitialSupplyChange = (val: string) => {
+    setInitialSupply(val);
+    if (!maxSupplyEdited) {
+      setMaxSupply(val);
+    }
+  };
 
   const handleCopy = (id: string, val: string) => {
     navigator.clipboard.writeText(val);
@@ -66,6 +128,23 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
     setSuccessMsg(null);
 
     try {
+      if (deployMode === 'import') {
+        const res = await api.importOnChainToken({
+          tenantId,
+          chainId,
+          contractAddress: importAddress.trim(),
+          txHash: importTxHash.trim() || undefined,
+        });
+        onSnapshot(res.snapshot);
+        setSelectedTokenId(res.token.id);
+        setImportAddress('');
+        setImportTxHash('');
+        setSuccessMsg(
+          `Synced live on-chain ${res.token.tokenStandard} ${res.token.name} (${res.token.symbol}) from ${res.token.chainName}.`
+        );
+        return;
+      }
+
       let liveTxHash: string | undefined;
       let liveContractAddress: string | undefined;
       let liveDeployer: string | undefined;
@@ -73,7 +152,9 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
 
       if (deployMode === 'wallet') {
         if (targetChain?.vmType === 'TRON') {
-          throw new Error('Live browser signer currently supports EVM wallets (Polygon/Base). Use Ledger Mode for TRON TRC-20.');
+          throw new Error(
+            'Browser EIP-1193 signing applies to EVM chains (Polygon/Base/Arbitrum). Deploy TronTRC20AndSponsor.sol via TronBox/TronLink and import it via "Import On-Chain Token".'
+          );
         }
         const eth = (window as unknown as { ethereum?: ethers.Eip1193Provider }).ethereum;
         if (!eth) {
@@ -95,14 +176,24 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
         liveDeployer = await signer.getAddress();
         if (!targetChain) throw new Error('Chain adapter not found.');
 
+        const factoryCode = await provider.getCode(targetChain.factoryAddress);
+        if (!factoryCode || factoryCode === '0x') {
+          throw new Error(
+            `No MultiTokenFactory contract deployed at ${targetChain.factoryAddress} on ${targetChain.name}. Configure your deployed factory address in Chains & Adapters first.`
+          );
+        }
+
         const iface = new ethers.Interface([
           'function deployToken(string name,string symbol,uint8 decimals_,uint256 initialSupply,uint256 maxSupply,address admin,string tenantId,bytes32 salt) returns (address)',
+          'event TokenDeployed(address indexed tokenAddress,string indexed tenantIdHash,address indexed admin,string tenantId,string name,string symbol,uint8 decimals,uint256 initialSupply,uint256 maxSupply,bytes32 salt)',
         ]);
         const dec = Number(decimals);
-        const salt = ethers.keccak256(ethers.toUtf8Bytes(`${tenantId}:${symbol}:${Date.now()}`));
+        const cleanName = name.trim();
+        const cleanSymbol = symbol.trim().toUpperCase();
+        const salt = ethers.keccak256(ethers.toUtf8Bytes(`${tenantId}:${cleanSymbol}:${Date.now()}`));
         const data = iface.encodeFunctionData('deployToken', [
-          name.trim(),
-          symbol.trim().toUpperCase(),
+          cleanName,
+          cleanSymbol,
           dec,
           ethers.parseUnits(initialSupply, dec),
           ethers.parseUnits(maxSupply || '0', dec),
@@ -116,16 +207,22 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
           data,
         });
         liveTxHash = tx.hash;
-        liveContractAddress = ethers.getCreate2Address(
-          targetChain.factoryAddress,
-          ethers.keccak256(
-            ethers.AbiCoder.defaultAbiCoder().encode(
-              ['address', 'string', 'string', 'bytes32'],
-              [liveDeployer, tenantId, symbol.trim().toUpperCase(), salt]
-            )
-          ),
-          ethers.keccak256(ethers.toUtf8Bytes(`ArzRailERC20:${symbol.trim().toUpperCase()}`))
-        );
+        setSuccessMsg(`Transaction ${shortHex(tx.hash)} submitted — awaiting confirmation...`);
+
+        const receipt = await tx.wait();
+        if (receipt) {
+          for (const log of receipt.logs) {
+            try {
+              const parsed = iface.parseLog({ topics: [...log.topics], data: log.data });
+              if (parsed?.name === 'TokenDeployed' && parsed.args?.tokenAddress) {
+                liveContractAddress = String(parsed.args.tokenAddress);
+                break;
+              }
+            } catch {
+              // Ignore unrelated log topics
+            }
+          }
+        }
         mode = targetChain.role === 'Testnet' ? 'live-testnet' : 'live-mainnet';
       }
 
@@ -149,11 +246,29 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
       if (newest) setSelectedTokenId(newest.id);
       setName('');
       setSymbol('');
+      setMaxSupplyEdited(false);
       setSuccessMsg(`Deployed ${newest.tokenStandard} ${newest.name} (${newest.symbol}) on ${newest.chainName}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Token deployment failed.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSyncToken = async (tokId: string) => {
+    setSyncingTokenId(tokId);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await api.syncTokenOnChain(tokId);
+      onSnapshot(res.snapshot);
+      setSuccessMsg(
+        `Synced ${res.token.symbol} on-chain state from ${res.token.chainName} (Supply: ${res.token.circulatingSupply.toLocaleString()}).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to sync on-chain token state.');
+    } finally {
+      setSyncingTokenId(null);
     }
   };
 
@@ -203,6 +318,15 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
         : `https://app.uniswap.org/add/${activeChain.usdcAddress}/${activeToken.contractAddress}/${lpFeeTier}`
       : 'https://app.uniswap.org';
 
+  const importAddrInvalid =
+    deployMode === 'import' &&
+    importAddress.trim().length > 0 &&
+    Boolean(targetChain) &&
+    !isAddressValidForVm(importAddress, targetChain!.vmType);
+
+  const activeContractExplorerUrl = getAddressExplorerUrl(activeChain, activeToken?.contractAddress);
+  const activeTxExplorerUrl = getTxExplorerUrl(activeChain, activeToken?.txHash);
+
   return (
     <div className="space-y-6">
       <div className="pb-5 border-b border-slate-200">
@@ -210,8 +334,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
           Multi-Chain Token Factory (ERC-20 &amp; TRON TRC-20)
         </h1>
         <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-          Deploy standard ERC-20 tokens on Polygon/Base/Arbitrum or TRC-20 tokens on TRON Mainnet
-          &amp; Nile Testnet. Manage supply caps, emergency pause, and Uniswap V3 / SunSwap V3 USDC pools.
+          Deploy standard ERC-20 tokens on Polygon/Base/Arbitrum or import &amp; sync existing live mainnet ERC-20 / TRC-20 contracts with Uniswap V3 &amp; SunSwap V3 USDC pool discovery.
         </p>
       </div>
 
@@ -226,52 +349,78 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
         </div>
       )}
 
-      {/* Deploy New Token Form */}
-      <form onSubmit={handleDeploy} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+      {/* Deploy or Import Token Form */}
+      <form onSubmit={handleDeploy} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Deploy New {targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'} Token
+              {deployMode === 'import'
+                ? `Import Existing On-Chain ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'}`
+                : `Deploy New ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'} Token`}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Target Standard: <strong>{targetChain?.vmType === 'TRON' ? 'TRON TRC-20 (T... Base58Check)' : 'EVM ERC-20 + EIP-2612 Permit'}</strong>
+              Target Standard:{' '}
+              <strong>
+                {targetChain?.vmType === 'TRON'
+                  ? 'TRON TRC-20 (T... Base58Check)'
+                  : 'EVM ERC-20 + EIP-2612 Permit'}
+              </strong>
             </p>
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+
+          <div className="grid grid-cols-3 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-stretch sm:self-start">
             <button
               type="button"
               onClick={() => setDeployMode('ledger')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                deployMode === 'ledger' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                deployMode === 'ledger' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
               }`}
             >
-              Ledger Mode
+              Ledger
             </button>
             <button
               type="button"
               onClick={() => setDeployMode('wallet')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                deployMode === 'wallet' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap truncate ${
+                deployMode === 'wallet' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
               }`}
             >
-              Live Signer {connectedSigner ? `(${shortHex(connectedSigner)})` : ''}
+              Live Signer {connectedSigner ? `(${shortHex(connectedSigner, 4, 3)})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDeployMode('import')}
+              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                deployMode === 'import' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Import On-Chain
             </button>
           </div>
         </div>
 
+        <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+          <span className="font-semibold text-slate-900">Enterprise Issuance Hint:</span>{' '}
+          {deployMode === 'import'
+            ? 'Paste any already-deployed ERC-20 or TRC-20 contract address from Polygon, Base, Arbitrum, or TRON to automatically read its live supply, decimals, pause flag, and Uniswap V3 USDC liquidity pool reserves via RPC.'
+            : deployMode === 'wallet'
+              ? 'Broadcasts a real MultiTokenFactory.deployToken() transaction from your connected EVM wallet and reads the deployed contract address directly from the confirmed on-chain TokenDeployed receipt log.'
+              : 'Use Ledger Mode for staging or off-chain accounting, Live Signer for fresh EVM deployments, or Import On-Chain to bind tokens deployed via Foundry/Hardhat/TronBox.'}
+        </div>
+
         {snapshot.tenants.length === 0 && (
           <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-            No App Tenants provisioned yet. Create a tenant in <strong>Tenants &amp; Relayer</strong> first before deploying tokens.
+            No App Tenants provisioned yet. Create a tenant in <strong>Tenants &amp; Relayer</strong> first before deploying or importing tokens.
           </div>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">Assign to Tenant</label>
             <select
               value={tenantId}
-              onChange={(e) => setTenantId(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              onChange={(e) => handleTenantChange(e.target.value)}
+              className={inputClass}
             >
               {snapshot.tenants.length === 0 && <option value="">No tenants available</option>}
               {snapshot.tenants.map((t) => (
@@ -286,8 +435,8 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
             <label className="block text-xs font-medium text-slate-700 mb-1.5">Target Network</label>
             <select
               value={chainId}
-              onChange={(e) => setChainId(Number(e.target.value))}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              onChange={(e) => handleChainChange(Number(e.target.value))}
+              className={inputClass}
             >
               {snapshot.chains.map((c) => (
                 <option key={c.id} value={c.chainId} disabled={c.status === 'paused'}>
@@ -297,100 +446,155 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
             </select>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Token Name</label>
-            <input
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Royal Bet Chip"
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-            />
-          </div>
+          {deployMode === 'import' ? (
+            <>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  On-Chain Contract Address ({targetChain?.vmType === 'TRON' ? 'T...' : '0x...'})
+                </label>
+                <input
+                  required
+                  value={importAddress}
+                  onChange={(e) => setImportAddress(e.target.value)}
+                  placeholder={targetChain?.vmType === 'TRON' ? 'T...' : '0x...'}
+                  className={`${monoInputClass} ${
+                    importAddrInvalid ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-500/20' : ''
+                  }`}
+                />
+                {importAddrInvalid && (
+                  <p className="mt-1 text-[11px] text-rose-600">
+                    Invalid {targetChain?.vmType === 'TRON' ? 'TRON T...' : 'EVM 0x...'} contract address.
+                  </p>
+                )}
+              </div>
+              <div className="flex flex-col justify-end">
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Deployment Tx Hash (Optional)
+                </label>
+                <input
+                  value={importTxHash}
+                  onChange={(e) => setImportTxHash(e.target.value)}
+                  placeholder="0x..."
+                  className={monoInputClass}
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">Token Name</label>
+                <input
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Royal Bet Chip"
+                  className={inputClass}
+                />
+              </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Ticker Symbol</label>
-            <input
-              required
-              maxLength={12}
-              value={symbol}
-              onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-              placeholder="e.g. RBC"
-              className="w-full px-3 py-2 text-sm font-mono uppercase border border-slate-300 rounded-lg"
-            />
-          </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">Ticker Symbol</label>
+                <input
+                  required
+                  maxLength={12}
+                  value={symbol}
+                  onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+                  placeholder="e.g. RBC"
+                  className={`${monoInputClass} uppercase`}
+                />
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Decimals</label>
-            <select
-              value={decimals}
-              onChange={(e) => setDecimals(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg bg-white"
-            >
-              <option value="6">6 (USDC / TRON TRC-20 standard)</option>
-              <option value="18">18 (Standard EVM)</option>
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Initial Supply</label>
-            <input
-              required
-              type="number"
-              min="1"
-              value={initialSupply}
-              onChange={(e) => setInitialSupply(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1.5">Max Supply (0 = uncapped)</label>
-            <input
-              type="number"
-              min="0"
-              value={maxSupply}
-              onChange={(e) => setMaxSupply(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-3">
-            <label className="inline-flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={mintable}
-                onChange={(e) => setMintable(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-blue-600"
-              />
-              Admin Mintable
-            </label>
-
+        {deployMode === 'import' ? (
+          <div className="flex justify-end">
             <button
               type="submit"
-              disabled={busy || !tenantId}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={busy || !tenantId || importAddrInvalid}
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
-              {busy ? 'Deploying...' : `Deploy ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'}`}
+              <DownloadCloud className="w-4 h-4" />
+              {busy ? 'Reading Chain RPC...' : `Import & Sync ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'}`}
             </button>
           </div>
-        </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Decimals</label>
+              <select
+                value={decimals}
+                onChange={(e) => setDecimals(e.target.value)}
+                className={monoInputClass}
+              >
+                <option value="6">6 (USDC / TRON TRC-20 standard)</option>
+                <option value="18">18 (Standard EVM)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Initial Supply</label>
+              <input
+                required
+                type="number"
+                inputMode="decimal"
+                min="1"
+                value={initialSupply}
+                onChange={(e) => handleInitialSupplyChange(e.target.value)}
+                className={monoInputClass}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">Max Supply (0 = uncapped)</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                value={maxSupply}
+                onChange={(e) => {
+                  setMaxSupply(e.target.value);
+                  setMaxSupplyEdited(true);
+                }}
+                className={monoInputClass}
+              />
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 min-h-[44px] text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mintable}
+                  onChange={(e) => setMintable(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-600"
+                />
+                Admin Mintable
+              </label>
+
+              <button
+                type="submit"
+                disabled={busy || !tenantId}
+                className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                {busy ? 'Deploying...' : `Deploy ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'}`}
+              </button>
+            </div>
+          </div>
+        )}
       </form>
 
       {/* Split Registry + Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <h2 className="text-base font-semibold text-slate-900">Deployed Tokens</h2>
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filter symbol, TRC-20, chain..."
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg w-56"
+              className="w-full sm:w-56 min-h-[40px] px-3 py-1.5 text-base sm:text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
             />
           </div>
 
@@ -409,50 +613,51 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                 {filteredTokens.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-10 px-6 text-center text-sm text-slate-500">
-                      No tokens deployed yet. Create a tenant and deploy your first ERC-20 or TRC-20 above.
+                      No tokens deployed yet. Create a tenant and deploy or import an ERC-20 or TRC-20 token above.
                     </td>
                   </tr>
                 ) : (
                   filteredTokens.map((tok) => {
-                  const isSelected = activeToken?.id === tok.id;
-                  return (
-                    <tr
-                      key={tok.id}
-                      onClick={() => setSelectedTokenId(tok.id)}
-                      className={`cursor-pointer transition-colors ${
-                        isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50/80'
-                      }`}
-                    >
-                      <td className="py-3 px-5">
-                        <div className="font-medium text-slate-900">
-                          {tok.name} <span className="font-mono text-xs text-slate-500">({tok.symbol})</span>
-                        </div>
-                        <div className="text-xs font-mono text-slate-500 mt-0.5">
-                          {shortHex(tok.contractAddress)}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2 text-xs text-slate-700">
-                          <ChainIcon chainId={tok.chainId} size={18} />
-                          <span>{tok.chainName} · {tok.tokenStandard}</span>
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-800">
-                        {tok.circulatingSupply.toLocaleString()}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-800">
-                        {tok.liquidityPool.initialized
-                          ? `$${tok.liquidityPool.priceUsdc.toFixed(4)}`
-                          : 'No LP'}
-                      </td>
-                      <td className="py-3 px-5 text-right text-xs font-medium">
-                        <span className={tok.paused ? 'text-rose-700' : 'text-emerald-700'}>
-                          {tok.paused ? 'Paused' : 'Live'}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                }))}
+                    const isSelected = activeToken?.id === tok.id;
+                    return (
+                      <tr
+                        key={tok.id}
+                        onClick={() => setSelectedTokenId(tok.id)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50/80'
+                        }`}
+                      >
+                        <td className="py-3 px-5">
+                          <div className="font-medium text-slate-900">
+                            {tok.name} <span className="font-mono text-xs text-slate-500">({tok.symbol})</span>
+                          </div>
+                          <div className="text-xs font-mono text-slate-500 mt-0.5">
+                            {shortHex(tok.contractAddress)}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2 text-xs text-slate-700 whitespace-nowrap">
+                            <ChainIcon chainId={tok.chainId} size={18} />
+                            <span>{tok.chainName} · {tok.tokenStandard}</span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-800">
+                          {tok.circulatingSupply.toLocaleString()}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-xs text-slate-800 whitespace-nowrap">
+                          {tok.liquidityPool.initialized
+                            ? `$${tok.liquidityPool.priceUsdc.toFixed(4)}`
+                            : 'No LP'}
+                        </td>
+                        <td className="py-3 px-5 text-right text-xs font-medium whitespace-nowrap">
+                          <span className={tok.paused ? 'text-rose-700' : 'text-emerald-700'}>
+                            {tok.paused ? 'Paused' : 'Live'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
@@ -460,100 +665,144 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
 
         {/* Admin Governance & DEX LP Helper */}
         {activeToken && (
-          <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-6">
-            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
-              <div>
+          <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-slate-100 pb-4">
+              <div className="min-w-0">
                 <div className="text-xs text-slate-500">
                   {activeToken.chainName} · {activeToken.tokenStandard} · {activeToken.deploymentMode}
                 </div>
-                <h3 className="text-lg font-semibold text-slate-900 mt-0.5">
+                <h3 className="text-lg font-semibold text-slate-900 mt-0.5 truncate">
                   {activeToken.name} ({activeToken.symbol})
                 </h3>
+                <div className="mt-1 flex flex-wrap items-center gap-3">
+                  <button
+                    onClick={() => handleCopy(activeToken.id, activeToken.contractAddress)}
+                    className="inline-flex items-center gap-1.5 font-mono text-xs text-slate-600 hover:text-blue-600 cursor-pointer break-all text-left"
+                  >
+                    <span className="hidden sm:inline">{activeToken.contractAddress}</span>
+                    <span className="sm:hidden">{shortHex(activeToken.contractAddress, 10, 8)}</span>
+                    {copiedId === activeToken.id ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )}
+                  </button>
+                  {activeContractExplorerUrl && (
+                    <a
+                      href={activeContractExplorerUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700"
+                    >
+                      Contract <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  {activeTxExplorerUrl && (
+                    <a
+                      href={activeTxExplorerUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+                    >
+                      Tx <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
-                  onClick={() => handleCopy(activeToken.id, activeToken.contractAddress)}
-                  className="mt-1 inline-flex items-center gap-1.5 font-mono text-xs text-slate-600 hover:text-blue-600 cursor-pointer"
+                  type="button"
+                  disabled={syncingTokenId === activeToken.id || busy}
+                  onClick={() => handleSyncToken(activeToken.id)}
+                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
                 >
-                  {activeToken.contractAddress}
-                  {copiedId === activeToken.id ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingTokenId === activeToken.id ? 'animate-spin' : ''}`} />
+                  Sync Chain
+                </button>
+                <button
+                  onClick={() =>
+                    handleTokenAdmin({ type: activeToken.paused ? 'unpause' : 'pause' })
+                  }
+                  disabled={busy}
+                  className={`inline-flex items-center gap-1.5 px-3 min-h-[40px] py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                    activeToken.paused
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-rose-200 bg-rose-50 text-rose-800'
+                  }`}
+                >
+                  {activeToken.paused ? (
+                    <>
+                      <Play className="w-3.5 h-3.5" /> Unpause
+                    </>
                   ) : (
-                    <Copy className="w-3.5 h-3.5 text-slate-400" />
+                    <>
+                      <Pause className="w-3.5 h-3.5" /> Pause
+                    </>
                   )}
                 </button>
               </div>
-              <button
-                onClick={() =>
-                  handleTokenAdmin({ type: activeToken.paused ? 'unpause' : 'pause' })
-                }
-                disabled={busy}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                  activeToken.paused
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : 'border-rose-200 bg-rose-50 text-rose-800'
-                }`}
-              >
-                {activeToken.paused ? (
-                  <>
-                    <Play className="w-3.5 h-3.5" /> Unpause
-                  </>
-                ) : (
-                  <>
-                    <Pause className="w-3.5 h-3.5" /> Emergency Pause
-                  </>
-                )}
-              </button>
             </div>
 
+            {activeToken.lastSyncedAt && (
+              <div className="text-[11px] font-mono text-slate-500">
+                Last RPC sync: {new Date(activeToken.lastSyncedAt).toLocaleString()}
+              </div>
+            )}
+
             <div className="space-y-3">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-medium text-slate-700">Supply Governance</span>
                 <span className="font-mono tabular-nums text-slate-500">
                   Circulating: {activeToken.circulatingSupply.toLocaleString()} /{' '}
                   {activeToken.maxSupply === 0 ? 'Uncapped' : activeToken.maxSupply.toLocaleString()}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <input
                   type="number"
+                  inputMode="decimal"
                   min="1"
                   value={mintBurnAmount}
                   onChange={(e) => setMintBurnAmount(e.target.value)}
-                  className="flex-1 px-3 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-lg"
+                  className={`${monoInputClass} sm:flex-1`}
                 />
-                <button
-                  type="button"
-                  disabled={busy || !activeToken.mintable}
-                  onClick={() => handleTokenAdmin({ type: 'mint', amount: Number(mintBurnAmount) })}
-                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-45 cursor-pointer"
-                >
-                  <Coins className="w-3.5 h-3.5" /> Mint
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleTokenAdmin({ type: 'burn', amount: Number(mintBurnAmount) })}
-                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-rose-700 bg-rose-50 rounded-lg hover:bg-rose-100 disabled:opacity-45 cursor-pointer"
-                >
-                  <Flame className="w-3.5 h-3.5" /> Burn
-                </button>
+                <div className="grid grid-cols-2 sm:flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || !activeToken.mintable}
+                    onClick={() => handleTokenAdmin({ type: 'mint', amount: Number(mintBurnAmount) })}
+                    className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-45 cursor-pointer"
+                  >
+                    <Coins className="w-3.5 h-3.5" /> Mint
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleTokenAdmin({ type: 'burn', amount: Number(mintBurnAmount) })}
+                    className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3.5 py-2 text-xs font-medium text-rose-700 bg-rose-50 rounded-lg hover:bg-rose-100 disabled:opacity-45 cursor-pointer"
+                  >
+                    <Flame className="w-3.5 h-3.5" /> Burn
+                  </button>
+                </div>
               </div>
             </div>
 
             <div className="pt-4 border-t border-slate-200 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div>
                   <h4 className="text-sm font-semibold text-slate-900">
                     {activeChain?.dexName || 'Uniswap V3'} USDC Pool Helper
                   </h4>
                   <p className="text-xs text-slate-500">
-                    Seed or top-up {activeToken.symbol}/USDC liquidity for instant fee-sponsored swaps.
+                    Seed or sync {activeToken.symbol}/USDC liquidity for instant fee-sponsored swaps.
                   </p>
                 </div>
                 <Droplets className="w-4 h-4 text-blue-600 shrink-0" />
               </div>
 
               {activeToken.liquidityPool.initialized && (
-                <div className="grid grid-cols-3 gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
                   <div>
                     <div className="text-slate-500">USDC Reserve</div>
                     <div className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
@@ -575,25 +824,27 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label className="block text-xs text-slate-600 mb-1">Add USDC</label>
                   <input
                     type="number"
+                    inputMode="decimal"
                     min="1"
                     value={lpUsdcAmount}
                     onChange={(e) => setLpUsdcAmount(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-lg"
+                    className={monoInputClass}
                   />
                 </div>
                 <div>
                   <label className="block text-xs text-slate-600 mb-1">Add {activeToken.symbol}</label>
                   <input
                     type="number"
+                    inputMode="decimal"
                     min="1"
                     value={lpTokenAmount}
                     onChange={(e) => setLpTokenAmount(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-lg"
+                    className={monoInputClass}
                   />
                 </div>
                 <div>
@@ -601,7 +852,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                   <select
                     value={lpFeeTier}
                     onChange={(e) => setLpFeeTier(Number(e.target.value) as 500 | 3000 | 10000)}
-                    className="w-full px-2 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                    className={monoInputClass}
                   >
                     <option value={500}>0.05%</option>
                     <option value={3000}>0.30%</option>
@@ -610,7 +861,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-3 pt-1">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                 <span className="text-xs font-mono text-slate-500 tabular-nums">
                   Implied: 1 {activeToken.symbol} = $
                   {Number(lpTokenAmount) > 0
@@ -618,12 +869,12 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                     : '0.0000'}{' '}
                   USDC
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <a
                     href={dexPoolUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                    className="min-h-[42px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
                   >
                     {activeChain?.dexName || 'Uniswap V3'} <ExternalLink className="w-3 h-3" />
                   </a>
@@ -638,7 +889,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                         feeTierBps: lpFeeTier,
                       })
                     }
-                    className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
+                    className="min-h-[42px] px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
                   >
                     {activeToken.liquidityPool.initialized ? 'Add Liquidity' : 'Initialize Pool'}
                   </button>

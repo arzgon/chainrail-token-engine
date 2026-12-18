@@ -46,6 +46,7 @@ export interface TenantApp {
   primaryColor: string;
   logoMonogram: string;
   allowedOrigins: string[];
+  walletUrl: string;
   assignedTokenId: string | null;
   defaultChainId: number;
   sponsorPolicy: FeeSponsorPolicy;
@@ -96,7 +97,25 @@ export interface DeployedToken {
   mintable: boolean;
   liquidityPool: LiquidityPoolInfo;
   deploymentMode: 'ledger-settlement' | 'live-testnet' | 'live-mainnet';
+  lastSyncedAt?: string;
   createdAt: string;
+}
+
+export interface ContractVerificationResult {
+  factoryDeployed: boolean | null;
+  escrowDeployed: boolean | null;
+  relayerDeployed: boolean | null;
+  usdcDeployed: boolean | null;
+}
+
+export interface RpcPingResult {
+  chainId: number;
+  ok: boolean;
+  blockHeight: number | null;
+  latencyMs: number;
+  checkedAt: string;
+  contracts?: ContractVerificationResult;
+  error?: string;
 }
 
 export interface SmartWalletAccount {
@@ -109,9 +128,11 @@ export interface SmartWalletAccount {
   ownerEoa: string;
   smartAccountAddress: string;
   usdcBalance: number;
+  nativeBalance?: number;
   tokenBalances: Record<string, number>;
   feesSponsoredUsd: number;
   energyDelegatedUnits: number;
+  lastSyncedAt?: string;
   createdAt: string;
 }
 
@@ -127,13 +148,12 @@ export interface EscrowRecord {
   recipientAddress: string | null;
   amount: number;
   payoutAmount: number | null;
-  feeRecipientAddress?: string | null;
-  feeAmount?: number | null;
   nonce: number;
   deadline: number;
   signature: string | null;
   signerAddress: string;
   status: 'LOCKED' | 'SETTLED' | 'REFUNDED';
+  executionMode?: 'on-chain' | 'ledger-settlement';
   txHash: string;
   createdAt: string;
   settledAt: string | null;
@@ -147,7 +167,6 @@ export type LedgerEventType =
   | 'GASLESS_TRANSFER'
   | 'ESCROW_LOCKED'
   | 'ESCROW_SETTLED'
-  | 'ESCROW_REFUNDED'
   | 'CHAIN_PLUGGED'
   | 'SPONSOR_FUNDED'
   | 'ADMIN_ACTION';
@@ -161,6 +180,7 @@ export interface LedgerEvent {
   summary: string;
   txHash: string;
   feeSponsoredUsd: number;
+  executionMode?: 'on-chain' | 'ledger-settlement';
 }
 
 export interface WebhookDeliveryRecord {
@@ -174,15 +194,6 @@ export interface WebhookDeliveryRecord {
   httpStatus?: number;
   error?: string;
   timestamp: string;
-}
-
-export interface RpcPingResult {
-  chainId: number;
-  ok: boolean;
-  blockHeight: number | null;
-  latencyMs: number;
-  checkedAt: string;
-  error?: string;
 }
 
 export interface SmtpPublicConfig {
@@ -209,6 +220,60 @@ export interface MailDeliveryRecord {
   timestamp: string;
 }
 
+export interface EnterpriseEnvironmentStatus {
+  adminPasscodeViaEnv: boolean;
+  escrowSignerConfigured: boolean;
+  relayerKeyConfigured: boolean;
+  tronApiKeyConfigured: boolean;
+  nodeEnv: string;
+  storePath: string;
+}
+
+export interface NativePriceQuote {
+  symbol: string;
+  usd: number;
+  change24hPct: number | null;
+  source: 'live-market' | 'cached' | 'unavailable';
+  updatedAt: string;
+}
+
+export interface PortfolioAssetItem {
+  id: string;
+  kind: 'token' | 'usdc' | 'native';
+  symbol: string;
+  name: string;
+  standard: string;
+  chainId: number;
+  chainName: string;
+  vmType: VMType;
+  walletId: string;
+  walletAddress: string;
+  contractAddress: string | null;
+  tokenId?: string;
+  balance: number;
+  unitPriceUsd: number;
+  usdValue: number;
+  change24hPct: number | null;
+  allocationPct: number;
+}
+
+export interface UserPortfolioSummary {
+  tenantId: string;
+  email: string;
+  totalUsdValue: number;
+  tokenAssetsUsd: number;
+  stablecoinsUsd: number;
+  nativeAssetsUsd: number;
+  ownedAssetCount: number;
+  nonZeroAssetCount: number;
+  chainCount: number;
+  wallets: SmartWalletAccount[];
+  assets: PortfolioAssetItem[];
+  nativePrices: Record<string, NativePriceQuote>;
+  priceFeedStatus: 'live' | 'cached' | 'partial';
+  lastSyncedAt: string;
+}
+
 export interface PlatformSnapshot {
   chains: ChainAdapter[];
   tenants: TenantApp[];
@@ -221,4 +286,7 @@ export interface PlatformSnapshot {
   smtpConfig: SmtpPublicConfig;
   mailLogs: MailDeliveryRecord[];
   escrowSignerAddress: string;
+  enterpriseStatus: EnterpriseEnvironmentStatus;
+  nativePrices?: Record<string, NativePriceQuote>;
+  totalUserAssetsUsd?: number;
 }

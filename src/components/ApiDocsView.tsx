@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Key, Plus, Trash2, Play, Copy, Check, BookOpen } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Key, Plus, Trash2, Play, Copy, Check, BookOpen, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { api } from '../api';
 import type { PlatformSnapshot } from '../types';
 
@@ -8,19 +8,30 @@ interface ApiDocsViewProps {
   onSnapshot: (s: PlatformSnapshot) => void;
 }
 
+const INPUT_CLASS =
+  'w-full min-h-[44px] px-3 py-2 text-base sm:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors';
+
 export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }) => {
   const [selectedTenantId, setSelectedTenantId] = useState(snapshot.tenants[0]?.id || '');
   const [keyLabel, setKeyLabel] = useState('');
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [guideTab, setGuideTab] = useState<'custody' | 'contracts' | 'domains' | 'webhooks' | 'mail' | 'registry'>('custody');
 
   const [endpoint, setEndpoint] = useState<'health' | 'balance' | 'tokens' | 'escrows'>('balance');
   const [apiResponse, setApiResponse] = useState<string>('');
   const [testingApi, setTestingApi] = useState(false);
 
+  useEffect(() => {
+    if (!selectedTenantId && snapshot.tenants.length > 0) {
+      setSelectedTenantId(snapshot.tenants[0].id);
+    }
+  }, [snapshot.tenants, selectedTenantId]);
+
   const tenant = snapshot.tenants.find((t) => t.id === selectedTenantId) || snapshot.tenants[0];
   const sampleWallet = snapshot.wallets.find((w) => w.tenantId === tenant?.id) || snapshot.wallets[0];
+  const env = snapshot.enterpriseStatus;
 
   const handleCopy = (id: string, val: string) => {
     navigator.clipboard.writeText(val);
@@ -75,6 +86,54 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
     }
   };
 
+  const safeCustomHost = (() => {
+    if (!tenant?.walletUrl) return 'wallet.app.com';
+    try {
+      return new URL(tenant.walletUrl).hostname;
+    } catch {
+      return 'wallet.app.com';
+    }
+  })();
+
+  const nginxProxySnippet = `server {
+  listen 443 ssl http2;
+  server_name ${safeCustomHost};
+
+  # TLS cert managed by Certbot / Cloudflare / Caddy
+  location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+  }
+}`;
+
+  const webhookVerifySnippet = `import crypto from 'node:crypto';
+
+// Verify X-ArzRail-Signature header on your backend webhook endpoint
+export function verifyArzRailWebhook(rawBody: string, header: string, secretHint: string, escrowSigner: string) {
+  const parts = Object.fromEntries(header.split(',').map((p) => p.split('=')));
+  const timestamp = Number(parts.t);
+  if (!timestamp || Math.abs(Date.now() / 1000 - timestamp) > 300) return false; // 5m replay window
+
+  const signingKey = \`\${secretHint}:\${escrowSigner.slice(0, 12)}\`;
+  const expected = crypto.createHmac('sha256', signingKey).update(\`\${timestamp}.\${rawBody}\`).digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(parts.v1 || '', 'hex'), Buffer.from(expected, 'hex'));
+}`;
+
+  const composeUpdateSnippet = `# 1. Optional pre-upgrade backup of /app/data persistent volume
+docker run --rm -v arzrail_data:/data:ro -v "$(pwd)":/backup \\
+  alpine tar czf "/backup/arzrail-backup-$(date +%F-%H%M).tar.gz" -C /data .
+
+# 2. Pull the latest container image from GHCR and recreate (preserves arzrail_data)
+docker compose pull arzrail
+docker compose up -d arzrail
+
+# 3. Verify health & prune old image layers
+curl -fsS http://localhost:\${ARZRAIL_PORT:-3000}/api/v1/health
+docker image prune -f`;
+
   const sdkExample = `// External App Integration (Polygon EVM or TRON TRC-20)
 const ARZRAIL_URL = window.location.origin;
 
@@ -105,77 +164,308 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
   })
 }).then(r => r.json());
 
-// 4. Direct users to their standalone non-custodial web wallet (default route):
-// \${ARZRAIL_URL}/?tenant=${tenant?.id || '<TENANT_ID>'}`;
+// 4. Direct users to their standalone non-custodial web wallet:
+// ${tenant?.walletUrl || `\${ARZRAIL_URL}/?tenant=${tenant?.id || '<TENANT_ID>'}`}`;
+
+  const envRows = [
+    {
+      name: 'ADMIN_PASSCODE',
+      configured: env.adminPasscodeViaEnv,
+      purpose: 'Locks /admin console access via server environment secret (overrides claimed browser passcode).',
+      rec: 'Set a strong 24+ character secret in .env before exposing /admin publicly.',
+    },
+    {
+      name: 'ESCROW_SIGNER_KEY',
+      configured: env.escrowSignerConfigured,
+      purpose: '32-byte 0x hex key that signs EIP-712 / TIP-712 escrow settlement digests.',
+      rec: 'Required in production so authorized signer address never rotates on container restart.',
+    },
+    {
+      name: 'RELAYER_PRIVATE_KEY',
+      configured: env.relayerKeyConfigured,
+      purpose: 'EVM hot-wallet key funded with native POL/ETH to broadcast on-chain escrow & meta-tx settlements.',
+      rec: 'Fund only an operational gas float and enforce maxTxFeeUsd & dailyBudgetUsd caps per tenant.',
+    },
+    {
+      name: 'TRON_PRO_API_KEY',
+      configured: env.tronApiKeyConfigured,
+      purpose: 'Authenticated TronGrid API key for TRC-20 balance sync, contract inspection, and block queries.',
+      rec: 'Prevents HTTP 429 rate limits on TRON Mainnet during high-concurrency wallet logins.',
+    },
+  ];
 
   return (
     <div className="space-y-6">
       <div className="pb-5 border-b border-slate-200">
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-          Admin Setup Guide, API Keys &amp; SDK
+          Enterprise Runbook, API Keys &amp; SDK
         </h1>
         <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-          Operational playbook, environment configuration hints, tenant API keys, and live REST explorer.
+          Production deployment checklist, security &amp; custody controls, custom domain proxy setup, tenant API keys, and live REST explorer.
         </p>
       </div>
 
-      {/* Admin Operational Playbook & Env Hints */}
-      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-        <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
-          <BookOpen className="w-4 h-4 text-blue-600" />
-          <h2 className="text-base font-semibold text-slate-900">Admin Playbook &amp; Environment Configuration</h2>
+      {/* Live Environment & Key Custody Audit */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BookOpen className="w-4 h-4 text-blue-600 shrink-0" />
+            <h2 className="text-base font-semibold text-slate-900">
+              Enterprise Operations Runbook &amp; Environment Audit
+            </h2>
+          </div>
+          <span className="text-xs font-mono text-slate-500">
+            Runtime: {env.nodeEnv} · Store: {env.storePath}
+          </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs leading-relaxed">
-          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-            <div className="font-semibold text-slate-900">Step 1 · Chains &amp; Relayer</div>
-            <p className="text-slate-600">
-              Polygon PoS and TRON Mainnet are pre-plugged. Add any EVM or TVM network in{' '}
-              <strong>Chains &amp; Adapters</strong>, then top up each tenant&apos;s{' '}
-              <strong>Sponsor Tank</strong> so users pay $0.00 in gas or TRX.
-            </p>
-          </div>
-          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-            <div className="font-semibold text-slate-900">Step 2 · Deploy Token &amp; LP</div>
-            <p className="text-slate-600">
-              In <strong>Token Factory</strong>, deploy an ERC-20 (EVM) or TRC-20 (TRON) token,
-              assign it to a tenant, and initialize its USDC pool on Uniswap V3 or SunSwap V3.
-            </p>
-          </div>
-          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-            <div className="font-semibold text-slate-900">Step 3 · Edge View Separation</div>
-            <p className="text-slate-600">
-              End users land directly on <code className="font-mono text-[11px]">/</code> (or{' '}
-              <code className="font-mono text-[11px]">/?tenant=ID</code>) with zero admin chrome.
-              Admins access this gated console explicitly at <code className="font-mono text-[11px]">/admin</code>.
-            </p>
-          </div>
-          <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-            <div className="font-semibold text-slate-900">Step 4 · SMTP &amp; Secrets</div>
-            <p className="text-slate-600">
-              Set <code className="font-mono text-[11px]">ADMIN_PASSCODE</code>,{' '}
-              <code className="font-mono text-[11px]">SMTP_HOST</code> /{' '}
-              <code className="font-mono text-[11px]">SMTP_PASS</code> (Docker Mailserver),{' '}
-              <code className="font-mono text-[11px]">ESCROW_SIGNER_KEY</code>,{' '}
-              <code className="font-mono text-[11px]">RELAYER_PRIVATE_KEY</code>, and{' '}
-              <code className="font-mono text-[11px]">TRON_PRO_API_KEY</code>.
-            </p>
-          </div>
+        {/* Interactive Guide Tabs */}
+        <div className="px-4 sm:px-6 pt-4 border-b border-slate-100 flex items-center gap-1 overflow-x-auto">
+          {(
+            [
+              ['custody', '01. Secrets & Key Custody'],
+              ['contracts', '02. Contracts & Chain Binding'],
+              ['domains', '03. Custom Wallet Domains'],
+              ['webhooks', '04. Relayer Caps & Webhooks'],
+              ['mail', '05. Mail & DNS Deliverability'],
+              ['registry', '06. Registry & Compose Updates'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setGuideTab(id)}
+              className={`min-h-[40px] px-3.5 py-2 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                guideTab === id
+                  ? 'border-blue-600 text-blue-700'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="p-4 sm:p-6">
+          {guideTab === 'custody' && (
+            <div className="space-y-4">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 font-medium">
+                      <th className="py-2 pr-4">Variable</th>
+                      <th className="py-2 px-4">Live Status</th>
+                      <th className="py-2 px-4">Role</th>
+                      <th className="py-2 pl-4">Enterprise Requirement</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {envRows.map((row) => (
+                      <tr key={row.name}>
+                        <td className="py-3 pr-4 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          {row.name}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {row.configured ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                              <ShieldCheck className="w-3.5 h-3.5" /> Configured
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                              <AlertTriangle className="w-3.5 h-3.5" /> Not Set in .env
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-slate-600">{row.purpose}</td>
+                        <td className="py-3 pl-4 text-slate-700">{row.rec}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 leading-relaxed">
+                <strong>Persistence &amp; Backups:</strong> Mount <code className="font-mono">/app/data</code> to a persistent volume in Docker Compose (<code className="font-mono">arzrail_data:/app/data</code>) and take scheduled encrypted snapshots of <code className="font-mono">arzrail-store.json</code> alongside your <code className="font-mono">.env</code> secrets manager.
+              </div>
+            </div>
+          )}
+
+          {guideTab === 'contracts' && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600 leading-relaxed">
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="font-semibold text-slate-900">1. Deploy Core Contracts</div>
+                <p>
+                  Compile and deploy <code className="font-mono">MultiTokenFactory.sol</code>,{' '}
+                  <code className="font-mono">EscrowSettlementRouter.sol</code>, and{' '}
+                  <code className="font-mono">SponsorRelayerVault.sol</code> from <code className="font-mono">/contracts</code>{' '}
+                  (or <code className="font-mono">TronTRC20AndSponsor.sol</code> on TRON) using Foundry/Hardhat/TronBox and verify source on Polygonscan/Basescan/Tronscan.
+                </p>
+              </div>
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="font-semibold text-slate-900">2. Bind Deployed Addresses</div>
+                <p>
+                  Open <strong>Chains &amp; Adapters → Configure</strong> on each network, paste your deployed contract addresses plus a dedicated production RPC endpoint (Alchemy/QuickNode/Infura/TronGrid Pro), then click <strong>Ping RPC</strong> to verify live block height and contract bytecode.
+                </p>
+              </div>
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="font-semibold text-slate-900">3. On-Chain Sync &amp; Signer</div>
+                <p>
+                  In <strong>Token Factory</strong>, choose <strong>Live Signer</strong> for real factory deployments or <strong>Import On-Chain</strong> to sync any existing ERC-20 / TRC-20 contract and DEX pool directly from mainnet RPCs.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {guideTab === 'domains' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-5 space-y-3 text-xs text-slate-600 leading-relaxed">
+                <div className="font-semibold text-sm text-slate-900">
+                  Serving White-Label Wallets on Custom Domains (e.g. wallet.app.com)
+                </div>
+                <p>
+                  1. Create a DNS <code className="font-mono">CNAME</code> or <code className="font-mono">A</code> record pointing{' '}
+                  <code className="font-mono">wallet.app.com</code> to your reverse proxy / load balancer.
+                </p>
+                <p>
+                  2. Ensure your proxy forwards the <code className="font-mono">Host</code> and{' '}
+                  <code className="font-mono">X-Forwarded-Host</code> headers to ArzRail. Express runs with{' '}
+                  <code className="font-mono">trust proxy = 1</code>.
+                </p>
+                <p>
+                  3. Set <strong>End-User Wallet URL</strong> in <strong>Tenants &amp; Relayer</strong>. ArzRail automatically locks incoming requests for that hostname to that single tenant, hides the tenant switcher, and updates launch QR codes.
+                </p>
+                <p>
+                  4. Restrict <code className="font-mono">/admin</code> at your reverse proxy or firewall by corporate VPN / IP allowlist in addition to <code className="font-mono">ADMIN_PASSCODE</code>.
+                </p>
+              </div>
+              <div className="lg:col-span-7 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-700">Nginx TLS Reverse Proxy Template</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('nginx', nginxProxySnippet)}
+                    className="inline-flex items-center gap-1 min-h-[36px] text-blue-600 hover:text-blue-700 font-medium cursor-pointer"
+                  >
+                    {copied === 'nginx' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    Copy Nginx Config
+                  </button>
+                </div>
+                <pre className="p-4 rounded-lg bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed">
+                  {nginxProxySnippet}
+                </pre>
+              </div>
+            </div>
+          )}
+
+          {guideTab === 'webhooks' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-5 space-y-3 text-xs text-slate-600 leading-relaxed">
+                <div className="font-semibold text-sm text-slate-900">
+                  Relayer Budget Protection &amp; Webhook Signatures
+                </div>
+                <p>
+                  <strong>Sponsor Tank Guardrails:</strong> Configure conservative{' '}
+                  <code className="font-mono">dailyBudgetUsd</code> and <code className="font-mono">maxTxFeeUsd</code> limits per tenant under <strong>Tenants &amp; Relayer</strong> so gas spikes or spam cannot drain your relayer reserve.
+                </p>
+                <p>
+                  <strong>Webhook Verification:</strong> Every webhook includes an{' '}
+                  <code className="font-mono">X-ArzRail-Signature</code> header formatted as{' '}
+                  <code className="font-mono">t=&lt;unix&gt;,v1=&lt;hmac_sha256&gt;</code>. Always verify the signature and reject timestamps older than 5 minutes.
+                </p>
+                <p>
+                  <strong>API Key Scopes:</strong> Issue separate keys per backend service (<code className="font-mono">wallet:auth</code>, <code className="font-mono">escrow:settle</code>) and revoke unused keys immediately below.
+                </p>
+              </div>
+              <div className="lg:col-span-7 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-700">Node.js HMAC Webhook Verifier</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('wh-verify', webhookVerifySnippet)}
+                    className="inline-flex items-center gap-1 min-h-[36px] text-blue-600 hover:text-blue-700 font-medium cursor-pointer"
+                  >
+                    {copied === 'wh-verify' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    Copy Verifier
+                  </button>
+                </div>
+                <pre className="p-4 rounded-lg bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed">
+                  {webhookVerifySnippet}
+                </pre>
+              </div>
+            </div>
+          )}
+
+          {guideTab === 'mail' && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600 leading-relaxed">
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="font-semibold text-slate-900">1. DNS &amp; Reverse PTR</div>
+                <p>
+                  Publish valid <code className="font-mono">A</code>, <code className="font-mono">MX</code>, and reverse DNS (<code className="font-mono">PTR</code>) records for your <code className="font-mono">MAIL_HOSTNAME</code> so Gmail/Outlook accept OTP emails into the primary inbox.
+                </p>
+              </div>
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="font-semibold text-slate-900">2. SPF, DKIM &amp; DMARC</div>
+                <p>
+                  Run <code className="font-mono">docker exec -ti arzrail-mailserver setup config dkim</code> and publish the generated TXT key alongside SPF (<code className="font-mono">v=spf1 mx -all</code>) and DMARC (<code className="font-mono">v=DMARC1; p=quarantine</code>).
+                </p>
+              </div>
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="font-semibold text-slate-900">3. Strict TLS &amp; Port Flexibility</div>
+                <p>
+                  When using an external SMTP provider or a Let&apos;s Encrypt cert on Docker Mailserver, enable <strong>Strict TLS Cert Validation</strong> in <strong>SMTP &amp; Mail</strong> and customize <code className="font-mono">MAIL_*_PORT</code> in <code className="font-mono">.env</code> if ports 25/465/587 are occupied.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {guideTab === 'registry' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-5 space-y-3 text-xs text-slate-600 leading-relaxed">
+                <div className="font-semibold text-sm text-slate-900">
+                  GHCR Image Setup &amp; Zero-Data-Loss Upgrades
+                </div>
+                <p>
+                  <strong>Multi-Arch Registry Images:</strong> GitHub Actions publishes <code className="font-mono">linux/amd64</code> and <code className="font-mono">linux/arm64</code> images to <code className="font-mono">ghcr.io/&lt;owner&gt;/&lt;repo&gt;</code> on every <code className="font-mono">main</code> push or <code className="font-mono">v*</code> release tag.
+                </p>
+                <p>
+                  <strong>Persistent Storage:</strong> Tenants, wallets, API keys, and SMTP configuration live inside <code className="font-mono">arzrail_data:/app/data</code>, so pulling a newer image tag and recreating the container never clears platform data.
+                </p>
+                <p>
+                  <strong>App-Only vs Full Stack:</strong> Run <code className="font-mono">docker compose up -d</code> to launch both ArzRail and Docker Mailserver, or <code className="font-mono">docker compose up -d arzrail</code> when relaying through an external SMTP service.
+                </p>
+              </div>
+              <div className="lg:col-span-7 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-700">Backup, Pull &amp; Upgrade Commands</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('compose-update', composeUpdateSnippet)}
+                    className="inline-flex items-center gap-1 min-h-[36px] text-blue-600 hover:text-blue-700 font-medium cursor-pointer"
+                  >
+                    {copied === 'compose-update' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    Copy Commands
+                  </button>
+                </div>
+                <pre className="p-4 rounded-lg bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto leading-relaxed">
+                  {composeUpdateSnippet}
+                </pre>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
       {/* API Keys */}
-      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Key className="w-4 h-4 text-slate-500" />
             <h2 className="text-base font-semibold text-slate-900">Tenant API Keys</h2>
           </div>
-          <form onSubmit={handleCreateKey} className="flex flex-wrap items-center gap-2">
+          <form onSubmit={handleCreateKey} className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto">
             <select
               value={selectedTenantId}
               onChange={(e) => setSelectedTenantId(e.target.value)}
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+              className={`${INPUT_CLASS} sm:w-44`}
             >
               {snapshot.tenants.length === 0 && <option value="">No tenants yet</option>}
               {snapshot.tenants.map((t) => (
@@ -188,12 +478,12 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
               value={keyLabel}
               onChange={(e) => setKeyLabel(e.target.value)}
               placeholder="Key label (e.g. Prod Backend)"
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg w-48"
+              className={`${INPUT_CLASS} sm:w-52`}
             />
             <button
               type="submit"
               disabled={busy || !tenant}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" /> Generate Key
             </button>
@@ -209,8 +499,9 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
               <div className="font-mono text-xs text-amber-800 mt-1 break-all">{revealedSecret}</div>
             </div>
             <button
+              type="button"
               onClick={() => handleCopy('secret', revealedSecret)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-white border border-amber-300 rounded-lg shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-medium text-amber-900 bg-white border border-amber-300 rounded-lg shrink-0 cursor-pointer"
             >
               {copied === 'secret' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               Copy Secret
@@ -239,19 +530,20 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
               ) : (
                 snapshot.apiKeys.map((k) => (
                   <tr key={k.id}>
-                    <td className="py-3 pr-4 font-medium text-slate-900">{k.label}</td>
-                    <td className="py-3 px-4 font-mono text-slate-600">{k.keyPrefix}...</td>
+                    <td className="py-3 pr-4 font-medium text-slate-900 whitespace-nowrap">{k.label}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">{k.keyPrefix}...</td>
                     <td className="py-3 px-4 font-mono text-slate-500">{k.scopes.join(' · ')}</td>
-                    <td className="py-3 px-4">
+                    <td className="py-3 px-4 whitespace-nowrap">
                       <span className={k.revoked ? 'text-rose-700 font-medium' : 'text-emerald-700 font-medium'}>
                         {k.revoked ? 'Revoked' : 'Active'}
                       </span>
                     </td>
-                    <td className="py-3 pl-4 text-right">
+                    <td className="py-3 pl-4 text-right whitespace-nowrap">
                       {!k.revoked && (
                         <button
+                          type="button"
                           onClick={() => handleRevoke(k.id)}
-                          className="inline-flex items-center gap-1 text-rose-700 hover:text-rose-900 font-medium cursor-pointer"
+                          className="inline-flex items-center gap-1 min-h-[36px] text-rose-700 hover:text-rose-900 font-medium cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" /> Revoke
                         </button>
@@ -271,8 +563,9 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
           <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-900">JavaScript / TypeScript SDK Flow</h2>
             <button
+              type="button"
               onClick={() => handleCopy('sdk', sdkExample)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+              className="inline-flex items-center gap-1 min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
             >
               {copied === 'sdk' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               Copy Example
@@ -284,12 +577,13 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
         </div>
 
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900">Live Backend API Tester</h2>
             <button
+              type="button"
               onClick={runLiveTest}
               disabled={testingApi}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" /> {testingApi ? 'Calling...' : 'Send Request'}
             </button>
@@ -298,7 +592,7 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
           <select
             value={endpoint}
             onChange={(e) => setEndpoint(e.target.value as 'health' | 'balance' | 'tokens' | 'escrows')}
-            className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+            className={`${INPUT_CLASS} font-mono`}
           >
             <option value="balance">GET /api/v1/wallet/balance</option>
             <option value="tokens">GET /api/v1/tokens</option>

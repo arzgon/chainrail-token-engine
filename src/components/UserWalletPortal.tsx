@@ -15,9 +15,12 @@ import {
   ScanLine,
   History,
   RefreshCw,
+  ExternalLink,
+  Plus,
+  Search,
 } from 'lucide-react';
-import { api, type PublicPortalSnapshot } from '../api';
-import type { SmartWalletAccount } from '../types';
+import { api, setWalletSessionToken, type PublicPortalSnapshot } from '../api';
+import type { PortfolioAssetItem, SmartWalletAccount, UserPortfolioSummary } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
 import {
   buildPaymentQrUri,
@@ -25,6 +28,7 @@ import {
   QrScannerModal,
   type ParsedQrPayload,
 } from './QrComponents';
+import { getAddressExplorerUrl, getTxExplorerUrl, isAddressValidForVm } from '../utils/explorer';
 
 interface UserWalletPortalProps {
   initialTenantId?: string;
@@ -32,14 +36,42 @@ interface UserWalletPortalProps {
 
 type WalletTab = 'overview' | 'swap' | 'send' | 'receive' | 'activity' | 'security';
 
+const INPUT_CLASS =
+  'w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors';
+
+function formatUsd(val: number): string {
+  return `$${val.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function formatUnitPrice(val: number): string {
+  if (val <= 0) return 'Unpriced';
+  if (val < 0.01) return `$${val.toFixed(5)}`;
+  if (val < 1) return `$${val.toFixed(4)}`;
+  return `$${val.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenantId }) => {
   const [portal, setPortal] = useState<PublicPortalSnapshot | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [selectedTenantId, setSelectedTenantId] = useState<string>(initialTenantId || '');
   const [selectedTokenId, setSelectedTokenId] = useState<string>('');
   const [activeWallet, setActiveWallet] = useState<SmartWalletAccount | null>(null);
+  const [portfolio, setPortfolio] = useState<UserPortfolioSummary | null>(null);
   const [clientSecretKey, setClientSecretKey] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
+
+  // TrustWallet-style portfolio display preferences
+  const [hideBalances, setHideBalances] = useState(false);
+  const [assetViewMode, setAssetViewMode] = useState<'assets' | 'networks'>('assets');
+  const [hideZeroBalances, setHideZeroBalances] = useState(false);
+  const [assetSearch, setAssetSearch] = useState('');
+  const [activateChainId, setActivateChainId] = useState<number>(0);
 
   const [email, setEmail] = useState('');
   const [authMethod, setAuthMethod] = useState<'email' | 'passkey' | 'browser-wallet'>('email');
@@ -64,12 +96,16 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       .then((data) => {
         setPortal(data);
         const targetTenant =
+          (data.matchedTenantId ? data.tenants.find((t) => t.id === data.matchedTenantId) : undefined) ||
           data.tenants.find((t) => t.id === (initialTenantId || selectedTenantId)) ||
           data.tenants[0];
         if (targetTenant) {
           setSelectedTenantId(targetTenant.id);
           if (targetTenant.assignedTokenId) {
             setSelectedTokenId(targetTenant.assignedTokenId);
+          }
+          if (typeof document !== 'undefined') {
+            document.title = `${targetTenant.name} Wallet`;
           }
         }
       })
@@ -80,13 +116,36 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
   const tenant = portal?.tenants.find((t) => t.id === selectedTenantId) || portal?.tenants[0];
   const tenantTokens = portal?.tokens.filter((t) => t.tenantId === tenant?.id) || [];
+
+  useEffect(() => {
+    if (tenantTokens.length > 0 && !tenantTokens.some((t) => t.id === selectedTokenId)) {
+      setSelectedTokenId(tenant?.assignedTokenId || tenantTokens[0].id);
+    }
+  }, [tenantTokens, selectedTokenId, tenant?.assignedTokenId]);
+
   const activeToken =
     tenantTokens.find((t) => t.id === selectedTokenId) ||
     portal?.tokens.find((t) => t.id === tenant?.assignedTokenId) ||
     tenantTokens[0];
   const activeChain = portal?.chains.find(
-    (c) => c.chainId === (activeToken?.chainId || activeWallet?.chainId || tenant?.defaultChainId || 137)
+    (c) => c.chainId === (activeWallet?.chainId || activeToken?.chainId || tenant?.defaultChainId || 137)
   );
+  const activeVm = activeChain?.vmType || 'EVM';
+  const sendRecipientValid = !sendTo.trim() || isAddressValidForVm(sendTo, activeVm);
+  const walletExplorerUrl = activeWallet
+    ? getAddressExplorerUrl(activeChain, activeWallet.smartAccountAddress)
+    : null;
+
+  const userWallets = portfolio?.wallets || (activeWallet ? [activeWallet] : []);
+  const availableChainsToAdd = (portal?.chains || []).filter(
+    (c) => c.status !== 'paused' && !userWallets.some((w) => w.chainId === c.chainId)
+  );
+
+  useEffect(() => {
+    if (availableChainsToAdd.length > 0 && !availableChainsToAdd.some((c) => c.chainId === activateChainId)) {
+      setActivateChainId(availableChainsToAdd[0].chainId);
+    }
+  }, [availableChainsToAdd, activateChainId]);
 
   const handleCopy = (id: string, val: string) => {
     navigator.clipboard.writeText(val);
@@ -149,13 +208,35 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
         ownerEoa: ownerAddress,
       });
 
+      setWalletSessionToken(res.walletToken);
       setClientSecretKey(secretKey);
       setPortal(res.portal);
       setActiveWallet(res.wallet);
+      setPortfolio(res.portfolio);
       setEmail('');
       setOtpCode('');
       setOtpRequested(false);
-      setNotice('Non-custodial wallet unlocked. Your signing key stays in your browser.');
+      setNotice('Wallet unlocked. Syncing live multi-chain balances & USD quotes...');
+
+      // Immediately run live on-chain + market valuation sync for user's portfolio
+      try {
+        const synced = await api.syncUserPortfolio({
+          tenantId: res.wallet.tenantId,
+          email: res.wallet.email,
+          syncOnChain: true,
+        });
+        setPortfolio(synced.portfolio);
+        setPortal(synced.portal);
+        const refreshedActive = synced.portfolio.wallets.find((w) => w.id === res.wallet.id);
+        if (refreshedActive) setActiveWallet(refreshedActive);
+        setNotice(
+          `Synced ${synced.portfolio.ownedAssetCount} assets across ${synced.portfolio.chainCount} chain(s) · Total ${formatUsd(
+            synced.portfolio.totalUsdValue
+          )}`
+        );
+      } catch {
+        setNotice('Non-custodial wallet unlocked. Your signing key stays in your browser.');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
@@ -163,21 +244,60 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     }
   };
 
-  const handleSyncBalance = async () => {
-    if (!activeWallet) return;
+  const handleSyncPortfolio = async () => {
+    if (!activeWallet || !tenant) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await api.syncWalletBalances(activeWallet.id);
+      const res = await api.syncUserPortfolio({
+        tenantId: tenant.id,
+        email: activeWallet.email,
+        syncOnChain: true,
+      });
       setPortal(res.portal);
-      setActiveWallet(res.wallet);
-      setNotice(`Synced on-chain balances at ${new Date(res.syncedAt).toLocaleTimeString()} ($${res.onChainUsdc} USDC).`);
+      setPortfolio(res.portfolio);
+      const updatedActive = res.portfolio.wallets.find((w) => w.id === activeWallet.id) || res.portfolio.wallets[0];
+      if (updatedActive) setActiveWallet(updatedActive);
+      setNotice(
+        `Portfolio synced (${res.portfolio.priceFeedStatus} quotes) · Total ${formatUsd(
+          res.portfolio.totalUsdValue
+        )} across ${res.portfolio.chainCount} network(s).`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'On-chain balance sync failed.');
+      setError(err instanceof Error ? err.message : 'Live portfolio sync failed.');
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleActivateChain = async () => {
+    if (!activeWallet || !tenant || !activateChainId) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.activateWalletChain({
+        tenantId: tenant.id,
+        email: activeWallet.email,
+        chainId: activateChainId,
+      });
+      setPortal(res.portal);
+      setPortfolio(res.portfolio);
+      setActiveWallet(res.wallet);
+      setNotice(`Added network wallet on ${portal?.chains.find((c) => c.chainId === activateChainId)?.name || activateChainId}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to activate additional network.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectAssetRow = (asset: PortfolioAssetItem, targetTab?: WalletTab) => {
+    const targetWallet = userWallets.find((w) => w.id === asset.walletId);
+    if (targetWallet) setActiveWallet(targetWallet);
+    if (asset.tokenId) setSelectedTokenId(asset.tokenId);
+    if (targetTab) setTab(targetTab);
   };
 
   const usdcNum = Number(swapUsdc) || 0;
@@ -203,8 +323,8 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
         usdcAmount: Number(swapUsdc),
       });
       setPortal(res.portal);
-      const updatedWallet = res.portal.wallets.find((w) => w.id === activeWallet.id);
-      if (updatedWallet) setActiveWallet(updatedWallet);
+      if (res.wallet) setActiveWallet(res.wallet);
+      if (res.portfolio) setPortfolio(res.portfolio);
       setNotice(`Swapped ${swapUsdc} USDC → ${res.tokenOut} ${activeToken.symbol} with $0.00 gas fee.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Swap failed.');
@@ -216,6 +336,14 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeWallet || !activeToken) return;
+    if (!isAddressValidForVm(sendTo, activeVm)) {
+      setError(
+        activeVm === 'TRON'
+          ? 'Enter a valid TRON address starting with T (34 chars).'
+          : 'Enter a valid EVM 0x address (42 hex chars).'
+      );
+      return;
+    }
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -223,12 +351,12 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       const res = await api.gaslessTransfer({
         walletId: activeWallet.id,
         tokenId: activeToken.id,
-        toAddress: sendTo,
+        toAddress: sendTo.trim(),
         amount: Number(sendAmount),
       });
       setPortal(res.portal);
-      const updatedWallet = res.portal.wallets.find((w) => w.id === activeWallet.id);
-      if (updatedWallet) setActiveWallet(updatedWallet);
+      if (res.wallet) setActiveWallet(res.wallet);
+      if (res.portfolio) setPortfolio(res.portfolio);
       setNotice(`Sent ${sendAmount} ${activeToken.symbol} → ${shortHex(sendTo)} ($0.00 fee).`);
       setSendTo('');
     } catch (err) {
@@ -296,6 +424,29 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     : '';
 
   const walletActivity = portal.events.filter((e) => e.tenantId === tenant.id).slice(0, 15);
+  const tokenBalance = activeWallet && activeToken ? activeWallet.tokenBalances[activeToken.id] || 0 : 0;
+
+  const totalUsd = portfolio?.totalUsdValue ?? activeWallet?.usdcBalance ?? 0;
+  const tokenUsd = portfolio?.tokenAssetsUsd ?? 0;
+  const stableUsd = portfolio?.stablecoinsUsd ?? activeWallet?.usdcBalance ?? 0;
+  const nativeUsd = portfolio?.nativeAssetsUsd ?? 0;
+
+  const filteredAssets = (portfolio?.assets || []).filter((item) => {
+    if (hideZeroBalances && item.balance <= 0) return false;
+    const q = assetSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      item.symbol.toLowerCase().includes(q) ||
+      item.name.toLowerCase().includes(q) ||
+      item.chainName.toLowerCase().includes(q)
+    );
+  });
+
+  const maskValue = (txt: string) => (hideBalances ? '••••••' : txt);
+
+  const tokenSharePct = totalUsd > 0 ? Math.round((tokenUsd / totalUsd) * 100) : 0;
+  const stableSharePct = totalUsd > 0 ? Math.round((stableUsd / totalUsd) * 100) : 0;
+  const nativeSharePct = totalUsd > 0 ? Math.max(0, 100 - tokenSharePct - stableSharePct) : 0;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -308,28 +459,34 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
           >
             {tenant.logoMonogram}
           </div>
-          <span className="font-display font-semibold text-sm sm:text-base text-slate-900 truncate">
+          <span className="font-display font-semibold text-sm sm:text-base text-slate-900 truncate whitespace-nowrap">
             {tenant.name} Wallet
           </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {tenantTokens.length > 1 && activeWallet && (
+          {userWallets.length > 1 && activeWallet && (
             <select
-              value={activeToken?.id || ''}
-              onChange={(e) => setSelectedTokenId(e.target.value)}
-              aria-label="Select Network Token"
-              className="hidden sm:block px-2.5 py-1.5 text-xs font-medium border border-slate-300 rounded-lg bg-white"
+              value={activeWallet.id}
+              onChange={(e) => {
+                const nextW = userWallets.find((w) => w.id === e.target.value);
+                if (nextW) setActiveWallet(nextW);
+              }}
+              aria-label="Active Network Wallet"
+              className="hidden sm:block min-h-[40px] px-2.5 py-1.5 text-xs font-medium border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
             >
-              {tenantTokens.map((tok) => (
-                <option key={tok.id} value={tok.id}>
-                  {tok.symbol} · {tok.chainName}
-                </option>
-              ))}
+              {userWallets.map((w) => {
+                const ch = portal.chains.find((c) => c.chainId === w.chainId);
+                return (
+                  <option key={w.id} value={w.id}>
+                    {ch?.shortName || `Chain ${w.chainId}`} · {shortHex(w.smartAccountAddress, 4, 4)}
+                  </option>
+                );
+              })}
             </select>
           )}
 
-          {portal.tenants.length > 1 && (
+          {!portal.matchedTenantId && portal.tenants.length > 1 && (
             <select
               value={tenant.id}
               onChange={(e) => {
@@ -338,13 +495,15 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 const nextTenant = portal.tenants.find((t) => t.id === nextId);
                 setSelectedTokenId(nextTenant?.assignedTokenId || '');
                 setActiveWallet(null);
+                setPortfolio(null);
+                setWalletSessionToken(null);
                 setOtpRequested(false);
                 setOtpCode('');
                 setNotice(null);
                 setError(null);
               }}
               aria-label="Select App"
-              className="px-2.5 py-1.5 min-h-[38px] text-xs font-medium border border-slate-300 rounded-lg bg-white max-w-[140px] sm:max-w-[200px]"
+              className="px-2.5 py-1.5 min-h-[40px] text-xs font-medium border border-slate-300 rounded-lg bg-white max-w-[140px] sm:max-w-[200px] focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
             >
               {portal.tenants.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -357,7 +516,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       </header>
 
       <main
-        className={`flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-8 ${
+        className={`flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-8 ${
           activeWallet ? 'pb-24 md:pb-8' : ''
         }`}
       >
@@ -366,14 +525,15 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
             <div className="md:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 space-y-6">
               <div>
                 <div className="text-xs font-medium text-slate-500">
-                  {activeChain?.name} ({activeChain?.vmType}) · Zero Network Fees
+                  {activeChain?.name} ({activeChain?.vmType}) · Multi-Chain Asset Portfolio
                 </div>
                 <h1 className="mt-1 text-xl sm:text-2xl font-semibold text-slate-900 text-balance">
                   Access Your Non-Custodial {activeToken?.symbol || tenant.name} Wallet
                 </h1>
                 <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-                  Verify your email via OTP, use a Passkey, or connect a browser wallet. You hold
-                  your signing key directly while {tenant.name} sponsors network gas and TRON energy.
+                  Verify your email via OTP, use a Passkey, or connect a browser wallet. Track all
+                  owned tokens, USDC, and native assets with live USD valuations across chains while{' '}
+                  {tenant.name} sponsors network fees.
                 </p>
               </div>
 
@@ -394,6 +554,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                   <input
                     required
                     type="email"
+                    autoComplete="email"
                     value={email}
                     onChange={(e) => {
                       setEmail(e.target.value);
@@ -403,7 +564,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                       }
                     }}
                     placeholder="you@example.com"
-                    className="w-full min-h-[44px] px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className={INPUT_CLASS}
                   />
                 </div>
 
@@ -452,7 +613,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                         type="button"
                         disabled={busy}
                         onClick={handleRequestOtp}
-                        className="text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                        className="min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
                       >
                         Resend code
                       </button>
@@ -460,12 +621,13 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                     <input
                       required
                       inputMode="numeric"
+                      autoComplete="one-time-code"
                       pattern="[0-9]{6}"
                       maxLength={6}
                       value={otpCode}
                       onChange={(e) => setOtpCode(e.target.value)}
                       placeholder="123456"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 text-base font-mono tracking-[0.25em] border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      className="w-full min-h-[44px] px-3.5 py-2.5 text-base font-mono tracking-[0.25em] border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
                     />
                   </div>
                 )}
@@ -486,10 +648,16 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
             </div>
 
             <div className="md:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-              <h2 className="text-sm font-semibold text-slate-900">Built for Instant Payments</h2>
+              <h2 className="text-sm font-semibold text-slate-900">Unified Portfolio &amp; Payments</h2>
               <div className="space-y-3 text-xs text-slate-600 leading-relaxed">
                 <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-                  <div className="font-semibold text-slate-900">1. Zero Gas / Zero TRX Required</div>
+                  <div className="font-semibold text-slate-900">1. Aggregate Multi-Chain Balance</div>
+                  <div className="mt-0.5">
+                    View total USD holdings across tokens, USDC, and native coins on EVM &amp; TRON in real time.
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                  <div className="font-semibold text-slate-900">2. Zero Gas / Zero TRX Required</div>
                   <div className="mt-0.5">
                     {activeChain?.vmType === 'TRON'
                       ? 'TRON Bandwidth & Energy are covered automatically so you never need TRX.'
@@ -497,15 +665,9 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                   </div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-                  <div className="font-semibold text-slate-900">2. QR Scan &amp; Payment Requests</div>
+                  <div className="font-semibold text-slate-900">3. QR Scan &amp; Non-Custodial Control</div>
                   <div className="mt-0.5">
-                    Scan recipient QR codes with your camera or share a payment-request QR code.
-                  </div>
-                </div>
-                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-                  <div className="font-semibold text-slate-900">3. Non-Custodial Key Control</div>
-                  <div className="mt-0.5">
-                    Export your browser-held signing key anytime from Keys &amp; Backup.
+                    Scan payment QR codes with your camera and export your signing key anytime.
                   </div>
                 </div>
               </div>
@@ -513,27 +675,152 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
           </div>
         ) : (
           <div className="space-y-5">
-            {/* Wallet Hero Card */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+            {/* TrustWallet-Style Aggregate Portfolio Hero Card */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                 <div className="space-y-1.5 min-w-0">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                    <ChainIcon chainId={activeToken?.chainId || activeWallet.chainId} size={18} />
-                    <span className="font-medium text-slate-700">{activeChain?.name}</span>
+                    <span className="font-medium text-slate-700">Total Owned Assets</span>
                     <span aria-hidden="true">·</span>
                     <span className="truncate">{activeWallet.email}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">
+                      {portfolio?.nonZeroAssetCount ?? 0} funded / {portfolio?.ownedAssetCount ?? 0} tracked
+                    </span>
                   </div>
-                  <div className="text-2xl sm:text-3xl font-semibold text-slate-900 font-mono tabular-nums">
-                    {activeToken
-                      ? `${(activeWallet.tokenBalances[activeToken.id] || 0).toLocaleString()} ${activeToken.symbol}`
-                      : `${activeWallet.usdcBalance.toLocaleString()} USDC`}
+
+                  <div className="flex items-center gap-3 flex-wrap">
+                    <div className="text-3xl sm:text-4xl font-semibold text-slate-900 font-mono tabular-nums tracking-tight">
+                      {maskValue(formatUsd(totalUsd))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setHideBalances((v) => !v)}
+                      aria-label={hideBalances ? 'Show asset balances' : 'Hide asset balances'}
+                      className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                    >
+                      {hideBalances ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+                    </button>
                   </div>
+
+                  <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500">
+                    <span>
+                      {portfolio?.priceFeedStatus === 'live'
+                        ? 'Live Market Prices + On-Chain RPC'
+                        : portfolio?.priceFeedStatus === 'partial'
+                          ? 'Live / Cached Prices + On-Chain RPC'
+                          : 'On-Chain RPC + Cached Quotes'}
+                    </span>
+                    {portfolio?.lastSyncedAt && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums">
+                          Synced{' '}
+                          {new Date(portfolio.lastSyncedAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleSyncPortfolio}
+                    className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                    Sync Live
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveWallet(null);
+                      setPortfolio(null);
+                      setClientSecretKey(null);
+                      setWalletSessionToken(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 min-h-[44px] text-xs font-medium text-slate-700 border border-slate-300 rounded-xl hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <LogOut className="w-3.5 h-3.5" /> Lock
+                  </button>
+                </div>
+              </div>
+
+              {/* Allocation Bar & USD Breakdown */}
+              <div className="space-y-2.5 pt-3 border-t border-slate-100">
+                <div className="h-2 w-full rounded-full bg-slate-100 overflow-hidden flex">
+                  {totalUsd > 0 ? (
+                    <>
+                      {tokenSharePct > 0 && (
+                        <div
+                          style={{ width: `${tokenSharePct}%`, backgroundColor: tenant.primaryColor }}
+                          title={`Tokens ${tokenSharePct}%`}
+                        />
+                      )}
+                      {stableSharePct > 0 && (
+                        <div
+                          className="bg-emerald-500"
+                          style={{ width: `${stableSharePct}%` }}
+                          title={`USDC ${stableSharePct}%`}
+                        />
+                      )}
+                      {nativeSharePct > 0 && (
+                        <div
+                          className="bg-slate-400"
+                          style={{ width: `${nativeSharePct}%` }}
+                          title={`Native Gas ${nativeSharePct}%`}
+                        />
+                      )}
+                    </>
+                  ) : null}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <div className="text-slate-500">App Tokens</div>
+                    <div className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {maskValue(formatUsd(tokenUsd))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Stablecoins (USDC)</div>
+                    <div className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {maskValue(formatUsd(stableUsd))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Native Coins</div>
+                    <div className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {maskValue(formatUsd(nativeUsd))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Active Networks</div>
+                    <div className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
+                      {portfolio?.chainCount ?? userWallets.length} chain{(portfolio?.chainCount ?? 1) === 1 ? '' : 's'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Active Network Address Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <ChainIcon chainId={activeWallet.chainId} size={18} />
+                  <span className="font-medium text-slate-700">{activeChain?.name}</span>
+                  <button
+                    type="button"
                     onClick={() => handleCopy('addr', activeWallet.smartAccountAddress)}
-                    className="inline-flex items-center gap-1.5 font-mono text-xs text-slate-600 hover:text-blue-600 cursor-pointer break-all text-left"
+                    className="inline-flex items-center gap-1.5 font-mono text-slate-600 hover:text-blue-600 cursor-pointer"
                   >
                     <span className="hidden sm:inline">{activeWallet.smartAccountAddress}</span>
-                    <span className="sm:hidden">{shortHex(activeWallet.smartAccountAddress, 10, 8)}</span>
+                    <span className="sm:hidden">{shortHex(activeWallet.smartAccountAddress, 8, 6)}</span>
                     {copied === 'addr' ? (
                       <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                     ) : (
@@ -541,39 +828,31 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                     )}
                   </button>
                 </div>
-
-                <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 pt-3 sm:pt-0 border-t sm:border-t-0 border-slate-100">
-                  <div className="text-left sm:text-right text-xs">
-                    <div className="text-slate-500">USDC Balance</div>
-                    <div className="font-mono font-semibold text-slate-900 tabular-nums text-sm">
-                      ${activeWallet.usdcBalance.toLocaleString()} USDC
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setActiveWallet(null);
-                      setClientSecretKey(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 min-h-[40px] text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                {walletExplorerUrl && (
+                  <a
+                    href={walletExplorerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-slate-500 hover:text-blue-600 whitespace-nowrap"
                   >
-                    <LogOut className="w-3.5 h-3.5" /> Lock
-                  </button>
-                </div>
+                    View on Explorer <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
               </div>
 
               {/* Quick Actions Bar */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-3 border-t border-slate-100">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setTab('receive')}
-                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
                 >
                   <QrCode className="w-4 h-4" /> Receive QR
                 </button>
                 <button
                   type="button"
                   onClick={() => setScannerOpen(true)}
-                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white rounded-xl cursor-pointer"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white rounded-xl cursor-pointer whitespace-nowrap"
                   style={{ backgroundColor: tenant.primaryColor }}
                 >
                   <ScanLine className="w-4 h-4" /> Scan &amp; Pay
@@ -581,14 +860,14 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 <button
                   type="button"
                   onClick={() => setTab('swap')}
-                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
                 >
                   <ArrowDownUp className="w-4 h-4" /> Swap USDC
                 </button>
                 <button
                   type="button"
                   onClick={() => setTab('security')}
-                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
                 >
                   <KeyRound className="w-4 h-4" /> Keys
                 </button>
@@ -610,7 +889,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
             <div className="hidden md:flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl w-fit">
               {(
                 [
-                  ['overview', 'Balances', Wallet],
+                  ['overview', 'Assets & Portfolio', Wallet],
                   ['swap', 'Swap USDC', ArrowDownUp],
                   ['send', 'Send', Send],
                   ['receive', 'Receive QR', QrCode],
@@ -620,6 +899,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
               ).map(([id, label, Icon]) => (
                 <button
                   key={id}
+                  type="button"
                   onClick={() => setTab(id)}
                   className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg cursor-pointer transition-colors whitespace-nowrap ${
                     tab === id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
@@ -632,105 +912,274 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
             {tab === 'overview' && (
               <div className="space-y-4">
-                {tenantTokens.length > 1 && (
-                  <div className="sm:hidden bg-white border border-slate-200 rounded-xl p-3">
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Active Chain Token
-                    </label>
-                    <select
-                      value={activeToken?.id || ''}
-                      onChange={(e) => setSelectedTokenId(e.target.value)}
-                      className="w-full min-h-[44px] px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg bg-white"
-                    >
-                      {tenantTokens.map((tok) => (
-                        <option key={tok.id} value={tok.id}>
-                          {tok.symbol} · {tok.chainName}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
-                  {activeToken && (
-                    <div className="p-5 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <ChainIcon chainId={activeToken.chainId} size={28} />
-                        <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 truncate">{activeToken.name}</div>
-                          <div className="text-xs text-slate-500">
-                            {activeToken.chainName} · {activeToken.tokenStandard}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className="font-mono font-semibold text-slate-900 tabular-nums">
-                          {(activeWallet.tokenBalances[activeToken.id] || 0).toLocaleString()} {activeToken.symbol}
-                        </div>
-                        <div className="text-xs text-slate-500 tabular-nums">
-                          $
-                          {(
-                            (activeWallet.tokenBalances[activeToken.id] || 0) *
-                            activeToken.liquidityPool.priceUsdc
-                          ).toFixed(2)}{' '}
-                          USD
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="p-5 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-7 h-7 rounded-full bg-blue-100 text-blue-700 font-bold text-xs flex items-center justify-center shrink-0">
-                        $
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-900">USD Coin (USDC)</div>
-                        <div className="text-xs text-slate-500">Deposit USDC to your address on {activeChain?.name}</div>
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0 space-y-1">
-                      <div className="font-mono font-semibold text-slate-900 tabular-nums">
-                        {activeWallet.usdcBalance.toLocaleString()} USDC
-                      </div>
+                {/* Portfolio Filter, View Mode & Multi-Chain Activation Controls */}
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={handleSyncBalance}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer disabled:opacity-50"
+                        onClick={() => setAssetViewMode('assets')}
+                        className={`min-h-[36px] px-3 py-1 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                          assetViewMode === 'assets'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
                       >
-                        <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} /> Sync On-Chain Balance
+                        All Assets
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAssetViewMode('networks')}
+                        className={`min-h-[36px] px-3 py-1 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap ${
+                          assetViewMode === 'networks'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        By Network ({userWallets.length})
                       </button>
                     </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none min-h-[36px]">
+                      <input
+                        type="checkbox"
+                        checked={hideZeroBalances}
+                        onChange={(e) => setHideZeroBalances(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      Hide empty balances
+                    </label>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto">
+                    <div className="relative flex-1 sm:w-52">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        value={assetSearch}
+                        onChange={(e) => setAssetSearch(e.target.value)}
+                        placeholder="Filter asset or network..."
+                        className={`${INPUT_CLASS} pl-9`}
+                      />
+                    </div>
+
+                    {availableChainsToAdd.length > 0 && (
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={activateChainId}
+                          onChange={(e) => setActivateChainId(Number(e.target.value))}
+                          aria-label="Select network to add"
+                          className={`${INPUT_CLASS} sm:w-40`}
+                        >
+                          {availableChainsToAdd.map((c) => (
+                            <option key={c.id} value={c.chainId}>
+                              {c.shortName} ({c.nativeSymbol})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleActivateChain}
+                          className="inline-flex items-center justify-center gap-1 min-h-[44px] px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          <Plus className="w-3.5 h-3.5" /> Add Chain
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
+
+                {assetViewMode === 'assets' ? (
+                  <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+                    <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between text-xs text-slate-500">
+                      <span className="font-semibold text-slate-900 text-sm">Owned Assets Breakdown</span>
+                      <span className="tabular-nums">{filteredAssets.length} items</span>
+                    </div>
+
+                    {filteredAssets.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-slate-500">
+                        No matching assets found. Toggle off &ldquo;Hide empty balances&rdquo; or add another network above.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100">
+                        {filteredAssets.map((item) => {
+                          const itemChain = portal.chains.find((c) => c.chainId === item.chainId);
+                          const explorerLink = item.contractAddress
+                            ? getAddressExplorerUrl(itemChain, item.contractAddress)
+                            : getAddressExplorerUrl(itemChain, item.walletAddress);
+                          return (
+                            <div
+                              key={item.id}
+                              onClick={() => handleSelectAssetRow(item)}
+                              className="p-4 sm:px-5 flex items-center justify-between gap-3 hover:bg-slate-50/80 transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <ChainIcon chainId={item.chainId} size={30} />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-semibold text-slate-900 text-sm">
+                                      {item.symbol}
+                                    </span>
+                                    <span className="text-xs text-slate-500 truncate">{item.name}</span>
+                                  </div>
+                                  <div className="text-xs text-slate-500 flex items-center gap-1.5 flex-wrap mt-0.5">
+                                    <span>{item.chainName}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{item.standard}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">
+                                      {formatUnitPrice(item.unitPriceUsd)}
+                                    </span>
+                                    {item.change24hPct !== null && (
+                                      <span
+                                        className={`font-mono tabular-nums font-medium ${
+                                          item.change24hPct >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                                        }`}
+                                      >
+                                        ({item.change24hPct >= 0 ? '+' : ''}
+                                        {item.change24hPct.toFixed(2)}%)
+                                      </span>
+                                    )}
+                                    {explorerLink && (
+                                      <a
+                                        href={explorerLink}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="text-slate-400 hover:text-blue-600"
+                                        aria-label={`Inspect ${item.symbol} on block explorer`}
+                                      >
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="text-right shrink-0 space-y-0.5">
+                                <div className="font-mono font-semibold text-slate-900 tabular-nums text-sm">
+                                  {maskValue(formatUsd(item.usdValue))}
+                                </div>
+                                <div className="text-xs text-slate-500 font-mono tabular-nums">
+                                  {maskValue(`${item.balance.toLocaleString()} ${item.symbol}`)}
+                                  {totalUsd > 0 && item.allocationPct > 0 ? ` · ${item.allocationPct}%` : ''}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {userWallets.map((w) => {
+                      const chain = portal.chains.find((c) => c.chainId === w.chainId);
+                      const chainAssets = filteredAssets.filter((a) => a.walletId === w.id);
+                      const networkTotalUsd = chainAssets.reduce((sum, a) => sum + a.usdValue, 0);
+                      const wExplorer = getAddressExplorerUrl(chain, w.smartAccountAddress);
+                      return (
+                        <div key={w.id} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+                          <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/70">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <ChainIcon chainId={w.chainId} size={22} />
+                              <div className="min-w-0">
+                                <div className="text-sm font-semibold text-slate-900">
+                                  {chain?.name || `Chain ${w.chainId}`}
+                                </div>
+                                <div className="flex items-center gap-2 text-xs text-slate-500 font-mono">
+                                  <span>{shortHex(w.smartAccountAddress, 8, 6)}</span>
+                                  {wExplorer && (
+                                    <a
+                                      href={wExplorer}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-slate-400 hover:text-blue-600"
+                                      aria-label="Open wallet in explorer"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-3 shrink-0">
+                              <div className="text-right">
+                                <div className="text-xs text-slate-500">Network Subtotal</div>
+                                <div className="text-sm font-mono font-semibold text-slate-900 tabular-nums">
+                                  {maskValue(formatUsd(networkTotalUsd))}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setActiveWallet(w)}
+                                className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                              >
+                                {activeWallet.id === w.id ? 'Selected' : 'Use'}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {chainAssets.map((item) => (
+                              <div key={item.id} className="px-5 py-3 flex items-center justify-between gap-3 text-xs">
+                                <div>
+                                  <span className="font-semibold text-slate-900">{item.symbol}</span>
+                                  <span className="text-slate-500 ml-2">
+                                    {item.standard} · {formatUnitPrice(item.unitPriceUsd)}
+                                  </span>
+                                </div>
+                                <div className="text-right font-mono tabular-nums">
+                                  <div className="font-semibold text-slate-900">
+                                    {maskValue(formatUsd(item.usdValue))}
+                                  </div>
+                                  <div className="text-slate-500">
+                                    {maskValue(`${item.balance.toLocaleString()} ${item.symbol}`)}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
             {tab === 'swap' && (
               <form onSubmit={handleSwap} className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 max-w-lg space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h2 className="text-base font-semibold text-slate-900">
                     Zero-Fee Swap (USDC → {activeToken?.symbol || 'Token'})
                   </h2>
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={handleSyncBalance}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                    onClick={handleSyncPortfolio}
+                    className="inline-flex items-center gap-1 min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer shrink-0"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" /> Sync On-Chain
+                    <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} /> Sync On-Chain
                   </button>
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-600 mb-1">Amount in USDC</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs text-slate-600">Amount in USDC</label>
+                    <button
+                      type="button"
+                      onClick={() => setSwapUsdc(String(activeWallet.usdcBalance))}
+                      className="text-xs font-mono text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Max: {activeWallet.usdcBalance.toLocaleString()}
+                    </button>
+                  </div>
                   <input
                     type="number"
                     min="1"
                     step="0.01"
                     value={swapUsdc}
                     onChange={(e) => setSwapUsdc(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 py-2.5 text-lg font-mono tabular-nums border border-slate-300 rounded-lg"
+                    className={`${INPUT_CLASS} text-lg font-mono tabular-nums`}
                   />
                 </div>
                 <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs">
@@ -765,25 +1214,41 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                   <button
                     type="button"
                     onClick={() => setScannerOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3 min-h-[40px] text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 min-h-[44px] text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
                   >
                     <ScanLine className="w-3.5 h-3.5" /> Scan QR
                   </button>
                 </div>
                 <div>
                   <label className="block text-xs text-slate-600 mb-1">
-                    Recipient Address ({activeChain?.vmType === 'TRON' ? 'T... TRON' : '0x... EVM'})
+                    Recipient Address ({activeVm === 'TRON' ? 'T... TRON' : '0x... EVM'})
                   </label>
                   <input
                     required
                     value={sendTo}
                     onChange={(e) => setSendTo(e.target.value)}
-                    placeholder={activeChain?.vmType === 'TRON' ? 'T...' : '0x...'}
-                    className="w-full min-h-[44px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
+                    placeholder={activeVm === 'TRON' ? 'T...' : '0x...'}
+                    className={`${INPUT_CLASS} font-mono`}
                   />
+                  {!sendRecipientValid && (
+                    <p className="mt-1 text-xs text-rose-700">
+                      {activeVm === 'TRON'
+                        ? 'Expected TRON Base58 address starting with T (34 chars).'
+                        : 'Expected EVM 0x hex address (42 chars).'}
+                    </p>
+                  )}
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-600 mb-1">Amount ({activeToken?.symbol || 'Token'})</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs text-slate-600">Amount ({activeToken?.symbol || 'Token'})</label>
+                    <button
+                      type="button"
+                      onClick={() => setSendAmount(String(tokenBalance))}
+                      className="text-xs font-mono text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Max: {tokenBalance.toLocaleString()}
+                    </button>
+                  </div>
                   <input
                     required
                     type="number"
@@ -791,12 +1256,12 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                     step="0.01"
                     value={sendAmount}
                     onChange={(e) => setSendAmount(e.target.value)}
-                    className="w-full min-h-[44px] px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
+                    className={`${INPUT_CLASS} font-mono tabular-nums`}
                   />
                 </div>
                 <button
                   type="submit"
-                  disabled={busy || !activeToken}
+                  disabled={busy || !activeToken || !sendRecipientValid}
                   className="w-full min-h-[44px] py-2.5 text-sm font-semibold text-white rounded-lg cursor-pointer disabled:opacity-50"
                   style={{ backgroundColor: tenant.primaryColor }}
                 >
@@ -827,7 +1292,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                     value={receiveRequestAmount}
                     onChange={(e) => setReceiveRequestAmount(e.target.value)}
                     placeholder="Leave blank for raw wallet address QR"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
+                    className={`${INPUT_CLASS} font-mono tabular-nums`}
                   />
                 </div>
 
@@ -840,15 +1305,15 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                   />
                 </div>
 
-                <div className="pt-4 border-t border-slate-200 flex items-center justify-between text-xs">
+                <div className="pt-4 border-t border-slate-200 flex items-center justify-between gap-2 text-xs">
                   <span className="text-slate-500">Sent USDC to this address on-chain?</span>
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={handleSyncBalance}
-                    className="inline-flex items-center gap-1.5 px-3 min-h-[40px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
+                    onClick={handleSyncPortfolio}
+                    className="inline-flex items-center gap-1.5 px-3 min-h-[44px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer shrink-0"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} /> Sync On-Chain Balance
+                    <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} /> Sync Portfolio
                   </button>
                 </div>
               </div>
@@ -866,19 +1331,35 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                       No transactions recorded yet for {tenant.name}.
                     </div>
                   ) : (
-                    walletActivity.map((ev) => (
-                      <div key={ev.id} className="px-5 py-3.5 flex items-start justify-between gap-3 text-xs">
-                        <div className="space-y-0.5 min-w-0">
-                          <div className="font-medium text-slate-900">{ev.summary}</div>
-                          <div className="font-mono text-slate-500">
-                            {shortHex(ev.txHash, 10, 6)} · {new Date(ev.timestamp).toLocaleTimeString()}
+                    walletActivity.map((ev) => {
+                      const evChain = portal.chains.find((c) => c.chainId === ev.chainId) || activeChain;
+                      const txUrl = getTxExplorerUrl(evChain, ev.txHash);
+                      return (
+                        <div key={ev.id} className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-medium text-slate-900">{ev.summary}</div>
+                            <div className="font-mono text-slate-500 flex items-center gap-2 flex-wrap">
+                              <span>{shortHex(ev.txHash, 10, 6)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{new Date(ev.timestamp).toLocaleTimeString()}</span>
+                              {txUrl && (
+                                <a
+                                  href={txUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-0.5 text-blue-600 hover:underline font-sans"
+                                >
+                                  Explorer <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
                           </div>
+                          <span className="shrink-0 font-mono text-emerald-700 font-medium">
+                            {ev.feeSponsoredUsd > 0 ? `$0.00 fee (sponsored $${ev.feeSponsoredUsd.toFixed(3)})` : 'Confirmed'}
+                          </span>
                         </div>
-                        <span className="shrink-0 font-mono text-emerald-700 font-medium">
-                          {ev.feeSponsoredUsd > 0 ? `$0.00 fee (sponsored $${ev.feeSponsoredUsd.toFixed(3)})` : 'Confirmed'}
-                        </span>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -889,7 +1370,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 <h2 className="text-base font-semibold text-slate-900">Non-Custodial Key Backup</h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Your private key is generated and held strictly in your browser. Back up your
-                  signing key to retain direct control on {activeChain?.vmType === 'TRON' ? 'TRON' : 'EVM'}.
+                  signing key to retain direct control across all activated networks.
                 </p>
                 <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
                   <div className="flex flex-col sm:flex-row sm:justify-between gap-1">
@@ -901,6 +1382,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                       <div className="flex items-center justify-between mb-1">
                         <span className="text-slate-500">Browser-Held Private Key</span>
                         <button
+                          type="button"
                           onClick={() => setShowKey((v) => !v)}
                           className="inline-flex items-center gap-1 min-h-[36px] text-blue-600 cursor-pointer"
                         >
@@ -924,11 +1406,11 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       {activeWallet && (
         <nav
           aria-label="Wallet Navigation"
-          className="md:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 z-30 grid grid-cols-5 h-16"
+          className="md:hidden fixed bottom-0 inset-x-0 bg-white/95 backdrop-blur-md border-t border-slate-200 z-30 grid grid-cols-5 h-16"
         >
           {(
             [
-              ['overview', 'Assets', Wallet],
+              ['overview', 'Portfolio', Wallet],
               ['swap', 'Swap', ArrowDownUp],
               ['send', 'Send', Send],
               ['receive', 'Receive', QrCode],
@@ -939,6 +1421,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
             return (
               <button
                 key={id}
+                type="button"
                 onClick={() => setTab(id)}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
                   active ? 'text-slate-900' : 'text-slate-500'
@@ -957,7 +1440,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
         isOpen={scannerOpen}
         onClose={() => setScannerOpen(false)}
         onScan={handleQrScanned}
-        expectedVmType={activeChain?.vmType || 'EVM'}
+        expectedVmType={activeVm}
         accentColor={tenant.primaryColor}
       />
     </div>

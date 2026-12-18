@@ -1,25 +1,36 @@
+# ==============================================================================
+# ArzRail Production Docker Compose (Container Registry Edition)
+# ==============================================================================
+# Quick Start:
+#   1. Copy .env.example to .env and configure ARZRAIL_IMAGE, ports, and secrets
+#   2. Pull & start:  docker compose pull && docker compose up -d
+#   3. App-only (skip bundled mailserver): docker compose up -d arzrail
+#   4. Update later (zero data loss): docker compose pull arzrail && docker compose up -d arzrail
+#
+# Local source build override:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# ==============================================================================
+
 services:
   arzrail:
+    # Override ARZRAIL_IMAGE in .env to pin a release tag (e.g. :v1.0.0) or your fork's GHCR path
     image: ${ARZRAIL_IMAGE:-ghcr.io/arzgon/chainrail-token-engine:latest}
-    build:
-      context: .
-      dockerfile: Dockerfile
     container_name: arzrail-engine
     restart: unless-stopped
     ports:
+      # Override ARZRAIL_PORT in .env if host port 3000 is already in use
       - "${ARZRAIL_BIND_IP:-0.0.0.0}:${ARZRAIL_PORT:-3000}:${PORT:-3000}"
     environment:
       NODE_ENV: production
       PORT: ${PORT:-3000}
       APP_URL: ${APP_URL:-http://localhost:${ARZRAIL_PORT:-3000}}
+      # Leave ADMIN_PASSCODE empty on first boot to claim your password at /admin
       ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
+      # Optional live mainnet signer / relayer keys (set in .env for production)
       ESCROW_SIGNER_KEY: ${ESCROW_SIGNER_KEY:-}
       RELAYER_PRIVATE_KEY: ${RELAYER_PRIVATE_KEY:-}
       TRON_PRO_API_KEY: ${TRON_PRO_API_KEY:-}
-      ARZRAIL_ALLOW_INTERNAL_WEBHOOKS: ${ARZRAIL_ALLOW_INTERNAL_WEBHOOKS:-false}
-      ARZRAIL_BOOTSTRAP_API_KEY: ${ARZRAIL_BOOTSTRAP_API_KEY:-}
-      ARZRAIL_BOOTSTRAP_WEBHOOK_URL: ${ARZRAIL_BOOTSTRAP_WEBHOOK_URL:-}
-      ARZRAIL_BOOTSTRAP_WEBHOOK_SECRET: ${ARZRAIL_BOOTSTRAP_WEBHOOK_SECRET:-}
+      # SMTP defaults target the bundled 'mailserver' container below (or edit in /admin -> SMTP & Mail)
       SMTP_ENABLED: ${SMTP_ENABLED:-false}
       SMTP_HOST: ${SMTP_HOST:-mailserver}
       SMTP_PORT: ${SMTP_PORT:-587}
@@ -30,18 +41,26 @@ services:
       SMTP_FROM_NAME: ${SMTP_FROM_NAME:-ArzRail Wallet}
       SMTP_TLS_REJECT_UNAUTHORIZED: ${SMTP_TLS_REJECT_UNAUTHORIZED:-false}
     volumes:
+      # Persistent store (/app/data/arzrail-store.json): preserved across all image updates
       - arzrail_data:/app/data
-    depends_on:
-      - mailserver
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${PORT:-3000}/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     networks:
       - arzrail_net
 
+  # Optional self-hosted SMTP relay for OTP codes and receipts.
+  # If using external SMTP (Postmark/Resend/SES/Gmail), run: docker compose up -d arzrail
   mailserver:
     image: ghcr.io/docker-mailserver/docker-mailserver:latest
     container_name: arzrail-mailserver
     hostname: ${MAIL_HOSTNAME:-mail.arzrail.local}
     restart: unless-stopped
     ports:
+      # Override MAIL_*_PORT in .env to avoid conflicts on shared hosts
       - "${MAIL_SMTP_PORT:-25}:25"
       - "${MAIL_SMTPS_PORT:-465}:465"
       - "${MAIL_SUBMISSION_PORT:-587}:587"

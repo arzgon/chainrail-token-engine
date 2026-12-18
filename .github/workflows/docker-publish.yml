@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
@@ -23,6 +24,9 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -41,15 +45,52 @@ jobs:
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.title=ArzRail
+            org.opencontainers.image.description=Multi-chain non-custodial web wallet, EIP-2771 & TRON gasless relayer, token factory, DEX LP, and escrow settlement engine.
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}#readme
+            org.opencontainers.image.vendor=${{ github.repository_owner }}
+            org.opencontainers.image.licenses=MIT
 
       - name: Build and push container image
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
+          provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Publish setup & update summary
+        shell: bash
+        run: |
+          IMAGE_LOWER=$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "## ArzRail Container Image Published"
+            echo ""
+            echo "- **Registry Image**: \`${IMAGE_LOWER}:latest\`"
+            echo "- **Platforms**: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- **Digest**: \`${{ steps.push.outputs.digest }}\`"
+            echo ""
+            echo "### Quick Start with Docker Compose (Registry)"
+            echo '```bash'
+            echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/docker-compose.yml -o docker-compose.yml"
+            echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/.env.example -o .env"
+            echo "# Set ARZRAIL_IMAGE=${IMAGE_LOWER}:latest and ADMIN_PASSCODE in .env"
+            echo "docker compose pull && docker compose up -d"
+            echo '```'
+            echo ""
+            echo "### Zero-Data-Loss Update"
+            echo '```bash'
+            echo "docker compose pull arzrail && docker compose up -d arzrail"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
