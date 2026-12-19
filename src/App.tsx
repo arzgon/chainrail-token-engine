@@ -18,6 +18,7 @@ import {
   ListChecks,
   SlidersHorizontal,
   Wand2,
+  BookOpen,
 } from 'lucide-react';
 import { api, setAdminBearerToken, type AdminAuthStatus } from './api';
 import type { PlatformSnapshot } from './types';
@@ -34,6 +35,7 @@ import { MailSettingsView } from './components/MailSettingsView';
 import { ChecklistView } from './components/ChecklistView';
 import { AutomationView } from './components/AutomationView';
 import { SetupWizardModal } from './components/SetupWizardModal';
+import { TokenPlaybookView } from './components/TokenPlaybookView';
 import { UserWalletPortal } from './components/UserWalletPortal';
 
 type NavTab =
@@ -41,6 +43,7 @@ type NavTab =
   | 'checklist'
   | 'chains'
   | 'factory'
+  | 'playbook'
   | 'tenants'
   | 'wallet'
   | 'escrow'
@@ -54,6 +57,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'checklist', label: 'Go-Live Checklist', icon: ListChecks },
   { id: 'chains', label: 'Chains & Adapters', icon: Network },
   { id: 'factory', label: 'Token Factory', icon: Coins },
+  { id: 'playbook', label: 'Token Playbook', icon: BookOpen },
   { id: 'tenants', label: 'Tenants & Relayer', icon: Building2 },
   { id: 'wallet', label: 'Wallet & Swap', icon: Wallet },
   { id: 'escrow', label: 'Escrow & Settlement', icon: ShieldCheck },
@@ -618,6 +622,14 @@ export default function App() {
                   selectedChainId={selectedChainId}
                   connectedSigner={connectedSigner}
                   onSnapshot={setSnapshot}
+                  onOpenPlaybook={() => setActiveTab('playbook')}
+                />
+              )}
+              {activeTab === 'playbook' && (
+                <TokenPlaybookView
+                  snapshot={snapshot}
+                  onSnapshot={setSnapshot}
+                  onNavigate={(tab) => setActiveTab(tab as NavTab)}
                 />
               )}
               {activeTab === 'tenants' && (

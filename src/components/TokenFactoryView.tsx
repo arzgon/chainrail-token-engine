@@ -12,6 +12,7 @@ import {
   Coins,
   RefreshCw,
   DownloadCloud,
+  BookOpen,
 } from 'lucide-react';
 import { api } from '../api';
 import type { DeployedToken, PlatformSnapshot } from '../types';
@@ -23,6 +24,7 @@ interface TokenFactoryViewProps {
   selectedChainId: number;
   connectedSigner: string | null;
   onSnapshot: (s: PlatformSnapshot) => void;
+  onOpenPlaybook?: () => void;
 }
 
 const inputClass =
@@ -36,6 +38,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   selectedChainId,
   connectedSigner,
   onSnapshot,
+  onOpenPlaybook,
 }) => {
   const [tenantId, setTenantId] = useState(snapshot.tenants[0]?.id || '');
   const [chainId, setChainId] = useState(selectedChainId || snapshot.tenants[0]?.defaultChainId || 137);
@@ -401,13 +404,25 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
 
   return (
     <div className="space-y-6">
-      <div className="pb-5 border-b border-slate-200">
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-          Multi-Chain Token Factory (ERC-20 &amp; TRON TRC-20)
-        </h1>
-        <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-          Deploy ERC-20 &amp; TRC-20 tokens across Ethereum, BNB Chain, Polygon, Base, Arbitrum, Optimism, Avalanche, and TRON — or import existing contracts with live Uniswap V3 / SunSwap V3 pool discovery.
-        </p>
+      <div className="pb-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+            Multi-Chain Token Factory (ERC-20 &amp; TRON TRC-20)
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+            Deploy ERC-20 &amp; TRC-20 tokens across Ethereum, BNB Chain, Polygon, Base, Arbitrum, Optimism, Avalanche, and TRON — or import existing contracts with live Uniswap V3 / SunSwap V3 pool discovery.
+          </p>
+        </div>
+        {onOpenPlaybook && (
+          <button
+            type="button"
+            onClick={onOpenPlaybook}
+            className="inline-flex items-center justify-center gap-2 min-h-[40px] px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            Economics Playbook
+          </button>
+        )}
       </div>
 
       {error && (
