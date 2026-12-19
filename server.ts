@@ -249,6 +249,55 @@ async function startServer() {
     }
   });
 
+  // Admin Go-Live Checklist, Passcode Rotation & Sanitized Backup Export
+  app.patch('/api/v1/admin/checklist', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId : '';
+      const checked = Boolean(req.body?.checked);
+      const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+      const checklistState = chainEngine.updateChecklistItem(itemId, checked, note);
+      res.json({ checklistState, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update checklist item.' });
+    }
+  });
+
+  app.post('/api/v1/admin/checklist/reset', requireAdminAuth, (_req: Request, res: Response) => {
+    const checklistState = chainEngine.resetChecklistManual();
+    res.json({ checklistState, snapshot: chainEngine.getSnapshot() });
+  });
+
+  app.post('/api/v1/admin/change-password', requireAdminAuth, (req: Request, res: Response) => {
+    if (hasEnvAdminPasscode()) {
+      res.status(403).json({
+        error: 'ADMIN_PASSCODE is managed via server environment variable. Update it in .env and redeploy.',
+      });
+      return;
+    }
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+    if (!currentPassword || !verifyAdminPassword(currentPassword)) {
+      res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+      return;
+    }
+    if (newPassword.length < 8) {
+      res.status(400).json({ error: 'New admin passcode must be at least 8 characters.' });
+      return;
+    }
+    chainEngine.setClaimedAdminHash(hashAdminPassword(newPassword));
+    activeAdminSessions.clear();
+    const token = issueAdminSessionToken();
+    res.json({ ok: true, token });
+  });
+
+  app.get('/api/v1/admin/backup', requireAdminAuth, (_req: Request, res: Response) => {
+    const backup = chainEngine.getSanitizedBackup();
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="arzrail-backup-${stamp}.json"`);
+    res.send(JSON.stringify(backup, null, 2));
+  });
+
   // Chain Adapters (Pluggable EVM & TRON Chains)
   app.get('/api/v1/chains', (_req: Request, res: Response) => {
     res.json({ chains: chainEngine.getSnapshot().chains });
@@ -288,11 +337,20 @@ async function startServer() {
     }
   });
 
+  app.post('/api/v1/chains/ping-all', requireAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const results = await chainEngine.pingAllActiveRpcs();
+      res.json({ results, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Batch RPC ping failed.' });
+    }
+  });
+
   app.post('/api/v1/chains/:chainId/ping', requireAdminAuth, async (req: Request, res: Response) => {
     try {
       const chainId = Number(req.params.chainId);
       const result = await chainEngine.pingChainRpc(chainId);
-      res.json(result);
+      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'RPC ping failed.' });
     }
@@ -327,6 +385,15 @@ async function startServer() {
       res.json({ tenant, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to fund sponsor tank.' });
+    }
+  });
+
+  app.post('/api/v1/tenants/:tenantId/test-webhook', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const record = await chainEngine.sendTestWebhook(String(req.params.tenantId));
+      res.json({ record, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Webhook test failed.' });
     }
   });
 

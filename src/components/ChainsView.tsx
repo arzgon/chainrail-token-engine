@@ -75,7 +75,10 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pingingId, setPingingId] = useState<number | null>(null);
-  const [pingResults, setPingResults] = useState<Record<number, RpcPingResult>>({});
+  const [pingingAll, setPingingAll] = useState(false);
+  const [pingResults, setPingResults] = useState<Record<number, RpcPingResult>>(
+    () => snapshot.rpcChecks || {}
+  );
   const [editingChainId, setEditingChainId] = useState<number | null>(null);
   const [editForm, setEditForm] = useState({
     rpcUrl: '',
@@ -171,6 +174,9 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
     try {
       const res = await api.pingChainRpc(targetChainId);
       setPingResults((prev) => ({ ...prev, [targetChainId]: res }));
+      if (res.snapshot) {
+        onSnapshot(res.snapshot);
+      }
     } catch (err) {
       setPingResults((prev) => ({
         ...prev,
@@ -185,6 +191,24 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
       }));
     } finally {
       setPingingId(null);
+    }
+  };
+
+  const handlePingAll = async () => {
+    setPingingAll(true);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.pingAllActiveRpcs();
+      setPingResults((prev) => ({ ...prev, ...res.results }));
+      onSnapshot(res.snapshot);
+      const total = Object.keys(res.results).length;
+      const ok = Object.values(res.results).filter((r) => r.ok).length;
+      setChainSuccess(`Pinged ${total} active chain RPC${total === 1 ? '' : 's'} — ${ok} healthy.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Batch RPC ping failed.');
+    } finally {
+      setPingingAll(false);
     }
   };
 
@@ -238,13 +262,24 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
             Plug in additional EVM or TRON-compatible networks and verify deployed on-chain bytecode via RPC.
           </p>
         </div>
-        <button
-          onClick={() => setShowPlugForm((v) => !v)}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[44px] text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          {showPlugForm ? 'Close Plugin Form' : 'Plug New Chain'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            disabled={pingingAll}
+            onClick={handlePingAll}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[44px] text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <Activity className={`w-4 h-4 ${pingingAll ? 'animate-spin' : ''}`} />
+            {pingingAll ? 'Pinging...' : 'Ping All Active'}
+          </button>
+          <button
+            onClick={() => setShowPlugForm((v) => !v)}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[44px] text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {showPlugForm ? 'Close Plugin Form' : 'Plug New Chain'}
+          </button>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">

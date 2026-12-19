@@ -274,6 +274,12 @@ export interface UserPortfolioSummary {
   lastSyncedAt: string;
 }
 
+export interface ChecklistItemState {
+  checked: boolean;
+  note?: string;
+  updatedAt: string;
+}
+
 export interface PlatformSnapshot {
   chains: ChainAdapter[];
   tenants: TenantApp[];
@@ -289,4 +295,6 @@ export interface PlatformSnapshot {
   enterpriseStatus: EnterpriseEnvironmentStatus;
   nativePrices?: Record<string, NativePriceQuote>;
   totalUserAssetsUsd?: number;
+  checklistState?: Record<string, ChecklistItemState>;
+  rpcChecks?: Record<number, RpcPingResult>;
 }

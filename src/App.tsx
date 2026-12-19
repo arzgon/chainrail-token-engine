@@ -15,6 +15,7 @@ import {
   ExternalLink,
   LogOut,
   Mail,
+  ListChecks,
 } from 'lucide-react';
 import { api, setAdminBearerToken, type AdminAuthStatus } from './api';
 import type { PlatformSnapshot } from './types';
@@ -28,10 +29,12 @@ import { EscrowView } from './components/EscrowView';
 import { ContractsView } from './components/ContractsView';
 import { ApiDocsView } from './components/ApiDocsView';
 import { MailSettingsView } from './components/MailSettingsView';
+import { ChecklistView } from './components/ChecklistView';
 import { UserWalletPortal } from './components/UserWalletPortal';
 
 type NavTab =
   | 'overview'
+  | 'checklist'
   | 'chains'
   | 'factory'
   | 'tenants'
@@ -43,6 +46,7 @@ type NavTab =
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'checklist', label: 'Go-Live Checklist', icon: ListChecks },
   { id: 'chains', label: 'Chains & Adapters', icon: Network },
   { id: 'factory', label: 'Token Factory', icon: Coins },
   { id: 'tenants', label: 'Tenants & Relayer', icon: Building2 },
@@ -566,6 +570,14 @@ export default function App() {
                 <OverviewView
                   snapshot={snapshot}
                   onNavigate={(tab) => setActiveTab(tab as NavTab)}
+                />
+              )}
+              {activeTab === 'checklist' && (
+                <ChecklistView
+                  snapshot={snapshot}
+                  onSnapshot={setSnapshot}
+                  onNavigate={(tab) => setActiveTab(tab as NavTab)}
+                  envPasscodeLocked={Boolean(authStatus?.envConfigured)}
                 />
               )}
               {activeTab === 'chains' && (

@@ -49,6 +49,7 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
   const [newBudget, setNewBudget] = useState('150');
 
   const [busy, setBusy] = useState(false);
+  const [testingWebhook, setTestingWebhook] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -203,6 +204,26 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
       setError(err instanceof Error ? err.message : 'Failed to fund sponsor tank.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    if (!activeTenant) return;
+    setTestingWebhook(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const res = await api.testTenantWebhook(activeTenant.id);
+      onSnapshot(res.snapshot);
+      if (res.record.status === 'delivered') {
+        setStatusMsg(`Test webhook delivered (HTTP ${res.record.httpStatus || 200}) to ${res.record.webhookUrl}.`);
+      } else {
+        setError(`Test webhook ${res.record.status}: ${res.record.error || 'Verify URL and try again.'}`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Webhook test failed.');
+    } finally {
+      setTestingWebhook(false);
     }
   };
 
@@ -505,13 +526,24 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Settlement Webhook URL (HMAC-SHA256 Signed)
                 </label>
-                <input
-                  type="url"
-                  value={editWebhook}
-                  onChange={(e) => setEditWebhook(e.target.value)}
-                  placeholder="https://api.myapp.io/webhooks/arzrail"
-                  className={monoInputClass}
-                />
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="url"
+                    value={editWebhook}
+                    onChange={(e) => setEditWebhook(e.target.value)}
+                    placeholder="https://api.myapp.io/webhooks/arzrail"
+                    className={monoInputClass}
+                  />
+                  <button
+                    type="button"
+                    disabled={testingWebhook || !activeTenant.webhookUrl}
+                    onClick={handleTestWebhook}
+                    className="min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    title={activeTenant.webhookUrl ? 'Send signed test event to saved webhook URL' : 'Save a webhook URL first'}
+                  >
+                    {testingWebhook ? 'Sending...' : 'Test Webhook'}
+                  </button>
+                </div>
               </div>
             </div>
 

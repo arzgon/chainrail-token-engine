@@ -5,6 +5,7 @@ import { ethers } from 'ethers';
 import type {
   ApiKeyRecord,
   ChainAdapter,
+  ChecklistItemState,
   ContractVerificationResult,
   DeployedToken,
   EscrowRecord,
@@ -60,6 +61,8 @@ interface InternalStore {
   smtpConfig: StoredSmtpConfig | null;
   signerNonces: Record<string, number>;
   adminCredHash: AdminCredHash | null;
+  checklistState: Record<string, ChecklistItemState>;
+  rpcChecks: Record<number, RpcPingResult>;
 }
 
 const STORE_FILE = path.resolve(process.cwd(), 'data/arzrail-store.json');
@@ -411,6 +414,8 @@ function createEmptyProductionStore(): InternalStore {
       [escrowSigner.address]: 1,
     },
     adminCredHash: null,
+    checklistState: {},
+    rpcChecks: {},
   };
 }
 
@@ -444,6 +449,9 @@ class ArzRailEngineStore {
         smtpConfig: parsed.smtpConfig ?? null,
         signerNonces: parsed.signerNonces || { [escrowSigner.address]: 1 },
         adminCredHash: parsed.adminCredHash ?? null,
+        checklistState:
+          parsed.checklistState && typeof parsed.checklistState === 'object' ? parsed.checklistState : {},
+        rpcChecks: parsed.rpcChecks && typeof parsed.rpcChecks === 'object' ? parsed.rpcChecks : {},
       };
     } catch {
       return null;
@@ -517,6 +525,43 @@ class ArzRailEngineStore {
       },
       nativePrices,
       totalUserAssetsUsd: Number(totalUserAssetsUsd.toFixed(2)),
+      checklistState: this.store.checklistState,
+      rpcChecks: this.store.rpcChecks,
+    };
+  }
+
+  updateChecklistItem(itemId: string, checked: boolean, note?: string): Record<string, ChecklistItemState> {
+    const cleanId = itemId.trim().slice(0, 80);
+    if (!cleanId || !/^[a-z0-9._-]+$/i.test(cleanId)) {
+      throw new Error('Invalid checklist item identifier.');
+    }
+    const existing = this.store.checklistState[cleanId];
+    const cleanNote =
+      note !== undefined ? String(note).trim().slice(0, 500) : existing?.note;
+    this.store.checklistState[cleanId] = {
+      checked: Boolean(checked),
+      ...(cleanNote ? { note: cleanNote } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    this.persistStore();
+    return this.store.checklistState;
+  }
+
+  resetChecklistManual(): Record<string, ChecklistItemState> {
+    this.store.checklistState = {};
+    this.persistStore();
+    return this.store.checklistState;
+  }
+
+  getSanitizedBackup() {
+    const snapshot = this.getSnapshot();
+    return {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      platform: 'ArzRail',
+      notice:
+        'Sanitized operational backup (excludes ADMIN_PASSCODE hash, SMTP password, API key hashes, and server env private keys).',
+      data: snapshot,
     };
   }
 
@@ -704,7 +749,7 @@ class ArzRailEngineStore {
     tenant: TenantApp,
     eventType: LedgerEventType,
     payload: Record<string, unknown>
-  ): Promise<void> {
+  ): Promise<WebhookDeliveryRecord> {
     const timestamp = Math.floor(Date.now() / 1000);
     const bodyStr = JSON.stringify({ event: eventType, tenantId: tenant.id, timestamp, ...payload });
     const signingKey = `${tenant.webhookSecretHint}:${escrowSigner.address.slice(0, 12)}`;
@@ -764,6 +809,19 @@ class ArzRailEngineStore {
 
     this.store.webhookDeliveries = [record, ...this.store.webhookDeliveries].slice(0, 50);
     this.persistStore();
+    return record;
+  }
+
+  async sendTestWebhook(tenantId: string): Promise<WebhookDeliveryRecord> {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    if (!tenant.webhookUrl) {
+      throw new Error('Configure and save a Settlement Webhook URL first.');
+    }
+    return this.dispatchWebhook(tenant, 'ADMIN_ACTION', {
+      test: true,
+      message: 'ArzRail webhook connectivity & HMAC signature test event',
+    });
   }
 
   private maybeSendReceiptEmail(
@@ -927,20 +985,37 @@ class ArzRailEngineStore {
     return adapter;
   }
 
+  private saveRpcCheck(result: RpcPingResult): RpcPingResult {
+    this.store.rpcChecks[result.chainId] = result;
+    this.persistStore();
+    return result;
+  }
+
+  async pingAllActiveRpcs(): Promise<Record<number, RpcPingResult>> {
+    const active = this.store.chains.filter((c) => c.status === 'active');
+    const targets = active.length > 0 ? active : this.store.chains.slice(0, 4);
+    const results = await Promise.all(targets.map((c) => this.pingChainRpc(c.chainId)));
+    const map: Record<number, RpcPingResult> = {};
+    for (const r of results) {
+      map[r.chainId] = r;
+    }
+    return map;
+  }
+
   async pingChainRpc(chainId: number): Promise<RpcPingResult> {
     const chain = this.getChain(chainId);
     if (!chain) throw new Error('Chain adapter not found.');
     const checkedAt = new Date().toISOString();
 
     if (!isSafeWebhookUrl(chain.rpcUrl)) {
-      return {
+      return this.saveRpcCheck({
         chainId,
         ok: false,
         blockHeight: null,
         latencyMs: 0,
         checkedAt,
         error: 'Blocked unsafe or private RPC host',
-      };
+      });
     }
 
     const controller = new AbortController();
@@ -962,7 +1037,7 @@ class ArzRailEngineStore {
         });
         const latencyMs = Date.now() - start;
         if (!res.ok) {
-          return { chainId, ok: false, blockHeight: null, latencyMs, checkedAt, error: `HTTP ${res.status}` };
+          return this.saveRpcCheck({ chainId, ok: false, blockHeight: null, latencyMs, checkedAt, error: `HTTP ${res.status}` });
         }
         const data = (await res.json()) as { block_header?: { raw_data?: { number?: number } } };
         const blockHeight = data?.block_header?.raw_data?.number ?? null;
@@ -990,14 +1065,14 @@ class ArzRailEngineStore {
           checkTronContract(chain.usdcAddress),
         ]);
 
-        return {
+        return this.saveRpcCheck({
           chainId,
           ok: blockHeight !== null,
           blockHeight,
           latencyMs,
           checkedAt,
           contracts: { factoryDeployed, escrowDeployed, relayerDeployed, usdcDeployed },
-        };
+        });
       } else {
         const res = await fetch(chain.rpcUrl, {
           method: 'POST',
@@ -1007,7 +1082,7 @@ class ArzRailEngineStore {
         });
         const latencyMs = Date.now() - start;
         if (!res.ok) {
-          return { chainId, ok: false, blockHeight: null, latencyMs, checkedAt, error: `HTTP ${res.status}` };
+          return this.saveRpcCheck({ chainId, ok: false, blockHeight: null, latencyMs, checkedAt, error: `HTTP ${res.status}` });
         }
         const data = (await res.json()) as { result?: string; error?: { message?: string } };
         if (data?.result && typeof data.result === 'string') {
@@ -1042,33 +1117,33 @@ class ArzRailEngineStore {
             usdcDeployed,
           };
 
-          return {
+          return this.saveRpcCheck({
             chainId,
             ok: true,
             blockHeight,
             latencyMs,
             checkedAt,
             contracts,
-          };
+          });
         }
-        return {
+        return this.saveRpcCheck({
           chainId,
           ok: false,
           blockHeight: null,
           latencyMs,
           checkedAt,
           error: data?.error?.message || 'Unexpected JSON-RPC response',
-        };
+        });
       }
     } catch (err) {
-      return {
+      return this.saveRpcCheck({
         chainId,
         ok: false,
         blockHeight: null,
         latencyMs: Date.now() - start,
         checkedAt,
         error: err instanceof Error ? err.message : 'RPC ping failed',
-      };
+      });
     } finally {
       clearTimeout(timeout);
     }

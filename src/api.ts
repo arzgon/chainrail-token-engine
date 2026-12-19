@@ -1,5 +1,6 @@
 import type {
   ChainAdapter,
+  ChecklistItemState,
   DeployedToken,
   LedgerEvent,
   MailDeliveryRecord,
@@ -11,6 +12,7 @@ import type {
   TenantApp,
   UserPortfolioSummary,
   VMType,
+  WebhookDeliveryRecord,
 } from './types';
 
 let adminBearerToken: string | null = null;
@@ -117,6 +119,48 @@ export const api = {
   getState: () => request<PlatformSnapshot>('/api/v1/state'),
   getContracts: () => request<{ contracts: Record<string, string> }>('/api/v1/contracts'),
 
+  updateChecklistItem: (itemId: string, checked: boolean, note?: string) =>
+    request<{ checklistState: Record<string, ChecklistItemState>; snapshot: PlatformSnapshot }>(
+      '/api/v1/admin/checklist',
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ itemId, checked, ...(note !== undefined ? { note } : {}) }),
+      }
+    ),
+
+  resetChecklistManual: () =>
+    request<{ checklistState: Record<string, ChecklistItemState>; snapshot: PlatformSnapshot }>(
+      '/api/v1/admin/checklist/reset',
+      { method: 'POST' }
+    ),
+
+  changeAdminPassword: (currentPassword: string, newPassword: string) =>
+    request<{ ok: boolean; token: string }>('/api/v1/admin/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
+  downloadSanitizedBackup: async (): Promise<void> => {
+    const headers: Record<string, string> = {};
+    if (adminBearerToken) {
+      headers.Authorization = `Bearer ${adminBearerToken}`;
+    }
+    const res = await fetch('/api/v1/admin/backup', { headers });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data?.error || `Backup export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `arzrail-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
   plugChain: (payload: {
     chainId: number;
     vmType: VMType;
@@ -157,8 +201,13 @@ export const api = {
       body: JSON.stringify({ status }),
     }),
 
+  pingAllActiveRpcs: () =>
+    request<{ results: Record<number, RpcPingResult>; snapshot: PlatformSnapshot }>('/api/v1/chains/ping-all', {
+      method: 'POST',
+    }),
+
   pingChainRpc: (chainId: number) =>
-    request<RpcPingResult>(`/api/v1/chains/${chainId}/ping`, {
+    request<RpcPingResult & { snapshot?: PlatformSnapshot }>(`/api/v1/chains/${chainId}/ping`, {
       method: 'POST',
     }),
 
@@ -188,6 +237,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ amountUsd }),
     }),
+
+  testTenantWebhook: (tenantId: string) =>
+    request<{ record: WebhookDeliveryRecord; snapshot: PlatformSnapshot }>(
+      `/api/v1/tenants/${tenantId}/test-webhook`,
+      { method: 'POST' }
+    ),
 
   createApiKey: (tenantId: string, label: string, scopes: string[]) =>
     request<{ apiKey: { id: string; keyPrefix: string }; rawSecret: string; snapshot: PlatformSnapshot }>(

@@ -223,10 +223,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snapshot, onNavigate
             </span>
             <button
               type="button"
-              onClick={() => onNavigate('api')}
+              onClick={() => onNavigate('checklist')}
               className="min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
-              Enterprise Runbook <ArrowUpRight className="w-3.5 h-3.5" />
+              Open Go-Live Checklist <ArrowUpRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
