@@ -16,6 +16,8 @@ import {
   LogOut,
   Mail,
   ListChecks,
+  SlidersHorizontal,
+  Wand2,
 } from 'lucide-react';
 import { api, setAdminBearerToken, type AdminAuthStatus } from './api';
 import type { PlatformSnapshot } from './types';
@@ -30,6 +32,8 @@ import { ContractsView } from './components/ContractsView';
 import { ApiDocsView } from './components/ApiDocsView';
 import { MailSettingsView } from './components/MailSettingsView';
 import { ChecklistView } from './components/ChecklistView';
+import { AutomationView } from './components/AutomationView';
+import { SetupWizardModal } from './components/SetupWizardModal';
 import { UserWalletPortal } from './components/UserWalletPortal';
 
 type NavTab =
@@ -41,6 +45,7 @@ type NavTab =
   | 'wallet'
   | 'escrow'
   | 'mail'
+  | 'automation'
   | 'contracts'
   | 'api';
 
@@ -53,6 +58,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'wallet', label: 'Wallet & Swap', icon: Wallet },
   { id: 'escrow', label: 'Escrow & Settlement', icon: ShieldCheck },
   { id: 'mail', label: 'SMTP & Mail', icon: Mail },
+  { id: 'automation', label: 'Ops & Automation', icon: SlidersHorizontal },
   { id: 'contracts', label: 'Smart Contracts', icon: FileCode2 },
   { id: 'api', label: 'Docs & API', icon: Terminal },
 ];
@@ -94,6 +100,7 @@ export default function App() {
   const [connectedSigner, setConnectedSigner] = useState<string | null>(null);
   const [signerNotice, setSignerNotice] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
 
   const loadAdminState = async () => {
     setLoading(true);
@@ -410,6 +417,15 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-200 space-y-2.5">
+          {snapshot && (
+            <button
+              onClick={() => setWizardOpen(true)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer"
+            >
+              <span>Setup Wizard</span>
+              <Wand2 className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             onClick={() => openUserPortal()}
             className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer"
@@ -468,6 +484,18 @@ export default function App() {
               })}
             </nav>
             <div className="p-4 border-t border-slate-200 space-y-2">
+              {snapshot && (
+                <button
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    setWizardOpen(true);
+                  }}
+                  className="w-full min-h-[44px] flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-slate-800 bg-slate-100 cursor-pointer"
+                >
+                  <span>Setup Wizard</span>
+                  <Wand2 className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 onClick={() => {
                   setMobileNavOpen(false);
@@ -578,6 +606,7 @@ export default function App() {
                   onSnapshot={setSnapshot}
                   onNavigate={(tab) => setActiveTab(tab as NavTab)}
                   envPasscodeLocked={Boolean(authStatus?.envConfigured)}
+                  onOpenWizard={() => setWizardOpen(true)}
                 />
               )}
               {activeTab === 'chains' && (
@@ -611,6 +640,13 @@ export default function App() {
               {activeTab === 'mail' && (
                 <MailSettingsView snapshot={snapshot} onSnapshot={setSnapshot} />
               )}
+              {activeTab === 'automation' && (
+                <AutomationView
+                  snapshot={snapshot}
+                  onSnapshot={setSnapshot}
+                  onOpenWizard={() => setWizardOpen(true)}
+                />
+              )}
               {activeTab === 'contracts' && <ContractsView />}
               {activeTab === 'api' && (
                 <ApiDocsView snapshot={snapshot} onSnapshot={setSnapshot} />
@@ -619,6 +655,15 @@ export default function App() {
           )}
         </main>
       </div>
+      {snapshot && (
+        <SetupWizardModal
+          isOpen={wizardOpen}
+          onClose={() => setWizardOpen(false)}
+          snapshot={snapshot}
+          onSnapshot={setSnapshot}
+          onNavigate={(tab) => setActiveTab(tab as NavTab)}
+        />
+      )}
     </div>
   );
 }

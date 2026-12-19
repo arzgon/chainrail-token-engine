@@ -189,7 +189,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
             Modular Escrow &amp; EIP-712 / TIP-712 Settlement Router
           </h1>
           <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Lock ERC-20 (Polygon/Base) or TRC-20 (TRON) tokens into non-custodial escrow and release
+            Lock ERC-20 (Ethereum, BNB, Polygon, Base, Arbitrum, Optimism, Avalanche) or TRC-20 (TRON) tokens into non-custodial escrow and release
             payouts upon verified EIP-712/TIP-712 backend signatures, relayed gaslessly via your Sponsor Tank or on-chain when <code className="font-mono text-xs">RELAYER_PRIVATE_KEY</code> is set.
           </p>
         </div>

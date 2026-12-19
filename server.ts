@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { chainEngine } from './server/chainEngine.ts';
+import { runDomainDiagnostics } from './server/dnsDiagnostics.ts';
 
 dotenv.config();
 
@@ -473,6 +474,127 @@ async function startServer() {
     }
   });
 
+  // One-Click On-Chain Contract Suite Deployment (uses chain's encrypted Fee Wallet)
+  app.post('/api/v1/chains/:chainId/deploy-contracts', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      if (!Number.isInteger(chainId) || chainId <= 0) {
+        res.status(400).json({ error: 'Invalid chain ID.' });
+        return;
+      }
+      const result = await chainEngine.deployPlatformContractsForChain(chainId);
+      res.status(201).json({ result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Contract deployment failed.' });
+    }
+  });
+
+  // Automation, Monitoring Alerts, Local Backups/Restore, Tank Sync & DNS Diagnostics
+  app.get('/api/v1/admin/automation', requireAdminAuth, (_req: Request, res: Response) => {
+    const snap = chainEngine.getSnapshot();
+    res.json({
+      automationConfig: snap.automationConfig,
+      alertLogs: snap.alertLogs,
+      lastAutoCheckAt: snap.lastAutoCheckAt,
+      lastAutoBackupAt: snap.lastAutoBackupAt,
+      totalFundedFeeUsd: snap.totalFundedFeeUsd,
+      backups: chainEngine.listBackups(),
+    });
+  });
+
+  app.patch('/api/v1/admin/automation', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const automationConfig = chainEngine.updateAutomationConfig(req.body || {});
+      res.json({ automationConfig, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save automation settings.' });
+    }
+  });
+
+  app.post('/api/v1/admin/automation/run', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const result = await chainEngine.runAutomationCycle({
+        force: true,
+        triggerBackup: Boolean(req.body?.triggerBackup),
+      });
+      res.json({ result, backups: chainEngine.listBackups(), snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Automation check failed.' });
+    }
+  });
+
+  app.post('/api/v1/admin/sponsor-tanks/sync', requireAdminAuth, (_req: Request, res: Response) => {
+    try {
+      const result = chainEngine.syncSponsorTanksToWallets();
+      res.json({ result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Sponsor tank sync failed.' });
+    }
+  });
+
+  app.get('/api/v1/admin/backups', requireAdminAuth, (_req: Request, res: Response) => {
+    res.json({ backups: chainEngine.listBackups() });
+  });
+
+  app.post('/api/v1/admin/backups', requireAdminAuth, (_req: Request, res: Response) => {
+    try {
+      const backup = chainEngine.createLocalBackup('manual');
+      res.status(201).json({ backup, backups: chainEngine.listBackups(), snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create local backup.' });
+    }
+  });
+
+  app.get('/api/v1/admin/backups/:filename', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const filename = String(req.params.filename || '');
+      const content = chainEngine.readBackupFile(filename);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${path.basename(filename)}"`);
+      res.send(content);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Backup not found.' });
+    }
+  });
+
+  app.delete('/api/v1/admin/backups/:filename', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      chainEngine.deleteBackupFile(String(req.params.filename || ''));
+      res.json({ backups: chainEngine.listBackups() });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Backup not found.' });
+    }
+  });
+
+  app.post('/api/v1/admin/backups/restore', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
+      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
+        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+        return;
+      }
+      let payload: unknown = req.body?.backupData;
+      if (!payload && typeof req.body?.filename === 'string') {
+        payload = JSON.parse(chainEngine.readBackupFile(req.body.filename));
+      }
+      const result = chainEngine.restoreFromBackupData(payload);
+      res.json({ result, backups: chainEngine.listBackups(), snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed.' });
+    }
+  });
+
+  app.post('/api/v1/admin/diagnostics/dns', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const mailDomain = typeof req.body?.mailDomain === 'string' ? req.body.mailDomain : null;
+      const walletUrl = typeof req.body?.walletUrl === 'string' ? req.body.walletUrl : null;
+      const diagnostics = await runDomainDiagnostics({ mailDomain, walletUrl });
+      res.json(diagnostics);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'DNS diagnostics failed.' });
+    }
+  });
+
   // Tenants & White-Label Branding + Custom Fee Sponsor Tank
   app.get('/api/v1/tenants', requireAdminAuth, (_req: Request, res: Response) => {
     res.json({ tenants: chainEngine.getSnapshot().tenants });
@@ -505,12 +627,67 @@ async function startServer() {
     }
   });
 
+  app.post('/api/v1/tenants/:tenantId/bind-escrow-onchain', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const chainId = req.body?.chainId ? Number(req.body.chainId) : undefined;
+      const result = await chainEngine.bindEscrowSignerOnChain(String(req.params.tenantId), chainId);
+      res.json({ result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to bind escrow signer on-chain.' });
+    }
+  });
+
+  app.post('/api/v1/tenants/:tenantId/fund-tank-onchain', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.body?.chainId || 0);
+      const amountNative = Number(req.body?.amountNative || 0);
+      const result = await chainEngine.fundRelayerTankOnChain(
+        String(req.params.tenantId),
+        chainId,
+        amountNative
+      );
+      res.json({ result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to fund on-chain relayer tank.' });
+    }
+  });
+
   app.post('/api/v1/tenants/:tenantId/test-webhook', requireAdminAuth, async (req: Request, res: Response) => {
     try {
       const record = await chainEngine.sendTestWebhook(String(req.params.tenantId));
       res.json({ record, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Webhook test failed.' });
+    }
+  });
+
+  app.post('/api/v1/tenants/:tenantId/webhook-secret/reveal', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
+      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
+        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+        return;
+      }
+      const result = chainEngine.revealTenantWebhookSecret(String(req.params.tenantId));
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reveal webhook secret.' });
+    }
+  });
+
+  app.post('/api/v1/tenants/:tenantId/webhook-secret/rotate', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
+      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
+        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+        return;
+      }
+      const result = chainEngine.rotateTenantWebhookSecret(String(req.params.tenantId));
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to rotate webhook secret.' });
     }
   });
 
@@ -551,6 +728,24 @@ async function startServer() {
     }
   });
 
+  app.post('/api/v1/tokens/deploy-onchain', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const token = await chainEngine.deployTokenViaFeeWallet({
+        tenantId: String(req.body?.tenantId || ''),
+        chainId: Number(req.body?.chainId || 0),
+        name: String(req.body?.name || ''),
+        symbol: String(req.body?.symbol || ''),
+        decimals: Number(req.body?.decimals || 18),
+        initialSupply: Number(req.body?.initialSupply || 0),
+        maxSupply: Number(req.body?.maxSupply || 0),
+        mintable: Boolean(req.body?.mintable),
+      });
+      res.status(201).json({ token, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'On-chain token deployment failed.' });
+    }
+  });
+
   app.post('/api/v1/tokens/import', requireAdminAuth, async (req: Request, res: Response) => {
     try {
       const token = await chainEngine.importOnChainToken({
@@ -580,6 +775,32 @@ async function startServer() {
       res.json({ token, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Token action failed.' });
+    }
+  });
+
+  app.post('/api/v1/tokens/:tokenId/admin-action-onchain', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { token, result } = await chainEngine.executeLiveTokenAction(
+        String(req.params.tokenId),
+        req.body || {}
+      );
+      res.json({ token, result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'On-chain token action failed.' });
+    }
+  });
+
+  app.post('/api/v1/tokens/:tokenId/fund-pool-onchain', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { token, result } = await chainEngine.fundUniswapPoolViaFeeWallet({
+        tokenId: String(req.params.tokenId),
+        usdcReserve: Number(req.body?.usdcReserve || 0),
+        tokenReserve: Number(req.body?.tokenReserve || 0),
+        feeTierBps: Number(req.body?.feeTierBps || 3000) as 500 | 3000 | 10000,
+      });
+      res.json({ token, result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'On-chain Uniswap V3 pool funding failed.' });
     }
   });
 
@@ -822,9 +1043,37 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`ArzRail engine listening on http://0.0.0.0:${PORT}`);
   });
+
+  // Non-blocking background automation loop (balance checks, low-gas SMTP alerts, scheduled backups)
+  let automationRunning = false;
+  const automationTimer = setInterval(async () => {
+    if (automationRunning) return;
+    const snap = chainEngine.getSnapshot();
+    const cfg = snap.automationConfig;
+    if (!cfg?.enabled) return;
+    const intervalMs = Math.max(5, cfg.balanceCheckIntervalMinutes || 30) * 60 * 1000;
+    const lastMs = snap.lastAutoCheckAt ? new Date(snap.lastAutoCheckAt).getTime() : 0;
+    if (Date.now() - lastMs < intervalMs) return;
+    automationRunning = true;
+    try {
+      await chainEngine.runAutomationCycle();
+    } catch {
+      // Errors are logged inside alertLogs
+    } finally {
+      automationRunning = false;
+    }
+  }, 60 * 1000);
+  automationTimer.unref();
+
+  const stop = () => {
+    clearInterval(automationTimer);
+    server.close();
+  };
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
 }
 
 startServer().catch((err) => {

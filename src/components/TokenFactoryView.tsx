@@ -46,7 +46,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   const [maxSupply, setMaxSupply] = useState('10000000');
   const [maxSupplyEdited, setMaxSupplyEdited] = useState(false);
   const [mintable, setMintable] = useState(false);
-  const [deployMode, setDeployMode] = useState<'ledger' | 'wallet' | 'import'>('ledger');
+  const [deployMode, setDeployMode] = useState<'ledger' | 'fee-wallet' | 'wallet' | 'import'>('ledger');
   const [importAddress, setImportAddress] = useState('');
   const [importTxHash, setImportTxHash] = useState('');
 
@@ -145,6 +145,31 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
         return;
       }
 
+      if (deployMode === 'fee-wallet') {
+        if (!targetChain) {
+          throw new Error('Select a target network first.');
+        }
+        const res = await api.deployTokenOnChain({
+          tenantId,
+          chainId,
+          name: name.trim(),
+          symbol: symbol.trim().toUpperCase(),
+          decimals: Number(decimals),
+          initialSupply: Number(initialSupply),
+          maxSupply: Number(maxSupply || 0),
+          mintable,
+        });
+        onSnapshot(res.snapshot);
+        setSelectedTokenId(res.token.id);
+        setName('');
+        setSymbol('');
+        setMaxSupplyEdited(false);
+        setSuccessMsg(
+          `Deployed real on-chain ${res.token.tokenStandard} ${res.token.name} (${res.token.symbol}) via ${targetChain.shortName} Fee Wallet at ${shortHex(res.token.contractAddress, 8, 6)}.`
+        );
+        return;
+      }
+
       let liveTxHash: string | undefined;
       let liveContractAddress: string | undefined;
       let liveDeployer: string | undefined;
@@ -153,7 +178,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
       if (deployMode === 'wallet') {
         if (targetChain?.vmType === 'TRON') {
           throw new Error(
-            'Browser EIP-1193 signing applies to EVM chains (Polygon/Base/Arbitrum). Deploy TronTRC20AndSponsor.sol via TronBox/TronLink and import it via "Import On-Chain Token".'
+            'Browser EIP-1193 signing applies to EVM chains only. Switch to the "Fee Wallet (Auto)" tab to deploy TRON TRC-20 contracts in one click from your encrypted TRON Fee Wallet.'
           );
         }
         const eth = (window as unknown as { ethereum?: ethers.Eip1193Provider }).ethereum;
@@ -285,11 +310,46 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await api.tokenAction(activeToken.id, action);
-      onSnapshot(res.snapshot);
-      setSuccessMsg(`Executed ${action.type} on ${activeToken.symbol}.`);
+      const isLiveOnChain =
+        action.type !== 'init-pool' &&
+        (activeToken.deploymentMode === 'live-mainnet' || activeToken.deploymentMode === 'live-testnet') &&
+        Boolean(snapshot.chainWallets?.[activeToken.chainId]?.hasPrivateKey);
+
+      if (isLiveOnChain) {
+        const res = await api.tokenActionOnChain(activeToken.id, action);
+        onSnapshot(res.snapshot);
+        setSuccessMsg(
+          `Executed live on-chain ${action.type} on ${activeToken.symbol} (Tx: ${shortHex(res.result.txHash, 8, 6)}${res.result.feeDisplay ? `, fee: ${res.result.feeDisplay}` : ''}).`
+        );
+      } else {
+        const res = await api.tokenAction(activeToken.id, action);
+        onSnapshot(res.snapshot);
+        setSuccessMsg(`Executed ${action.type} on ${activeToken.symbol}.`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Action failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFundPoolOnChain = async () => {
+    if (!activeToken) return;
+    setBusy(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await api.fundPoolOnChain(activeToken.id, {
+        usdcReserve: Number(lpUsdcAmount),
+        tokenReserve: Number(lpTokenAmount),
+        feeTierBps: lpFeeTier,
+      });
+      onSnapshot(res.snapshot);
+      setSuccessMsg(
+        `Created & funded real Uniswap V3 pool for ${activeToken.symbol}/USDC (${shortHex(res.result.poolAddress, 8, 6)}${res.result.positionTokenId ? `, Position NFT #${res.result.positionTokenId}` : ''}, gas: ${res.result.gasCostNative} ${res.result.nativeSymbol}).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'On-chain pool funding failed.');
     } finally {
       setBusy(false);
     }
@@ -311,11 +371,23 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
     ? snapshot.chains.find((c) => c.chainId === activeToken.chainId)
     : undefined;
 
+  const uniChainSlug: Record<number, string> = {
+    1: 'ethereum',
+    10: 'optimism',
+    56: 'bnb',
+    137: 'polygon',
+    8453: 'base',
+    42161: 'arbitrum',
+    43114: 'avalanche',
+  };
+
   const dexPoolUrl =
     activeToken && activeChain
       ? activeToken.vmType === 'TRON'
         ? `https://sunswap.com/#/add?tokenA=${activeChain.usdcAddress}&tokenB=${activeToken.contractAddress}`
-        : `https://app.uniswap.org/add/${activeChain.usdcAddress}/${activeToken.contractAddress}/${lpFeeTier}`
+        : `https://app.uniswap.org/add/${activeChain.usdcAddress}/${activeToken.contractAddress}/${lpFeeTier}${
+            uniChainSlug[activeChain.chainId] ? `?chain=${uniChainSlug[activeChain.chainId]}` : ''
+          }`
       : 'https://app.uniswap.org';
 
   const importAddrInvalid =
@@ -334,7 +406,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
           Multi-Chain Token Factory (ERC-20 &amp; TRON TRC-20)
         </h1>
         <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-          Deploy standard ERC-20 tokens on Polygon/Base/Arbitrum or import &amp; sync existing live mainnet ERC-20 / TRC-20 contracts with Uniswap V3 &amp; SunSwap V3 USDC pool discovery.
+          Deploy ERC-20 &amp; TRC-20 tokens across Ethereum, BNB Chain, Polygon, Base, Arbitrum, Optimism, Avalanche, and TRON — or import existing contracts with live Uniswap V3 / SunSwap V3 pool discovery.
         </p>
       </div>
 
@@ -368,7 +440,16 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
             </p>
           </div>
 
-          <div className="grid grid-cols-3 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-stretch sm:self-start">
+          <div className="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-stretch sm:self-start">
+            <button
+              type="button"
+              onClick={() => setDeployMode('fee-wallet')}
+              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                deployMode === 'fee-wallet' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Fee Wallet (Auto)
+            </button>
             <button
               type="button"
               onClick={() => setDeployMode('ledger')}
@@ -402,10 +483,14 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
         <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
           <span className="font-semibold text-slate-900">Enterprise Issuance Hint:</span>{' '}
           {deployMode === 'import'
-            ? 'Paste any already-deployed ERC-20 or TRC-20 contract address from Polygon, Base, Arbitrum, or TRON to automatically read its live supply, decimals, pause flag, and Uniswap V3 USDC liquidity pool reserves via RPC.'
-            : deployMode === 'wallet'
-              ? 'Broadcasts a real MultiTokenFactory.deployToken() transaction from your connected EVM wallet and reads the deployed contract address directly from the confirmed on-chain TokenDeployed receipt log.'
-              : 'Use Ledger Mode for staging or off-chain accounting, Live Signer for fresh EVM deployments, or Import On-Chain to bind tokens deployed via Foundry/Hardhat/TronBox.'}
+            ? 'Paste any already-deployed ERC-20 or TRC-20 contract address from Ethereum, BNB Chain, Polygon, Base, Arbitrum, Optimism, Avalanche, or TRON to automatically read its live supply, decimals, pause flag, and Uniswap V3 USDC liquidity pool reserves via RPC.'
+            : deployMode === 'fee-wallet'
+              ? snapshot.chainWallets?.[chainId]?.hasPrivateKey
+                ? `Deploys a real on-chain ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'} directly from your encrypted ${targetChain?.shortName || ''} Fee Wallet—no browser wallet extension, TronBox, or Hardhat required.`
+                : `Create and fund a ${targetChain?.shortName || 'chain'} Fee Wallet in Chains & Adapters first, then deploy your real ${targetChain?.vmType === 'TRON' ? 'TRC-20' : 'ERC-20'} in one click.`
+              : deployMode === 'wallet'
+                ? 'Broadcasts a real MultiTokenFactory.deployToken() transaction from your connected EVM wallet and reads the deployed contract address directly from the confirmed on-chain TokenDeployed receipt log.'
+                : 'Use Ledger Mode for staging or off-chain accounting, Fee Wallet (Auto) for zero-extension EVM deploys, Live Signer for browser wallets, or Import On-Chain for Foundry/Hardhat/TronBox tokens.'}
         </div>
 
         {snapshot.tenants.length === 0 && (
@@ -878,6 +963,16 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                   >
                     {activeChain?.dexName || 'Uniswap V3'} <ExternalLink className="w-3 h-3" />
                   </a>
+                  {activeToken.vmType === 'EVM' && (
+                    <button
+                      type="button"
+                      disabled={busy || !snapshot.chainWallets?.[activeToken.chainId]?.hasPrivateKey}
+                      onClick={handleFundPoolOnChain}
+                      className="min-h-[42px] px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      {busy ? 'Funding On-Chain...' : 'Fund On-Chain (Uniswap V3)'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busy}
@@ -891,10 +986,27 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                     }
                     className="min-h-[42px] px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
                   >
-                    {activeToken.liquidityPool.initialized ? 'Add Liquidity' : 'Initialize Pool'}
+                    {activeToken.liquidityPool.initialized ? 'Record Liquidity' : 'Initialize Ledger Pool'}
                   </button>
                 </div>
               </div>
+              {activeToken.vmType === 'EVM' && (
+                <div className="text-[11px] text-slate-600">
+                  Fee Wallet USDC:{' '}
+                  <strong className="font-mono text-slate-900 tabular-nums">
+                    {snapshot.chainWallets?.[activeToken.chainId]?.usdcBalance != null
+                      ? `${snapshot.chainWallets[activeToken.chainId].usdcBalance!.toFixed(2)} USDC`
+                      : 'Check Balance in Chains'}
+                  </strong>
+                  {' '}· Gas:{' '}
+                  <strong className="font-mono text-slate-900 tabular-nums">
+                    {snapshot.chainWallets?.[activeToken.chainId]?.nativeBalance != null
+                      ? `${snapshot.chainWallets[activeToken.chainId].nativeBalance!.toFixed(4)} ${activeChain?.nativeSymbol || ''}`
+                      : '—'}
+                  </strong>
+                  . Deposit USDC + gas to your Fee Wallet to create and fund a live Uniswap V3 pool in one click.
+                </div>
+              )}
             </div>
           </div>
         )}

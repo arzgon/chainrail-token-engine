@@ -7,9 +7,10 @@ import {
   ShieldAlert,
   Copy,
   RefreshCw,
+  Globe,
 } from 'lucide-react';
 import { api } from '../api';
-import type { PlatformSnapshot } from '../types';
+import type { DomainDiagnosticsResult, PlatformSnapshot } from '../types';
 
 interface MailSettingsViewProps {
   snapshot: PlatformSnapshot;
@@ -46,6 +47,8 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [dnsBusy, setDnsBusy] = useState(false);
+  const [dnsResult, setDnsResult] = useState<DomainDiagnosticsResult | null>(null);
 
   useEffect(() => {
     setEnabled(cfg.enabled);
@@ -166,6 +169,20 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
     navigator.clipboard.writeText(dockerSetupCmd);
     setCopiedCmd(true);
     setTimeout(() => setCopiedCmd(false), 1500);
+  };
+
+  const handleCheckMailDns = async () => {
+    setDnsBusy(true);
+    setError(null);
+    setDnsResult(null);
+    try {
+      const res = await api.runDnsDiagnostics({ mailDomain: fromEmail });
+      setDnsResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Mail DNS check failed.');
+    } finally {
+      setDnsBusy(false);
+    }
   };
 
   return (
@@ -412,6 +429,56 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             <p>
               <strong>Production DNS Checklist:</strong> Configure <code className="font-mono text-[11px]">MX</code>, reverse <code className="font-mono text-[11px]">PTR</code>, <code className="font-mono text-[11px]">SPF</code>, <code className="font-mono text-[11px]">DKIM</code> (<code className="font-mono text-[11px]">setup config dkim</code>), and <code className="font-mono text-[11px]">DMARC</code> TXT records, and enable <strong>Strict TLS Cert Validation</strong> when using CA-signed certificates or external SMTP relays.
             </p>
+            <button
+              type="button"
+              disabled={dnsBusy || !fromEmail.includes('@')}
+              onClick={handleCheckMailDns}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+            >
+              <Globe className={`w-4 h-4 text-blue-600 ${dnsBusy ? 'animate-pulse' : ''}`} />
+              {dnsBusy ? 'Checking DNS Records...' : 'Check Mail DNS Records'}
+            </button>
+
+            {dnsResult && (
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-slate-900">
+                    {dnsResult.mailDomain || 'Mail domain'}
+                  </span>
+                  <span className="font-mono text-slate-600 tabular-nums">
+                    {dnsResult.summary.passed} pass · {dnsResult.summary.warned} warn · {dnsResult.summary.failed} fail
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {dnsResult.records.map((rec, idx) => (
+                    <div key={`${rec.type}-${rec.host}-${idx}`} className="py-2 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-medium text-slate-900">
+                          {rec.type} <span className="text-slate-500 font-normal">{rec.host}</span>
+                        </span>
+                        <span
+                          className={`font-medium shrink-0 ${
+                            rec.status === 'pass'
+                              ? 'text-emerald-700'
+                              : rec.status === 'warn'
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                          }`}
+                        >
+                          {rec.status.toUpperCase()}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 break-all">{rec.found || 'Not found'}</div>
+                      {rec.status !== 'pass' && (
+                        <div className="text-[11px] font-mono text-slate-500 break-all">
+                          Expected: {rec.expected}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 

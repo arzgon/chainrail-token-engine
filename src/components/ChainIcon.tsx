@@ -47,7 +47,49 @@ export const ChainIcon: React.FC<ChainIconProps> = ({ chainId, size = 20 }) => {
     );
   }
 
-  if (chainId === 42161) {
+  if (chainId === 1 || chainId === 11155111) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
+        <rect width="24" height="24" rx="6" fill="#475569" fillOpacity="0.12" />
+        <path d="M12 5.5L7.5 12.4L12 15L16.5 12.4L12 5.5Z" stroke="#334155" strokeWidth="1.5" strokeLinejoin="round" />
+        <path d="M7.5 13.8L12 18.5L16.5 13.8L12 16.3L7.5 13.8Z" stroke="#334155" strokeWidth="1.4" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  if (chainId === 56) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
+        <rect width="24" height="24" rx="6" fill="#D97706" fillOpacity="0.12" />
+        <path d="M12 6.5L14.5 9L12 11.5L9.5 9L12 6.5Z" stroke="#B45309" strokeWidth="1.5" strokeLinejoin="round" />
+        <path d="M7.5 11L9.5 13L7.5 15L5.5 13L7.5 11Z" stroke="#B45309" strokeWidth="1.4" strokeLinejoin="round" />
+        <path d="M16.5 11L18.5 13L16.5 15L14.5 13L16.5 11Z" stroke="#B45309" strokeWidth="1.4" strokeLinejoin="round" />
+        <path d="M12 13.5L14.5 16L12 18.5L9.5 16L12 13.5Z" stroke="#B45309" strokeWidth="1.5" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  if (chainId === 10) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
+        <rect width="24" height="24" rx="6" fill="#E11D48" fillOpacity="0.12" />
+        <circle cx="9.2" cy="12" r="2.7" stroke="#E11D48" strokeWidth="1.65" />
+        <path d="M14 14.7V9.3H16.2C17.2 9.3 17.8 9.9 17.8 10.8C17.8 11.7 17.2 12.3 16.2 12.3H14" stroke="#E11D48" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  if (chainId === 43114) {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
+        <rect width="24" height="24" rx="6" fill="#DC2626" fillOpacity="0.12" />
+        <path d="M12 6.5L6.5 16.8H10.1L12.7 12.1L12 6.5Z" stroke="#DC2626" strokeWidth="1.5" strokeLinejoin="round" />
+        <path d="M14.7 12.8L12.6 16.8H17.5L14.7 12.8Z" stroke="#DC2626" strokeWidth="1.5" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  if (chainId === 42161 || chainId === 421614) {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
         <rect width="24" height="24" rx="6" fill="#0284C7" fillOpacity="0.1" />

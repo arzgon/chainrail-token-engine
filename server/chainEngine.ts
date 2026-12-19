@@ -3,17 +3,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ethers } from 'ethers';
 import type {
+  AlertLogRecord,
   ApiKeyRecord,
+  AutomationConfig,
+  BackupFileInfo,
   ChainAdapter,
   ChainFeeWalletPublic,
   ChecklistItemState,
   ContractVerificationResult,
+  DeployContractsResult,
   DeployedToken,
   EscrowRecord,
   LedgerEvent,
   LedgerEventType,
   MailDeliveryRecord,
   NativePriceQuote,
+  OnChainEscrowBindResult,
+  OnChainPoolResult,
+  OnChainTankFundResult,
+  OnChainTokenActionResult,
   PlatformSnapshot,
   PortfolioAssetItem,
   RpcPingResult,
@@ -24,6 +32,22 @@ import type {
   WebhookDeliveryRecord,
 } from '../src/types.ts';
 import { fetchLiveNativePrices, getCachedNativePrices } from './priceOracle.ts';
+import {
+  bindEscrowTenantSignerOnChain,
+  createAndFundUniswapV3Pool,
+  deployEvmPlatformSuite,
+  deployEvmTokenViaFactory,
+  executeEvmTokenAdminOnChain,
+  fundRelayerTenantTankOnChain,
+  isCompiledBundleReady,
+  readEvmErc20Balance,
+} from './contractDeployer.ts';
+import {
+  deployTronContract,
+  deployTronTokenDirect,
+  executeTronTokenAdminCall,
+  readTronTrc20Balance,
+} from './tronDeployer.ts';
 import {
   decryptSecret,
   encryptSecret,
@@ -63,6 +87,7 @@ interface StoredChainFeeWallet {
   encryptedPrivateKey: EncryptedSecret | null;
   encryptedRpcApiKey: EncryptedSecret | null;
   nativeBalance: number | null;
+  usdcBalance?: number | null;
   lastBalanceCheckAt: string | null;
   balanceError?: string;
   createdAt: string | null;
@@ -92,9 +117,27 @@ interface InternalStore {
   rpcChecks: Record<number, RpcPingResult>;
   chainFeeWallets: Record<number, StoredChainFeeWallet>;
   escrowSignerVault: StoredEscrowSigner | null;
+  tenantWebhookSecrets: Record<string, EncryptedSecret>;
+  automationConfig: AutomationConfig;
+  alertLogs: AlertLogRecord[];
+  lastAutoCheckAt: string | null;
+  lastAutoBackupAt: string | null;
 }
 
+const DEFAULT_AUTOMATION_CONFIG: AutomationConfig = {
+  enabled: true,
+  balanceCheckIntervalMinutes: 30,
+  lowBalanceThresholdUsd: 5,
+  alertEmail: '',
+  alertCooldownHours: 6,
+  autoBackupEnabled: true,
+  backupIntervalHours: 24,
+  maxLocalBackups: 14,
+  autoSyncSponsorTanks: false,
+};
+
 const STORE_FILE = path.resolve(process.cwd(), 'data/arzrail-store.json');
+const BACKUPS_DIR = path.resolve(process.cwd(), 'data/backups');
 
 const rawSignerKey = process.env.ESCROW_SIGNER_KEY?.trim();
 const escrowSigner =
@@ -425,6 +468,138 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
     status: 'standby',
     isPrimary: false,
   },
+  {
+    id: 'ethereum-mainnet',
+    chainId: 1,
+    vmType: 'EVM',
+    name: 'Ethereum Mainnet',
+    shortName: 'Ethereum',
+    role: 'Settlement L1',
+    nativeSymbol: 'ETH',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
+    rpcUrl: 'https://ethereum-rpc.publicnode.com',
+    explorerUrl: 'https://etherscan.io',
+    factoryAddress: checksum('0x10a1c85d1f42b7b293c8e1f00921e34c874b0001'),
+    escrowRouterAddress: checksum('0x10b2d70ba72984ee2a99c621f4b9e2b4d1870001'),
+    usdcAddress: checksum('0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'),
+    dexFactoryAddress: checksum('0x1F98431c8aD98523631AE4a59f267346ea31F984'),
+    relayerVaultAddress: checksum('0x10c378e5f6b9f40f62d13d5f9c783049f2c80001'),
+    avgSponsorCostUsd: 0.45,
+    blockTimeSec: 12.0,
+    status: 'standby',
+    isPrimary: false,
+  },
+  {
+    id: 'bsc-mainnet',
+    chainId: 56,
+    vmType: 'EVM',
+    name: 'BNB Smart Chain',
+    shortName: 'BNB Chain',
+    role: 'High-Volume L1',
+    nativeSymbol: 'BNB',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
+    rpcUrl: 'https://bsc-dataseed.binance.org',
+    explorerUrl: 'https://bscscan.com',
+    factoryAddress: checksum('0x56a1c85d1f42b7b293c8e1f00921e34c874b0056'),
+    escrowRouterAddress: checksum('0x56b2d70ba72984ee2a99c621f4b9e2b4d1870056'),
+    usdcAddress: checksum('0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d'),
+    dexFactoryAddress: checksum('0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7'),
+    relayerVaultAddress: checksum('0x56c378e5f6b9f40f62d13d5f9c783049f2c80056'),
+    avgSponsorCostUsd: 0.015,
+    blockTimeSec: 3.0,
+    status: 'standby',
+    isPrimary: false,
+  },
+  {
+    id: 'optimism-mainnet',
+    chainId: 10,
+    vmType: 'EVM',
+    name: 'OP Mainnet',
+    shortName: 'Optimism',
+    role: 'L2 Expansion',
+    nativeSymbol: 'ETH',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
+    rpcUrl: 'https://mainnet.optimism.io',
+    explorerUrl: 'https://optimistic.etherscan.io',
+    factoryAddress: checksum('0x0aa1c85d1f42b7b293c8e1f00921e34c874b0010'),
+    escrowRouterAddress: checksum('0x0ab2d70ba72984ee2a99c621f4b9e2b4d1870010'),
+    usdcAddress: checksum('0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85'),
+    dexFactoryAddress: checksum('0x1F98431c8aD98523631AE4a59f267346ea31F984'),
+    relayerVaultAddress: checksum('0x0ac378e5f6b9f40f62d13d5f9c783049f2c80010'),
+    avgSponsorCostUsd: 0.005,
+    blockTimeSec: 2.0,
+    status: 'standby',
+    isPrimary: false,
+  },
+  {
+    id: 'avalanche-c-chain',
+    chainId: 43114,
+    vmType: 'EVM',
+    name: 'Avalanche C-Chain',
+    shortName: 'Avalanche',
+    role: 'Fast Finality L1',
+    nativeSymbol: 'AVAX',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
+    rpcUrl: 'https://api.avax.network/ext/bc/C/rpc',
+    explorerUrl: 'https://snowtrace.io',
+    factoryAddress: checksum('0x43a1c85d1f42b7b293c8e1f00921e34c874b4311'),
+    escrowRouterAddress: checksum('0x43b2d70ba72984ee2a99c621f4b9e2b4d1874311'),
+    usdcAddress: checksum('0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E'),
+    dexFactoryAddress: checksum('0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD'),
+    relayerVaultAddress: checksum('0x43c378e5f6b9f40f62d13d5f9c783049f2c84311'),
+    avgSponsorCostUsd: 0.012,
+    blockTimeSec: 1.5,
+    status: 'standby',
+    isPrimary: false,
+  },
+  {
+    id: 'arbitrum-sepolia',
+    chainId: 421614,
+    vmType: 'EVM',
+    name: 'Arbitrum Sepolia',
+    shortName: 'Arb Sepolia',
+    role: 'Testnet',
+    nativeSymbol: 'ETH',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
+    rpcUrl: 'https://sepolia-rollup.arbitrum.io/rpc',
+    explorerUrl: 'https://sepolia.arbiscan.io',
+    factoryAddress: checksum('0x42a1c85d1f42b7b293c8e1f00921e34c874b4216'),
+    escrowRouterAddress: checksum('0x42b2d70ba72984ee2a99c621f4b9e2b4d1874216'),
+    usdcAddress: checksum('0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d'),
+    dexFactoryAddress: checksum('0x248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e'),
+    relayerVaultAddress: checksum('0x42c378e5f6b9f40f62d13d5f9c783049f2c84216'),
+    avgSponsorCostUsd: 0.001,
+    blockTimeSec: 0.3,
+    status: 'standby',
+    isPrimary: false,
+  },
+  {
+    id: 'ethereum-sepolia',
+    chainId: 11155111,
+    vmType: 'EVM',
+    name: 'Ethereum Sepolia',
+    shortName: 'Sepolia',
+    role: 'Testnet',
+    nativeSymbol: 'ETH',
+    gasModel: 'EIP-1559 Gas',
+    dexName: 'Uniswap V3',
+    rpcUrl: 'https://ethereum-sepolia-rpc.publicnode.com',
+    explorerUrl: 'https://sepolia.etherscan.io',
+    factoryAddress: checksum('0x11a1c85d1f42b7b293c8e1f00921e34c874b1115'),
+    escrowRouterAddress: checksum('0x11b2d70ba72984ee2a99c621f4b9e2b4d1871115'),
+    usdcAddress: checksum('0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238'),
+    dexFactoryAddress: checksum('0x0227628f3F023bb0B980b67D528571c95c6DaC1c'),
+    relayerVaultAddress: checksum('0x11c378e5f6b9f40f62d13d5f9c783049f2c81115'),
+    avgSponsorCostUsd: 0.002,
+    blockTimeSec: 12.0,
+    status: 'standby',
+    isPrimary: false,
+  },
 ];
 
 function createEmptyProductionStore(): InternalStore {
@@ -447,12 +622,18 @@ function createEmptyProductionStore(): InternalStore {
     rpcChecks: {},
     chainFeeWallets: {},
     escrowSignerVault: null,
+    tenantWebhookSecrets: {},
+    automationConfig: { ...DEFAULT_AUTOMATION_CONFIG },
+    alertLogs: [],
+    lastAutoCheckAt: null,
+    lastAutoBackupAt: null,
   };
 }
 
 class ArzRailEngineStore {
   private store: InternalStore;
   private pendingOtps = new Map<string, PendingOtp>();
+  private lastAlertSentAt = new Map<string, number>();
 
   constructor() {
     this.store = this.loadPersistedStore() || createEmptyProductionStore();
@@ -465,8 +646,13 @@ class ArzRailEngineStore {
       const raw = fs.readFileSync(STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as Partial<InternalStore>;
       if (!Array.isArray(parsed.chains)) return null;
+      const existingChainIds = new Set(parsed.chains.map((c) => c.chainId));
+      const mergedChains = [
+        ...parsed.chains,
+        ...DEFAULT_CHAINS.filter((d) => !existingChainIds.has(d.chainId)),
+      ];
       return {
-        chains: parsed.chains,
+        chains: mergedChains,
         tenants: Array.isArray(parsed.tenants)
           ? parsed.tenants.map((t) => ({ ...t, walletUrl: typeof t.walletUrl === 'string' ? t.walletUrl : '' }))
           : [],
@@ -486,6 +672,19 @@ class ArzRailEngineStore {
         chainFeeWallets:
           parsed.chainFeeWallets && typeof parsed.chainFeeWallets === 'object' ? parsed.chainFeeWallets : {},
         escrowSignerVault: parsed.escrowSignerVault ?? null,
+        tenantWebhookSecrets:
+          parsed.tenantWebhookSecrets && typeof parsed.tenantWebhookSecrets === 'object'
+            ? parsed.tenantWebhookSecrets
+            : {},
+        automationConfig: {
+          ...DEFAULT_AUTOMATION_CONFIG,
+          ...(parsed.automationConfig && typeof parsed.automationConfig === 'object'
+            ? parsed.automationConfig
+            : {}),
+        },
+        alertLogs: Array.isArray(parsed.alertLogs) ? parsed.alertLogs : [],
+        lastAutoCheckAt: typeof parsed.lastAutoCheckAt === 'string' ? parsed.lastAutoCheckAt : null,
+        lastAutoBackupAt: typeof parsed.lastAutoBackupAt === 'string' ? parsed.lastAutoBackupAt : null,
       };
     } catch {
       return null;
@@ -610,6 +809,7 @@ class ArzRailEngineStore {
             ? 'env'
             : 'none',
         nativeBalance: stored?.nativeBalance ?? null,
+        usdcBalance: stored?.usdcBalance ?? null,
         lastBalanceCheckAt: stored?.lastBalanceCheckAt ?? null,
         ...(stored?.balanceError ? { balanceError: stored.balanceError } : {}),
         createdAt: stored?.createdAt ?? null,
@@ -759,6 +959,7 @@ class ArzRailEngineStore {
     }
     const now = new Date().toISOString();
     let balance: number | null = null;
+    let usdcBalance: number | null = null;
     let errorMsg: string | undefined;
 
     const controller = new AbortController();
@@ -778,6 +979,12 @@ class ArzRailEngineStore {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as { balance?: number };
         balance = typeof data?.balance === 'number' ? Number((data.balance / 1e6).toFixed(6)) : 0;
+        usdcBalance = await readTronTrc20Balance({
+          rpcUrl: chain.rpcUrl,
+          contractAddress: chain.usdcAddress,
+          ownerAddress: pub.address,
+          apiKey: tronKey || null,
+        }).catch(() => null);
       } else {
         const res = await fetch(chain.rpcUrl, {
           method: 'POST',
@@ -797,6 +1004,12 @@ class ArzRailEngineStore {
         } else {
           throw new Error(data?.error?.message || 'Unexpected RPC response');
         }
+        usdcBalance = await readEvmErc20Balance({
+          rpcUrl: chain.rpcUrl,
+          chainId,
+          tokenAddress: chain.usdcAddress,
+          ownerAddress: pub.address,
+        }).catch(() => null);
       }
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Balance check failed';
@@ -813,6 +1026,7 @@ class ArzRailEngineStore {
       encryptedPrivateKey: existing?.encryptedPrivateKey ?? null,
       encryptedRpcApiKey: existing?.encryptedRpcApiKey ?? null,
       nativeBalance: balance ?? existing?.nativeBalance ?? null,
+      usdcBalance: usdcBalance ?? existing?.usdcBalance ?? null,
       lastBalanceCheckAt: now,
       ...(errorMsg ? { balanceError: errorMsg } : {}),
       createdAt: existing?.createdAt ?? null,
@@ -870,9 +1084,22 @@ class ArzRailEngineStore {
       }
     }
 
+    let totalFundedFeeUsd = 0;
+    for (const chain of this.store.chains) {
+      const cw = chainWallets[chain.chainId];
+      if (!cw?.nativeBalance || cw.nativeBalance <= 0) continue;
+      const price = nativePrices[chain.nativeSymbol]?.usd || 0;
+      totalFundedFeeUsd += cw.nativeBalance * price;
+    }
+
+    const publicTenants: TenantApp[] = this.store.tenants.map((t) => ({
+      ...t,
+      hasWebhookSecret: Boolean(this.store.tenantWebhookSecrets[t.id]),
+    }));
+
     return {
       chains: this.store.chains,
-      tenants: this.store.tenants,
+      tenants: publicTenants,
       apiKeys: this.store.apiKeys.map(({ keyHash: _omit, ...rest }) => rest),
       tokens: this.store.tokens,
       wallets: this.store.wallets,
@@ -897,7 +1124,869 @@ class ArzRailEngineStore {
       checklistState: this.store.checklistState,
       rpcChecks: this.store.rpcChecks,
       chainWallets,
+      automationConfig: this.store.automationConfig,
+      alertLogs: this.store.alertLogs,
+      lastAutoCheckAt: this.store.lastAutoCheckAt,
+      lastAutoBackupAt: this.store.lastAutoBackupAt,
+      totalFundedFeeUsd: Number(totalFundedFeeUsd.toFixed(2)),
+      compiledContractsReady: isCompiledBundleReady(),
     };
+  }
+
+  private pushAlert(alert: Omit<AlertLogRecord, 'id' | 'timestamp'>): AlertLogRecord {
+    const rec: AlertLogRecord = {
+      id: `alt_${crypto.randomBytes(4).toString('hex')}`,
+      ...alert,
+      timestamp: new Date().toISOString(),
+    };
+    this.store.alertLogs = [rec, ...this.store.alertLogs].slice(0, 60);
+    return rec;
+  }
+
+  updateAutomationConfig(patch: Partial<AutomationConfig>): AutomationConfig {
+    const cur = this.store.automationConfig;
+    const next: AutomationConfig = {
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      balanceCheckIntervalMinutes: Math.max(
+        5,
+        Math.min(1440, Number(patch.balanceCheckIntervalMinutes ?? cur.balanceCheckIntervalMinutes) || 30)
+      ),
+      lowBalanceThresholdUsd: Math.max(
+        0,
+        Number(patch.lowBalanceThresholdUsd ?? cur.lowBalanceThresholdUsd)
+      ),
+      alertEmail:
+        patch.alertEmail !== undefined ? String(patch.alertEmail).trim().slice(0, 160) : cur.alertEmail,
+      alertCooldownHours: Math.max(
+        1,
+        Math.min(168, Number(patch.alertCooldownHours ?? cur.alertCooldownHours) || 6)
+      ),
+      autoBackupEnabled:
+        patch.autoBackupEnabled !== undefined ? Boolean(patch.autoBackupEnabled) : cur.autoBackupEnabled,
+      backupIntervalHours: Math.max(
+        1,
+        Math.min(168, Number(patch.backupIntervalHours ?? cur.backupIntervalHours) || 24)
+      ),
+      maxLocalBackups: Math.max(
+        3,
+        Math.min(90, Number(patch.maxLocalBackups ?? cur.maxLocalBackups) || 14)
+      ),
+      autoSyncSponsorTanks:
+        patch.autoSyncSponsorTanks !== undefined
+          ? Boolean(patch.autoSyncSponsorTanks)
+          : cur.autoSyncSponsorTanks,
+    };
+    this.store.automationConfig = next;
+    this.persistStore();
+    return next;
+  }
+
+  private getOrCreateTenantWebhookSecret(tenantId: string): string {
+    const stored = this.store.tenantWebhookSecrets[tenantId];
+    if (stored) {
+      try {
+        return decryptSecret(stored);
+      } catch {
+        // Regenerate if unreadable
+      }
+    }
+    const raw = `whsec_${crypto.randomBytes(32).toString('hex')}`;
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    this.store.tenantWebhookSecrets[tenantId] = encryptSecret(raw);
+    if (tenant) {
+      tenant.webhookSecretHint = `whsec_...${raw.slice(-6)}`;
+      tenant.webhookSecretRotatedAt = new Date().toISOString();
+    }
+    this.persistStore();
+    return raw;
+  }
+
+  rotateTenantWebhookSecret(tenantId: string): { rawSecret: string; hint: string; rotatedAt: string } {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const raw = `whsec_${crypto.randomBytes(32).toString('hex')}`;
+    const rotatedAt = new Date().toISOString();
+    this.store.tenantWebhookSecrets[tenantId] = encryptSecret(raw);
+    tenant.webhookSecretHint = `whsec_...${raw.slice(-6)}`;
+    tenant.webhookSecretRotatedAt = rotatedAt;
+    this.persistStore();
+    return { rawSecret: raw, hint: tenant.webhookSecretHint, rotatedAt };
+  }
+
+  revealTenantWebhookSecret(tenantId: string): { rawSecret: string; hint: string } {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const raw = this.getOrCreateTenantWebhookSecret(tenantId);
+    return { rawSecret: raw, hint: tenant.webhookSecretHint };
+  }
+
+  private assertSafeBackupFilename(filename: string): string {
+    const clean = path.basename(filename.trim());
+    if (!/^[a-zA-Z0-9._-]+\.json$/.test(clean)) {
+      throw new Error('Invalid backup filename.');
+    }
+    const full = path.resolve(BACKUPS_DIR, clean);
+    if (!full.startsWith(BACKUPS_DIR + path.sep)) {
+      throw new Error('Invalid backup path.');
+    }
+    return full;
+  }
+
+  listBackups(): BackupFileInfo[] {
+    try {
+      if (!fs.existsSync(BACKUPS_DIR)) return [];
+      const files = fs.readdirSync(BACKUPS_DIR).filter((f) => f.endsWith('.json'));
+      const infos: BackupFileInfo[] = [];
+      for (const f of files) {
+        const full = path.join(BACKUPS_DIR, f);
+        const stat = fs.statSync(full);
+        const kind: BackupFileInfo['kind'] = f.includes('pre-restore')
+          ? 'pre-restore'
+          : f.includes('-auto-')
+            ? 'auto'
+            : 'manual';
+        infos.push({
+          filename: f,
+          sizeBytes: stat.size,
+          createdAt: stat.mtime.toISOString(),
+          kind,
+        });
+      }
+      return infos.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    } catch {
+      return [];
+    }
+  }
+
+  createLocalBackup(kind: 'auto' | 'manual' | 'pre-restore' = 'manual'): BackupFileInfo {
+    if (!fs.existsSync(BACKUPS_DIR)) {
+      fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const filename = `arzrail-${kind}-${stamp}.json`;
+    const fullPath = path.join(BACKUPS_DIR, filename);
+    const payload = this.getSanitizedBackup();
+    const raw = JSON.stringify(payload, null, 2);
+    fs.writeFileSync(fullPath, raw, { encoding: 'utf8', mode: 0o600 });
+
+    // Prune older backups past retention limit
+    const all = this.listBackups();
+    const limit = Math.max(3, this.store.automationConfig.maxLocalBackups || 14);
+    for (const old of all.slice(limit)) {
+      try {
+        fs.unlinkSync(path.join(BACKUPS_DIR, old.filename));
+      } catch {
+        // Ignore prune warning
+      }
+    }
+
+    if (kind === 'auto') {
+      this.store.lastAutoBackupAt = new Date().toISOString();
+    }
+    this.pushAlert({
+      kind: 'backup-ok',
+      message: `Saved ${kind} backup (${filename})`,
+      emailed: false,
+    });
+    this.persistStore();
+
+    const stat = fs.statSync(fullPath);
+    return {
+      filename,
+      sizeBytes: stat.size,
+      createdAt: stat.mtime.toISOString(),
+      kind,
+    };
+  }
+
+  readBackupFile(filename: string): string {
+    const fullPath = this.assertSafeBackupFilename(filename);
+    if (!fs.existsSync(fullPath)) {
+      throw new Error('Backup file not found.');
+    }
+    return fs.readFileSync(fullPath, 'utf8');
+  }
+
+  deleteBackupFile(filename: string): void {
+    const fullPath = this.assertSafeBackupFilename(filename);
+    if (!fs.existsSync(fullPath)) {
+      throw new Error('Backup file not found.');
+    }
+    fs.unlinkSync(fullPath);
+  }
+
+  restoreFromBackupData(input: unknown): { preRestoreFile: string } {
+    if (!input || typeof input !== 'object') {
+      throw new Error('Invalid backup JSON payload.');
+    }
+    const envelope = input as { data?: Partial<PlatformSnapshot> };
+    const snap = envelope.data && typeof envelope.data === 'object' ? envelope.data : (input as Partial<PlatformSnapshot>);
+    if (!Array.isArray(snap.chains) || !Array.isArray(snap.tenants) || !Array.isArray(snap.tokens)) {
+      throw new Error('Backup file is missing required chains, tenants, or tokens arrays.');
+    }
+
+    const safety = this.createLocalBackup('pre-restore');
+
+    this.store.chains = snap.chains;
+    this.store.tenants = snap.tenants;
+    this.store.tokens = snap.tokens;
+    if (Array.isArray(snap.wallets)) this.store.wallets = snap.wallets;
+    if (Array.isArray(snap.escrows)) this.store.escrows = snap.escrows;
+    if (Array.isArray(snap.events)) this.store.events = snap.events;
+    if (snap.checklistState && typeof snap.checklistState === 'object') {
+      this.store.checklistState = snap.checklistState;
+    }
+    if (snap.rpcChecks && typeof snap.rpcChecks === 'object') {
+      this.store.rpcChecks = snap.rpcChecks;
+    }
+    if (snap.automationConfig && typeof snap.automationConfig === 'object') {
+      this.store.automationConfig = { ...DEFAULT_AUTOMATION_CONFIG, ...snap.automationConfig };
+    }
+    // Preserve adminCredHash, encrypted vault secrets, and API key hashes intentionally
+    this.persistStore();
+    return { preRestoreFile: safety.filename };
+  }
+
+  syncSponsorTanksToWallets(): { totalFundedFeeUsd: number; updatedTenants: number } {
+    const chainWallets = this.buildChainFeeWalletsPublic();
+    const nativePrices = getCachedNativePrices([...this.store.chains.map((c) => c.nativeSymbol), 'USDC']);
+    let totalFundedFeeUsd = 0;
+    for (const chain of this.store.chains) {
+      const cw = chainWallets[chain.chainId];
+      if (!cw?.nativeBalance || cw.nativeBalance <= 0) continue;
+      const price = nativePrices[chain.nativeSymbol]?.usd || 0;
+      totalFundedFeeUsd += cw.nativeBalance * price;
+    }
+    const roundedTotal = Number(totalFundedFeeUsd.toFixed(2));
+    let updatedTenants = 0;
+    if (this.store.tenants.length > 0 && roundedTotal > 0) {
+      const perTenantCap = Number((roundedTotal / this.store.tenants.length).toFixed(2));
+      for (const tenant of this.store.tenants) {
+        if (tenant.sponsorPolicy.tankBalanceUsd > perTenantCap) {
+          tenant.sponsorPolicy.tankBalanceUsd = perTenantCap;
+          updatedTenants += 1;
+        }
+      }
+    }
+    this.pushAlert({
+      kind: 'tank-sync',
+      message: `Synced Sponsor Tanks against $${roundedTotal.toFixed(2)} in funded Fee Wallets (${updatedTenants} tenant cap${updatedTenants === 1 ? '' : 's'} adjusted).`,
+      emailed: false,
+    });
+    this.persistStore();
+    return { totalFundedFeeUsd: roundedTotal, updatedTenants };
+  }
+
+  async deployPlatformContractsForChain(chainId: number): Promise<DeployContractsResult> {
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const pk = this.getEffectiveRelayerKey(chainId);
+    if (!pk) {
+      throw new Error(`Create or import a ${chain.shortName} Fee Wallet first so the server has a wallet to deploy from.`);
+    }
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('Blocked unsafe or private RPC URL.');
+    }
+
+    if (chain.vmType === 'TRON') {
+      const tronKey = this.getEffectiveTronApiKey(chainId);
+      const deployed = await deployTronContract({
+        rpcUrl: chain.rpcUrl,
+        privateKey: pk,
+        apiKey: tronKey || null,
+        contractName: 'TronTokenFactory',
+      });
+      chain.factoryAddress = deployed.contractAddress;
+
+      const ping = await this.pingChainRpc(chainId).catch(() => undefined);
+      await this.refreshChainFeeWalletBalance(chainId).catch(() => undefined);
+
+      this.pushEvent({
+        type: 'ADMIN_ACTION',
+        chainId,
+        tenantId: 'platform',
+        summary: `Deployed TronTokenFactory on ${chain.shortName} (${deployed.feeTrx} TRX fee)`,
+        txHash: deployed.txHash,
+        feeSponsoredUsd: 0,
+        executionMode: 'on-chain',
+      });
+      this.pushAlert({
+        kind: 'contract-deploy',
+        chainId,
+        message: `Deployed & bound TronTokenFactory on ${chain.shortName} (${deployed.contractAddress.slice(0, 8)}…)`,
+        emailed: false,
+      });
+      this.persistStore();
+
+      return {
+        chainId,
+        vmType: 'TRON',
+        factoryAddress: deployed.contractAddress,
+        escrowRouterAddress: chain.escrowRouterAddress,
+        relayerVaultAddress: chain.relayerVaultAddress,
+        deployerAddress: deployed.deployerAddress,
+        txHashes: {
+          factory: deployed.txHash,
+          escrow: '',
+          relayer: '',
+        },
+        gasCostNative: deployed.feeTrx,
+        nativeSymbol: chain.nativeSymbol,
+        ping,
+      };
+    }
+
+    const deployed = await deployEvmPlatformSuite({
+      rpcUrl: chain.rpcUrl,
+      privateKey: pk,
+      chainId,
+      nativeSymbol: chain.nativeSymbol,
+    });
+
+    chain.factoryAddress = deployed.factoryAddress;
+    chain.escrowRouterAddress = deployed.escrowRouterAddress;
+    chain.relayerVaultAddress = deployed.relayerVaultAddress;
+
+    // Auto-bind the platform approval stamp (escrow signer) for every existing tenant on-chain
+    const signerAddress = this.getActiveEscrowSigner().wallet.address;
+    let escrowBoundTenants = 0;
+    for (const tenant of this.store.tenants) {
+      try {
+        await bindEscrowTenantSignerOnChain({
+          rpcUrl: chain.rpcUrl,
+          privateKey: pk,
+          chainId,
+          escrowRouterAddress: deployed.escrowRouterAddress,
+          tenantId: tenant.id,
+          signerAddress,
+        });
+        escrowBoundTenants += 1;
+      } catch {
+        // Non-blocking: admin can bind individual tenants later from Tenants & Relayer
+      }
+    }
+
+    const ping = await this.pingChainRpc(chainId).catch(() => undefined);
+    await this.refreshChainFeeWalletBalance(chainId).catch(() => undefined);
+
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId,
+      tenantId: 'platform',
+      summary: `Deployed Factory, Escrow & Relayer contracts on ${chain.shortName} (${deployed.gasCostNative} ${chain.nativeSymbol} gas${escrowBoundTenants > 0 ? `, bound ${escrowBoundTenants} tenant signer(s)` : ''})`,
+      txHash: deployed.txHashes.factory,
+      feeSponsoredUsd: 0,
+      executionMode: 'on-chain',
+    });
+    this.pushAlert({
+      kind: 'contract-deploy',
+      chainId,
+      message: `Deployed & bound platform contracts on ${chain.shortName} (Factory ${deployed.factoryAddress.slice(0, 8)}…)`,
+      emailed: false,
+    });
+    this.persistStore();
+
+    return {
+      chainId,
+      vmType: 'EVM',
+      factoryAddress: deployed.factoryAddress,
+      escrowRouterAddress: deployed.escrowRouterAddress,
+      relayerVaultAddress: deployed.relayerVaultAddress,
+      deployerAddress: deployed.deployerAddress,
+      txHashes: deployed.txHashes,
+      gasCostNative: deployed.gasCostNative,
+      nativeSymbol: chain.nativeSymbol,
+      escrowBoundTenants,
+      ping,
+    };
+  }
+
+  async deployTokenViaFeeWallet(input: {
+    tenantId: string;
+    chainId: number;
+    name: string;
+    symbol: string;
+    decimals: number;
+    initialSupply: number;
+    maxSupply: number;
+    mintable: boolean;
+  }): Promise<DeployedToken> {
+    const chain = this.getChain(input.chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const pk = this.getEffectiveRelayerKey(input.chainId);
+    if (!pk) {
+      throw new Error(`Create a ${chain.shortName} Fee Wallet and deposit a small gas balance first.`);
+    }
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('Blocked unsafe or private RPC URL.');
+    }
+
+    if (chain.vmType === 'TRON') {
+      const tronKey = this.getEffectiveTronApiKey(input.chainId);
+      const res = await deployTronTokenDirect({
+        rpcUrl: chain.rpcUrl,
+        privateKey: pk,
+        apiKey: tronKey || null,
+        name: input.name.trim(),
+        symbol: input.symbol.trim().toUpperCase(),
+        decimals: Number(input.decimals) || 6,
+        initialSupply: Number(input.initialSupply),
+        maxSupply: Number(input.maxSupply || 0),
+        tenantId: input.tenantId,
+      });
+
+      await this.refreshChainFeeWalletBalance(input.chainId).catch(() => undefined);
+
+      return this.deployToken({
+        tenantId: input.tenantId,
+        chainId: input.chainId,
+        name: input.name,
+        symbol: input.symbol,
+        decimals: Number(input.decimals) || 6,
+        initialSupply: input.initialSupply,
+        maxSupply: input.maxSupply,
+        mintable: input.mintable,
+        contractAddress: res.contractAddress,
+        txHash: res.txHash,
+        deployerAddress: res.deployerAddress,
+        deploymentMode: chain.role === 'Testnet' ? 'live-testnet' : 'live-mainnet',
+      });
+    }
+
+    const res = await deployEvmTokenViaFactory({
+      rpcUrl: chain.rpcUrl,
+      privateKey: pk,
+      chainId: input.chainId,
+      nativeSymbol: chain.nativeSymbol,
+      factoryAddress: chain.factoryAddress,
+      name: input.name.trim(),
+      symbol: input.symbol.trim().toUpperCase(),
+      decimals: Number(input.decimals) || 18,
+      initialSupply: Number(input.initialSupply),
+      maxSupply: Number(input.maxSupply || 0),
+      tenantId: input.tenantId,
+    });
+
+    await this.refreshChainFeeWalletBalance(input.chainId).catch(() => undefined);
+
+    return this.deployToken({
+      tenantId: input.tenantId,
+      chainId: input.chainId,
+      name: input.name,
+      symbol: input.symbol,
+      decimals: input.decimals,
+      initialSupply: input.initialSupply,
+      maxSupply: input.maxSupply,
+      mintable: input.mintable,
+      contractAddress: res.contractAddress,
+      txHash: res.txHash,
+      deployerAddress: res.deployerAddress,
+      deploymentMode: chain.role === 'Testnet' ? 'live-testnet' : 'live-mainnet',
+    });
+  }
+
+  async fundUniswapPoolViaFeeWallet(input: {
+    tokenId: string;
+    usdcReserve: number;
+    tokenReserve: number;
+    feeTierBps: 500 | 3000 | 10000;
+  }): Promise<{ token: DeployedToken; result: OnChainPoolResult }> {
+    const token = this.store.tokens.find((t) => t.id === input.tokenId);
+    if (!token) throw new Error('Token not found.');
+    const chain = this.getChain(token.chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    if (chain.vmType !== 'EVM') {
+      throw new Error('Automated on-chain Uniswap V3 pool funding is available for EVM chains. For TRON SunSwap, use the SunSwap link.');
+    }
+    const pk = this.getEffectiveRelayerKey(token.chainId);
+    if (!pk) {
+      throw new Error(`Create a ${chain.shortName} Fee Wallet and deposit ${chain.nativeSymbol} + USDC first.`);
+    }
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('Blocked unsafe or private RPC URL.');
+    }
+    const usdc = Number(input.usdcReserve);
+    const tokAmt = Number(input.tokenReserve);
+    if (!Number.isFinite(usdc) || usdc <= 0 || !Number.isFinite(tokAmt) || tokAmt <= 0) {
+      throw new Error('Pool reserves must be positive numbers.');
+    }
+
+    const res = await createAndFundUniswapV3Pool({
+      rpcUrl: chain.rpcUrl,
+      privateKey: pk,
+      chainId: token.chainId,
+      nativeSymbol: chain.nativeSymbol,
+      tokenAddress: token.contractAddress,
+      tokenDecimals: token.decimals,
+      usdcAddress: chain.usdcAddress,
+      usdcReserve: usdc,
+      tokenReserve: tokAmt,
+      feeTierBps: input.feeTierBps,
+    });
+
+    token.liquidityPool = {
+      initialized: true,
+      dex: 'Uniswap V3',
+      poolAddress: res.poolAddress,
+      feeTierBps: input.feeTierBps,
+      usdcReserve: (token.liquidityPool.initialized ? token.liquidityPool.usdcReserve : 0) + usdc,
+      tokenReserve: (token.liquidityPool.initialized ? token.liquidityPool.tokenReserve : 0) + tokAmt,
+      priceUsdc: Number((usdc / tokAmt).toFixed(6)),
+    };
+
+    this.pushEvent({
+      type: 'LP_FUNDED',
+      chainId: token.chainId,
+      tenantId: token.tenantId,
+      summary: `Funded real Uniswap V3 pool for ${token.symbol}/USDC (+$${usdc.toLocaleString()} USDC / +${tokAmt.toLocaleString()} ${token.symbol}${res.positionTokenId ? `, NFT #${res.positionTokenId}` : ''})`,
+      txHash: res.txHash,
+      feeSponsoredUsd: 0,
+      executionMode: 'on-chain',
+    });
+    this.persistStore();
+    await this.refreshChainFeeWalletBalance(token.chainId).catch(() => undefined);
+
+    return {
+      token,
+      result: {
+        ...res,
+        nativeSymbol: chain.nativeSymbol,
+        usdcReserve: usdc,
+        tokenReserve: tokAmt,
+        feeTierBps: input.feeTierBps,
+      },
+    };
+  }
+
+  async executeLiveTokenAction(
+    tokenId: string,
+    action:
+      | { type: 'pause' }
+      | { type: 'unpause' }
+      | { type: 'mint'; amount: number }
+      | { type: 'burn'; amount: number }
+  ): Promise<{ token: DeployedToken; result: OnChainTokenActionResult }> {
+    const token = this.store.tokens.find((t) => t.id === tokenId);
+    if (!token) throw new Error('Token not found.');
+    const chain = this.getChain(token.chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const pk = this.getEffectiveRelayerKey(token.chainId);
+    if (!pk) {
+      throw new Error(`No Fee Wallet configured for ${chain.shortName} to sign this on-chain action.`);
+    }
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('Blocked unsafe or private RPC URL.');
+    }
+
+    if (action.type === 'mint') {
+      if (!token.mintable) throw new Error(`${token.symbol} has fixed supply and minting is disabled.`);
+      const amt = Number(action.amount);
+      if (!Number.isFinite(amt) || amt <= 0) throw new Error('Mint amount must be positive.');
+      if (token.maxSupply > 0 && token.circulatingSupply + amt > token.maxSupply) {
+        throw new Error(`Mint exceeds max supply cap of ${token.maxSupply.toLocaleString()} ${token.symbol}.`);
+      }
+    } else if (action.type === 'burn') {
+      if (chain.vmType === 'TRON') {
+        throw new Error('Burn is not implemented on ChainRailTRC20. Use Pause or Mint on TRON.');
+      }
+      const amt = Number(action.amount);
+      if (!Number.isFinite(amt) || amt <= 0 || amt > token.circulatingSupply) {
+        throw new Error('Invalid burn amount.');
+      }
+    }
+
+    let txHash: string;
+    let feeDisplay: string | undefined;
+
+    if (chain.vmType === 'TRON') {
+      const tronKey = this.getEffectiveTronApiKey(token.chainId);
+      const res = await executeTronTokenAdminCall({
+        rpcUrl: chain.rpcUrl,
+        privateKey: pk,
+        apiKey: tronKey || null,
+        contractAddress: token.contractAddress,
+        action:
+          action.type === 'mint'
+            ? { type: 'mint', amount: Number(action.amount), decimals: token.decimals }
+            : { type: action.type as 'pause' | 'unpause' },
+      });
+      txHash = res.txHash;
+      feeDisplay = `${res.feeTrx} TRX`;
+    } else {
+      const res = await executeEvmTokenAdminOnChain({
+        rpcUrl: chain.rpcUrl,
+        privateKey: pk,
+        chainId: token.chainId,
+        nativeSymbol: chain.nativeSymbol,
+        contractAddress: token.contractAddress,
+        decimals: token.decimals,
+        action,
+      });
+      txHash = res.txHash;
+    }
+
+    if (action.type === 'pause') token.paused = true;
+    else if (action.type === 'unpause') token.paused = false;
+    else if (action.type === 'mint') token.circulatingSupply += Number(action.amount);
+    else if (action.type === 'burn') token.circulatingSupply -= Number(action.amount);
+
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId: token.chainId,
+      tenantId: token.tenantId,
+      summary: `Executed on-chain ${action.type}${'amount' in action ? ` (${Number(action.amount).toLocaleString()} ${token.symbol})` : ''} on ${token.chainName}`,
+      txHash,
+      feeSponsoredUsd: 0,
+      executionMode: 'on-chain',
+    });
+    this.persistStore();
+    await this.refreshChainFeeWalletBalance(token.chainId).catch(() => undefined);
+
+    return {
+      token,
+      result: {
+        txHash,
+        action: action.type,
+        amount: 'amount' in action ? Number(action.amount) : undefined,
+        feeDisplay,
+      },
+    };
+  }
+
+  async bindEscrowSignerOnChain(tenantId: string, chainId?: number): Promise<OnChainEscrowBindResult> {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const targetChainId = chainId || tenant.defaultChainId;
+    const chain = this.getChain(targetChainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    if (chain.vmType !== 'EVM') {
+      throw new Error('On-chain EscrowSettlementRouter binding applies to EVM chains.');
+    }
+    const pk = this.getEffectiveRelayerKey(targetChainId);
+    if (!pk) {
+      throw new Error(`Create and fund a ${chain.shortName} Fee Wallet first.`);
+    }
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('Blocked unsafe or private RPC URL.');
+    }
+
+    const signerAddress = this.getActiveEscrowSigner().wallet.address;
+    const res = await bindEscrowTenantSignerOnChain({
+      rpcUrl: chain.rpcUrl,
+      privateKey: pk,
+      chainId: targetChainId,
+      escrowRouterAddress: chain.escrowRouterAddress,
+      tenantId: tenant.id,
+      signerAddress,
+    });
+
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId: targetChainId,
+      tenantId: tenant.id,
+      summary: `Bound Escrow signer (${signerAddress.slice(0, 8)}…) on-chain for ${tenant.name} on ${chain.shortName}`,
+      txHash: res.txHash,
+      feeSponsoredUsd: 0,
+      executionMode: 'on-chain',
+    });
+    this.persistStore();
+    await this.refreshChainFeeWalletBalance(targetChainId).catch(() => undefined);
+
+    return {
+      tenantId: tenant.id,
+      chainId: targetChainId,
+      txHash: res.txHash,
+      signerAddress,
+    };
+  }
+
+  async fundRelayerTankOnChain(
+    tenantId: string,
+    chainId: number,
+    amountNative: number
+  ): Promise<OnChainTankFundResult> {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    if (chain.vmType !== 'EVM') {
+      throw new Error('Direct SponsorRelayerVault funding applies to EVM chains. On TRON, stake TRX in your Fee Wallet for Energy.');
+    }
+    const amt = Number(amountNative);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      throw new Error(`Enter a positive ${chain.nativeSymbol} amount.`);
+    }
+    const pk = this.getEffectiveRelayerKey(chainId);
+    if (!pk) {
+      throw new Error(`Create and fund a ${chain.shortName} Fee Wallet first.`);
+    }
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('Blocked unsafe or private RPC URL.');
+    }
+
+    const res = await fundRelayerTenantTankOnChain({
+      rpcUrl: chain.rpcUrl,
+      privateKey: pk,
+      chainId,
+      nativeSymbol: chain.nativeSymbol,
+      relayerVaultAddress: chain.relayerVaultAddress,
+      tenantId: tenant.id,
+      amountNative: amt,
+    });
+
+    const nativePrice = getCachedNativePrices([chain.nativeSymbol])[chain.nativeSymbol.toUpperCase()]?.usd || 0;
+    const usdEquiv = nativePrice > 0 ? Number((amt * nativePrice).toFixed(2)) : 0;
+    if (usdEquiv > 0) {
+      tenant.sponsorPolicy.tankBalanceUsd = Number(
+        (tenant.sponsorPolicy.tankBalanceUsd + usdEquiv).toFixed(2)
+      );
+    }
+
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId,
+      tenantId: tenant.id,
+      summary: `Deposited ${amt} ${chain.nativeSymbol}${usdEquiv > 0 ? ` (~$${usdEquiv})` : ''} on-chain into SponsorRelayerVault for ${tenant.name}`,
+      txHash: res.txHash,
+      feeSponsoredUsd: 0,
+      executionMode: 'on-chain',
+    });
+    this.persistStore();
+    await this.refreshChainFeeWalletBalance(chainId).catch(() => undefined);
+
+    return {
+      chainId,
+      tenantId: tenant.id,
+      txHash: res.txHash,
+      amountNative: res.amountNative,
+      nativeSymbol: chain.nativeSymbol,
+      tankBalanceNative: res.tankBalanceNative,
+    };
+  }
+
+  private async maybeSendAlertEmail(alertKey: string, subject: string, bodyText: string): Promise<boolean> {
+    const cfg = this.store.automationConfig;
+    const to = cfg.alertEmail.trim();
+    if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return false;
+
+    const cooldownMs = Math.max(1, cfg.alertCooldownHours) * 60 * 60 * 1000;
+    const lastSent = this.lastAlertSentAt.get(alertKey) || 0;
+    if (Date.now() - lastSent < cooldownMs) return false;
+
+    const { config: smtp } = resolveEffectiveSmtp(this.store.smtpConfig);
+    if (!smtp.enabled || !smtp.host) return false;
+
+    const escapeHtml = (s: string) =>
+      s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const result = await sendMailViaSmtp(this.store.smtpConfig, {
+      to,
+      subject,
+      kind: 'test',
+      text: bodyText,
+      html: `<div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;"><h2 style="margin:0 0 12px;color:#0f172a;font-size:18px;">${escapeHtml(subject)}</h2><p style="margin:0;color:#334155;font-size:14px;line-height:1.6;">${escapeHtml(bodyText).replace(/\n/g, '<br/>')}</p></div>`,
+    });
+    this.store.mailLogs = [result, ...this.store.mailLogs].slice(0, 60);
+    if (result.status === 'sent') {
+      this.lastAlertSentAt.set(alertKey, Date.now());
+      return true;
+    }
+    return false;
+  }
+
+  async runAutomationCycle(opts: { force?: boolean; triggerBackup?: boolean } = {}): Promise<{
+    checkedChains: number;
+    alertsCreated: number;
+    backupCreated: boolean;
+  }> {
+    const cfg = this.store.automationConfig;
+    if (!opts.force && !cfg.enabled) {
+      return { checkedChains: 0, alertsCreated: 0, backupCreated: false };
+    }
+
+    const activeChains = this.store.chains.filter((c) => c.status === 'active');
+    let alertsCreated = 0;
+
+    // 1. Refresh prices so low-balance USD threshold is accurate
+    await this.refreshMarketPrices().catch(() => undefined);
+    const nativePrices = getCachedNativePrices([...this.store.chains.map((c) => c.nativeSymbol), 'USDC']);
+
+    // 2. Ping active RPCs & check funded fee wallets
+    for (const chain of activeChains) {
+      const ping = await this.pingChainRpc(chain.chainId).catch(() => null);
+      if (ping && !ping.ok) {
+        const emailed = await this.maybeSendAlertEmail(
+          `rpc-down:${chain.chainId}`,
+          `ArzRail Alert: ${chain.shortName} RPC unreachable`,
+          `Your ${chain.name} RPC endpoint (${chain.rpcUrl}) failed its automated health check.\nError: ${ping.error || 'Timeout'}\nChecked at: ${ping.checkedAt}`
+        );
+        this.pushAlert({
+          kind: 'rpc-down',
+          chainId: chain.chainId,
+          message: `${chain.shortName} RPC unreachable: ${ping.error || 'Timeout'}`,
+          emailed,
+        });
+        alertsCreated += 1;
+      }
+
+      const cw = this.buildChainFeeWalletsPublic()[chain.chainId];
+      if (cw?.address && cw.hasPrivateKey) {
+        const updated = await this.refreshChainFeeWalletBalance(chain.chainId).catch(() => null);
+        if (updated && updated.nativeBalance !== null && cfg.lowBalanceThresholdUsd > 0) {
+          const price = nativePrices[chain.nativeSymbol]?.usd || 0;
+          const usdValue = updated.nativeBalance * price;
+          if (price > 0 && usdValue < cfg.lowBalanceThresholdUsd) {
+            const emailed = await this.maybeSendAlertEmail(
+              `low-gas:${chain.chainId}`,
+              `ArzRail Alert: Low ${chain.nativeSymbol} Fee Wallet on ${chain.shortName}`,
+              `Your ${chain.shortName} Fee Wallet (${updated.address}) has ${updated.nativeBalance.toFixed(4)} ${chain.nativeSymbol} (~$${usdValue.toFixed(2)}), which is below your $${cfg.lowBalanceThresholdUsd.toFixed(2)} alert threshold.\nTop it up via Chains & Adapters → Deposit QR to keep user transactions free.`
+            );
+            this.pushAlert({
+              kind: 'low-gas',
+              chainId: chain.chainId,
+              message: `${chain.shortName} Fee Wallet low: ${updated.nativeBalance.toFixed(4)} ${chain.nativeSymbol} (~$${usdValue.toFixed(2)})`,
+              emailed,
+            });
+            alertsCreated += 1;
+          }
+        }
+      }
+    }
+
+    // 3. Optional Sponsor Tank auto-sync
+    if (cfg.autoSyncSponsorTanks) {
+      this.syncSponsorTanksToWallets();
+    }
+
+    // 4. Optional scheduled backup
+    let backupCreated = false;
+    const backupDue =
+      opts.triggerBackup ||
+      (cfg.autoBackupEnabled &&
+        (!this.store.lastAutoBackupAt ||
+          Date.now() - new Date(this.store.lastAutoBackupAt).getTime() >=
+            cfg.backupIntervalHours * 60 * 60 * 1000));
+    if (backupDue) {
+      try {
+        this.createLocalBackup('auto');
+        backupCreated = true;
+      } catch (err) {
+        this.pushAlert({
+          kind: 'backup-fail',
+          message: `Auto-backup failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
+          emailed: false,
+        });
+        alertsCreated += 1;
+      }
+    }
+
+    this.store.lastAutoCheckAt = new Date().toISOString();
+    this.persistStore();
+    return { checkedChains: activeChains.length, alertsCreated, backupCreated };
   }
 
   updateChecklistItem(itemId: string, checked: boolean, note?: string): Record<string, ChecklistItemState> {
@@ -1122,7 +2211,7 @@ class ArzRailEngineStore {
   ): Promise<WebhookDeliveryRecord> {
     const timestamp = Math.floor(Date.now() / 1000);
     const bodyStr = JSON.stringify({ event: eventType, tenantId: tenant.id, timestamp, ...payload });
-    const signingKey = `${tenant.webhookSecretHint}:${this.getActiveEscrowSigner().wallet.address.slice(0, 12)}`;
+    const signingKey = this.getOrCreateTenantWebhookSecret(tenant.id);
     const sigHex = crypto
       .createHmac('sha256', signingKey)
       .update(`${timestamp}.${bodyStr}`)
@@ -1651,6 +2740,8 @@ class ArzRailEngineStore {
       ])
     );
 
+    const realSecret = `whsec_${crypto.randomBytes(32).toString('hex')}`;
+    const nowIso = new Date().toISOString();
     const tenant: TenantApp = {
       id,
       name: cleanName,
@@ -1675,11 +2766,13 @@ class ArzRailEngineStore {
         sponsorEscrow: true,
       },
       webhookUrl: input.webhookUrl?.trim() || '',
-      webhookSecretHint: `whsec_...${crypto.randomBytes(2).toString('hex')}`,
+      webhookSecretHint: `whsec_...${realSecret.slice(-6)}`,
+      webhookSecretRotatedAt: nowIso,
       escrowSignerAddress: this.getActiveEscrowSigner().wallet.address,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
     };
 
+    this.store.tenantWebhookSecrets[id] = encryptSecret(realSecret);
     this.store.tenants.push(tenant);
     this.pushEvent({
       type: 'ADMIN_ACTION',

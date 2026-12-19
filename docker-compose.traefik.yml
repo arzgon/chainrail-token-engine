@@ -1,0 +1,54 @@
+# ==============================================================================
+# ArzRail Traefik Reverse Proxy Overlay
+# ==============================================================================
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
+#
+# Configure these variables in your .env file:
+#   TRAEFIK_NETWORK=traefik            # Name of your existing external Traefik Docker network
+#   TRAEFIK_ENTRYPOINT=websecure       # Your Traefik HTTPS entrypoint name
+#   TRAEFIK_CERTRESOLVER=letsencrypt   # Your Traefik certResolver name
+#   WALLET_DOMAIN=wallet.example.com   # Public hostname routed to ArzRail
+#   ADMIN_ALLOWED_IPS=10.0.0.0/8,192.168.1.0/24  # Optional comma-separated IP allowlist for /admin
+# ==============================================================================
+
+services:
+  arzrail:
+    ports: []
+    environment:
+      APP_URL: "https://${WALLET_DOMAIN:-wallet.example.com}"
+      SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
+    networks:
+      - arzrail_net
+      - traefik_proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-traefik}"
+      # Main HTTPS router for End-User Wallet & API
+      - "traefik.http.routers.arzrail.rule=Host(`${WALLET_DOMAIN:-wallet.example.com}`)"
+      - "traefik.http.routers.arzrail.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.arzrail.tls=true"
+      - "traefik.http.routers.arzrail.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.arzrail.service=arzrail-svc"
+      - "traefik.http.routers.arzrail.middlewares=arzrail-sec-headers"
+      # Dedicated /admin router with optional IP allowlist middleware
+      - "traefik.http.routers.arzrail-admin.rule=Host(`${WALLET_DOMAIN:-wallet.example.com}`) && PathPrefix(`/admin`)"
+      - "traefik.http.routers.arzrail-admin.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.arzrail-admin.tls=true"
+      - "traefik.http.routers.arzrail-admin.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.arzrail-admin.priority=100"
+      - "traefik.http.routers.arzrail-admin.service=arzrail-svc"
+      - "traefik.http.routers.arzrail-admin.middlewares=arzrail-sec-headers"
+      # Security headers middleware
+      - "traefik.http.middlewares.arzrail-sec-headers.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.arzrail-sec-headers.headers.stsIncludeSubdomains=true"
+      - "traefik.http.middlewares.arzrail-sec-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.arzrail-sec-headers.headers.browserXssFilter=true"
+      - "traefik.http.middlewares.arzrail-sec-headers.headers.referrerPolicy=strict-origin-when-cross-origin"
+      # Service port
+      - "traefik.http.services.arzrail-svc.loadbalancer.server.port=${PORT:-3000}"
+
+networks:
+  traefik_proxy:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik}

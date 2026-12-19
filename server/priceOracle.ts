@@ -67,7 +67,7 @@ export async function fetchLiveNativePrices(
       symbols
         .map((s) => s.trim().toUpperCase())
         .filter(Boolean)
-        .concat(['ETH', 'POL', 'TRX', 'USDC'])
+        .concat(['ETH', 'POL', 'TRX', 'BNB', 'AVAX', 'USDC'])
     )
   );
 

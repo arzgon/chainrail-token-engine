@@ -15,6 +15,8 @@ import {
   RotateCcw,
   Save,
   Search,
+  Wand2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { api, setAdminBearerToken } from '../api';
 import type { PlatformSnapshot } from '../types';
@@ -25,6 +27,7 @@ interface ChecklistViewProps {
   onSnapshot: (s: PlatformSnapshot) => void;
   onNavigate: (tab: string) => void;
   envPasscodeLocked: boolean;
+  onOpenWizard?: () => void;
 }
 
 type ChecklistFilter = 'all' | 'remaining' | 'done' | 'auto' | 'manual';
@@ -56,6 +59,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   onSnapshot,
   onNavigate,
   envPasscodeLocked,
+  onOpenWizard,
 }) => {
   const [filter, setFilter] = useState<ChecklistFilter>('all');
   const [query, setQuery] = useState('');
@@ -199,7 +203,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
           ? `Fee wallet ready on ${feeWalletChains.length} of ${activeChains.length} active chain${activeChains.length === 1 ? '' : 's'}. Deposit a small working balance (e.g. POL, ETH, or TRX) to cover user fees.`
           : 'No Fee Wallet created yet. Open Chains & Adapters and click Create Fee Wallet on each chain you want to support.',
         steps: [
-          'Open Chains & Adapters and pick the network you want to support (Polygon, Base, Arbitrum, or TRON).',
+          'Open Chains & Adapters and pick any built-in network (Ethereum, BNB Chain, Polygon, Base, Arbitrum, Optimism, Avalanche, or TRON).',
           'Click Create Fee Wallet—the server generates a brand-new encrypted wallet on the fly.',
           'Click Deposit QR to scan/copy the public address and send a small working balance (like $20–$100 of native gas).',
           'Optional: click Backup Key inside the card (requires your admin passcode) to store a copy in your password manager.',
@@ -219,7 +223,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         summary: 'This is just a normal website API key (like a Google Maps key) that lets your server look up balances on the TRON network reliably without getting slowed down or blocked. Paste it directly on the TRON card in Chains & Adapters—no restart needed.',
         liveDetail: env.tronApiKeyConfigured
           ? 'TRON API key is configured (either encrypted in Admin vault or via TRON_PRO_API_KEY in .env).'
-          : 'Not set yet. Optional if you only use Polygon/Base/Arbitrum; strongly recommended if your users hold TRON (TRX / TRC-20) assets.',
+          : 'Not set yet. Optional if you only use EVM chains (Ethereum, BNB, Polygon, Base, Arbitrum, Optimism, Avalanche); strongly recommended if your users hold TRON (TRX / TRC-20) assets.',
         steps: [
           'Go to https://www.trongrid.io and create a free developer account.',
           'Open the API Keys section in your dashboard and click Create API Key.',
@@ -289,13 +293,13 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
             ? `Bytecode verified for Factory, Escrow & Relayer on ${contractVerifiedChains.map((c) => c.shortName).join(', ')}.`
             : 'No active chain has confirmed bytecode across Factory, Escrow Router, and Relayer Vault yet.',
         steps: [
-          'Inspect and export contracts from Smart Contracts (/contracts directory).',
-          'Deploy to target mainnet(s) via Foundry, Hardhat, or TronBox and verify source on Polygonscan/Basescan/Tronscan.',
-          'Open Chains & Adapters → Configure, paste each deployed address, and click Ping RPC to confirm bytecode exists.',
+          'EVM: Create & fund a Fee Wallet on any EVM chain card in Chains & Adapters, then click Deploy Platform Contracts—deploys all 3 contracts and auto-binds existing tenant escrow signers.',
+          'TRON: Create & fund a TRON Fee Wallet, then click Deploy TRON Factory directly on the TRON card.',
+          'Click Ping RPC to confirm live bytecode exists across deployed contracts.',
         ],
         hint: 'Once Factory, Escrow, and Relayer contracts all show bytecode present, ArzRail switches from ledger settlement to full on-chain contract verification.',
-        actionLabel: 'Smart Contracts',
-        actionTab: 'contracts',
+        actionLabel: 'Chains & Adapters',
+        actionTab: 'chains',
       },
       {
         id: 'relayer-gas-float-funded',
@@ -362,7 +366,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
           'Add SPF (v=spf1 mx -all) and DMARC (v=DMARC1; p=quarantine; rua=mailto:postmaster@yourdomain.com).',
           'Enable Strict TLS Cert Validation once valid Let’s Encrypt certificates are installed.',
         ],
-        hint: 'If your VPS host blocks outbound port 25, relay through an external provider (SES, Postmark, Brevo, or Resend) and start Compose app-only with docker compose up -d arzrail.',
+        hint: 'Use the live Check Mail DNS Records button inside SMTP & Mail to verify MX, SPF, DKIM, and DMARC instantly. If your VPS blocks outbound port 25, relay through SES/Postmark/Brevo/Resend.',
+        actionLabel: 'Check Mail DNS',
+        actionTab: 'mail',
         snippetLabel: 'Generate DKIM record',
         snippet: `docker exec -ti arzrail-mailserver setup config dkim`,
       },
@@ -430,8 +436,8 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
             ? 'No tokens deployed or imported yet.'
             : `${snapshot.tokens.length} token(s) registered, none have initialized liquidity pool reserves yet.`,
         steps: [
-          'Open Token Factory and deploy a new token (or use Import On-Chain for an existing mainnet ERC-20/TRC-20).',
-          'Initialize a Uniswap V3 (EVM) or SunSwap V3 (TRON) pool with real USDC & token reserves.',
+          'Open Token Factory → Fee Wallet (Auto) and deploy a real ERC-20 (EVM) or TRC-20 (TRON) straight from your funded Fee Wallet.',
+          'EVM Liquidity: Deposit USDC + gas to your Fee Wallet QR, then click Fund On-Chain (Uniswap V3) inside Token Factory to create & fund the pool automatically.',
           'Assign the token to your tenant in Tenants & Relayer so end-users see it by default.',
         ],
         hint: 'Token USD valuations inside the TrustWallet-style aggregate portfolio read directly from each token’s live liquidity pool reserve ratio.',
@@ -727,6 +733,24 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenWizard && (
+            <button
+              type="button"
+              onClick={onOpenWizard}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              Open Setup Wizard
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate('automation')}
+            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            Ops &amp; Automation
+          </button>
           <button
             type="button"
             disabled={busyAction !== null}

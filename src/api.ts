@@ -1,11 +1,20 @@
 import type {
+  AlertLogRecord,
+  AutomationConfig,
+  BackupFileInfo,
   ChainAdapter,
   ChainFeeWalletPublic,
   ChecklistItemState,
+  DeployContractsResult,
   DeployedToken,
+  DomainDiagnosticsResult,
   LedgerEvent,
   MailDeliveryRecord,
   NativePriceQuote,
+  OnChainEscrowBindResult,
+  OnChainPoolResult,
+  OnChainTankFundResult,
+  OnChainTokenActionResult,
   PlatformSnapshot,
   RpcPingResult,
   SmartWalletAccount,
@@ -272,6 +281,127 @@ export const api = {
       }
     ),
 
+  deployPlatformContracts: (chainId: number) =>
+    request<{ result: DeployContractsResult; snapshot: PlatformSnapshot }>(
+      `/api/v1/chains/${chainId}/deploy-contracts`,
+      { method: 'POST' }
+    ),
+
+  deployTokenOnChain: (payload: {
+    tenantId: string;
+    chainId: number;
+    name: string;
+    symbol: string;
+    decimals: number;
+    initialSupply: number;
+    maxSupply: number;
+    mintable: boolean;
+  }) =>
+    request<{ token: DeployedToken; snapshot: PlatformSnapshot }>('/api/v1/tokens/deploy-onchain', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getAutomationStatus: () =>
+    request<{
+      automationConfig: AutomationConfig;
+      alertLogs: AlertLogRecord[];
+      lastAutoCheckAt: string | null;
+      lastAutoBackupAt: string | null;
+      totalFundedFeeUsd: number;
+      backups: BackupFileInfo[];
+    }>('/api/v1/admin/automation'),
+
+  updateAutomationConfig: (patch: Partial<AutomationConfig>) =>
+    request<{ automationConfig: AutomationConfig; snapshot: PlatformSnapshot }>(
+      '/api/v1/admin/automation',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  runAutomationNow: (triggerBackup = false) =>
+    request<{
+      result: { checkedChains: number; alertsCreated: number; backupCreated: boolean };
+      backups: BackupFileInfo[];
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/admin/automation/run', {
+      method: 'POST',
+      body: JSON.stringify({ triggerBackup }),
+    }),
+
+  syncSponsorTanks: () =>
+    request<{
+      result: { totalFundedFeeUsd: number; updatedTenants: number };
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/admin/sponsor-tanks/sync', { method: 'POST' }),
+
+  createLocalBackup: () =>
+    request<{ backup: BackupFileInfo; backups: BackupFileInfo[]; snapshot: PlatformSnapshot }>(
+      '/api/v1/admin/backups',
+      { method: 'POST' }
+    ),
+
+  downloadLocalBackup: async (filename: string): Promise<void> => {
+    const headers: Record<string, string> = {};
+    if (adminBearerToken) headers.Authorization = `Bearer ${adminBearerToken}`;
+    const res = await fetch(`/api/v1/admin/backups/${encodeURIComponent(filename)}`, { headers });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data?.error || `Failed to download backup (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  deleteLocalBackup: (filename: string) =>
+    request<{ backups: BackupFileInfo[] }>(
+      `/api/v1/admin/backups/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' }
+    ),
+
+  restoreFromBackup: (payload: { adminPassword: string; filename?: string; backupData?: unknown }) =>
+    request<{
+      result: { preRestoreFile: string };
+      backups: BackupFileInfo[];
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/admin/backups/restore', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  runDnsDiagnostics: (payload: { mailDomain?: string | null; walletUrl?: string | null }) =>
+    request<DomainDiagnosticsResult>('/api/v1/admin/diagnostics/dns', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  revealWebhookSecret: (tenantId: string, adminPassword: string) =>
+    request<{ rawSecret: string; hint: string }>(
+      `/api/v1/tenants/${tenantId}/webhook-secret/reveal`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ adminPassword }),
+      }
+    ),
+
+  rotateWebhookSecret: (tenantId: string, adminPassword: string) =>
+    request<{ rawSecret: string; hint: string; rotatedAt: string; snapshot: PlatformSnapshot }>(
+      `/api/v1/tenants/${tenantId}/webhook-secret/rotate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ adminPassword }),
+      }
+    ),
+
   createTenant: (payload: {
     name: string;
     category: string;
@@ -298,6 +428,48 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ amountUsd }),
     }),
+
+  bindEscrowSignerOnChain: (tenantId: string, chainId?: number) =>
+    request<{ result: OnChainEscrowBindResult; snapshot: PlatformSnapshot }>(
+      `/api/v1/tenants/${tenantId}/bind-escrow-onchain`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ chainId }),
+      }
+    ),
+
+  fundRelayerTankOnChain: (tenantId: string, chainId: number, amountNative: number) =>
+    request<{ result: OnChainTankFundResult; snapshot: PlatformSnapshot }>(
+      `/api/v1/tenants/${tenantId}/fund-tank-onchain`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ chainId, amountNative }),
+      }
+    ),
+
+  fundPoolOnChain: (
+    tokenId: string,
+    payload: { usdcReserve: number; tokenReserve: number; feeTierBps: 500 | 3000 | 10000 }
+  ) =>
+    request<{ token: DeployedToken; result: OnChainPoolResult; snapshot: PlatformSnapshot }>(
+      `/api/v1/tokens/${tokenId}/fund-pool-onchain`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  tokenActionOnChain: (
+    tokenId: string,
+    action: { type: 'pause' } | { type: 'unpause' } | { type: 'mint'; amount: number } | { type: 'burn'; amount: number }
+  ) =>
+    request<{ token: DeployedToken; result: OnChainTokenActionResult; snapshot: PlatformSnapshot }>(
+      `/api/v1/tokens/${tokenId}/admin-action-onchain`,
+      {
+        method: 'POST',
+        body: JSON.stringify(action),
+      }
+    ),
 
   testTenantWebhook: (tenantId: string) =>
     request<{ record: WebhookDeliveryRecord; snapshot: PlatformSnapshot }>(

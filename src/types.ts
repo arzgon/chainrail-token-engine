@@ -1,4 +1,12 @@
-export type ChainRole = 'Primary Hub' | 'L2 Expansion' | 'TVM Network' | 'Testnet' | 'Custom Plugin';
+export type ChainRole =
+  | 'Primary Hub'
+  | 'Settlement L1'
+  | 'High-Volume L1'
+  | 'Fast Finality L1'
+  | 'L2 Expansion'
+  | 'TVM Network'
+  | 'Testnet'
+  | 'Custom Plugin';
 export type ChainStatus = 'active' | 'standby' | 'paused';
 export type VMType = 'EVM' | 'TRON';
 
@@ -52,6 +60,8 @@ export interface TenantApp {
   sponsorPolicy: FeeSponsorPolicy;
   webhookUrl: string;
   webhookSecretHint: string;
+  hasWebhookSecret?: boolean;
+  webhookSecretRotatedAt?: string | null;
   escrowSignerAddress: string;
   createdAt: string;
 }
@@ -240,6 +250,7 @@ export interface ChainFeeWalletPublic {
   hasRpcApiKey: boolean;
   rpcApiKeySource: 'admin' | 'env' | 'none';
   nativeBalance: number | null;
+  usdcBalance?: number | null;
   lastBalanceCheckAt: string | null;
   balanceError?: string;
   createdAt: string | null;
@@ -296,6 +307,107 @@ export interface ChecklistItemState {
   updatedAt: string;
 }
 
+export interface AutomationConfig {
+  enabled: boolean;
+  balanceCheckIntervalMinutes: number;
+  lowBalanceThresholdUsd: number;
+  alertEmail: string;
+  alertCooldownHours: number;
+  autoBackupEnabled: boolean;
+  backupIntervalHours: number;
+  maxLocalBackups: number;
+  autoSyncSponsorTanks: boolean;
+}
+
+export interface AlertLogRecord {
+  id: string;
+  kind: 'low-gas' | 'rpc-down' | 'backup-ok' | 'backup-fail' | 'contract-deploy' | 'tank-sync';
+  chainId?: number;
+  message: string;
+  emailed: boolean;
+  timestamp: string;
+}
+
+export interface BackupFileInfo {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+  kind: 'auto' | 'manual' | 'pre-restore';
+}
+
+export interface DnsCheckRecord {
+  type: 'MX' | 'SPF' | 'DKIM' | 'DMARC' | 'A/AAAA' | 'CNAME' | 'HTTPS';
+  host: string;
+  status: 'pass' | 'warn' | 'fail';
+  found: string;
+  expected: string;
+}
+
+export interface DomainDiagnosticsResult {
+  checkedAt: string;
+  mailDomain: string | null;
+  walletHost: string | null;
+  records: DnsCheckRecord[];
+  summary: {
+    passed: number;
+    warned: number;
+    failed: number;
+  };
+}
+
+export interface DeployContractsResult {
+  chainId: number;
+  vmType?: VMType;
+  factoryAddress: string;
+  escrowRouterAddress: string;
+  relayerVaultAddress: string;
+  deployerAddress: string;
+  txHashes: {
+    factory: string;
+    escrow: string;
+    relayer: string;
+  };
+  gasCostNative: string;
+  nativeSymbol: string;
+  escrowBoundTenants?: number;
+  ping?: RpcPingResult;
+}
+
+export interface OnChainPoolResult {
+  poolAddress: string;
+  positionTokenId: string;
+  txHash: string;
+  positionManagerAddress: string;
+  gasCostNative: string;
+  nativeSymbol: string;
+  usdcReserve: number;
+  tokenReserve: number;
+  feeTierBps: 500 | 3000 | 10000;
+}
+
+export interface OnChainTokenActionResult {
+  txHash: string;
+  action: 'pause' | 'unpause' | 'mint' | 'burn';
+  amount?: number;
+  feeDisplay?: string;
+}
+
+export interface OnChainTankFundResult {
+  chainId: number;
+  tenantId: string;
+  txHash: string;
+  amountNative: string;
+  nativeSymbol: string;
+  tankBalanceNative: string;
+}
+
+export interface OnChainEscrowBindResult {
+  tenantId: string;
+  chainId: number;
+  txHash: string;
+  signerAddress: string;
+}
+
 export interface PlatformSnapshot {
   chains: ChainAdapter[];
   tenants: TenantApp[];
@@ -314,4 +426,10 @@ export interface PlatformSnapshot {
   checklistState?: Record<string, ChecklistItemState>;
   rpcChecks?: Record<number, RpcPingResult>;
   chainWallets?: Record<number, ChainFeeWalletPublic>;
+  automationConfig?: AutomationConfig;
+  alertLogs?: AlertLogRecord[];
+  lastAutoCheckAt?: string | null;
+  lastAutoBackupAt?: string | null;
+  totalFundedFeeUsd?: number;
+  compiledContractsReady?: boolean;
 }
