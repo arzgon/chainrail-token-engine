@@ -170,27 +170,65 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
   const envRows = [
     {
       name: 'ADMIN_PASSCODE',
-      configured: env.adminPasscodeViaEnv,
-      purpose: 'The master password to unlock this /admin dashboard (overrides the password chosen in the setup screen).',
-      rec: 'Pick a long 24+ character password in .env before putting /admin on the public internet.',
+      status: env.adminPasscodeViaEnv
+        ? 'ok'
+        : env.adminPasscodeBootstrapped
+          ? 'ok'
+          : 'warn',
+      statusLabel: env.adminPasscodeViaEnv
+        ? 'Locked in .env'
+        : env.adminPasscodeBootstrapped
+          ? 'Protected (UI Passcode)'
+          : 'Not Set',
+      purpose:
+        'Master password for this /admin dashboard. Your UI-claimed scrypt passcode is already stored securely on the server.',
+      rec: 'Optional in .env: set a 24+ char ADMIN_PASSCODE only if you want an immutable override or env-based recovery path.',
     },
     {
       name: 'ESCROW_SIGNER_KEY',
-      configured: env.escrowSignerConfigured,
-      purpose: 'Digital rubber stamp (holds NO money). Used to prove that escrow payout approvals genuinely came from your server.',
-      rec: 'Generate one random 0x hex key once, save it in .env + a password manager, and keep it unchanged forever.',
+      status: env.escrowSignerConfigured ? 'ok' : 'warn',
+      statusLabel:
+        env.escrowSignerSource === 'env'
+          ? 'Locked in .env'
+          : env.escrowSignerConfigured
+            ? 'Configured (Admin Vault)'
+            : 'Temporary (Generate in UI)',
+      purpose:
+        'Digital approval stamp (holds NO money). Proves escrow payout approvals genuinely came from your server.',
+      rec: 'Automated in Chains & Adapters (click Generate Permanent Stamp). Setting in .env is optional.',
     },
     {
       name: 'RELAYER_PRIVATE_KEY',
-      configured: env.relayerKeyConfigured,
-      purpose: 'Petty-cash wallet that pays tiny network fees so your end-users can send and swap coins for free.',
-      rec: 'Use a brand-new wallet with only a small balance (e.g. $20–$100 of POL/ETH). Never use a personal savings wallet.',
+      status: env.relayerKeyConfigured ? 'ok' : 'warn',
+      statusLabel:
+        env.relayerFeeWalletCount > 0
+          ? `Automated (${env.relayerFeeWalletCount} Fee Wallet${env.relayerFeeWalletCount === 1 ? '' : 's'})`
+          : env.relayerEnvConfigured
+            ? 'Configured (.env fallback)'
+            : 'Create in Chains & Adapters',
+      purpose:
+        'Legacy single-wallet .env fallback for paying EVM gas fees. Replaced by isolated per-chain encrypted Fee Wallets managed right in Admin.',
+      rec: 'No .env needed. Create a Fee Wallet per chain in Chains & Adapters, fund only a small working float, and cap dailyBudgetUsd per tenant.',
     },
     {
       name: 'TRON_PRO_API_KEY',
-      configured: env.tronApiKeyConfigured,
-      purpose: 'Free website API key (holds NO money, like a Google Maps key) for fast, reliable TRON balance checks.',
-      rec: 'Grab one free from trongrid.io to prevent slowdowns if your users hold TRON (TRX / TRC-20). Optional otherwise.',
+      status: env.tronApiKeyConfigured ? 'ok' : 'optional',
+      statusLabel: env.tronEnvApiKeyConfigured
+        ? 'Configured (.env)'
+        : env.tronApiKeyConfigured
+          ? 'Configured (Admin Vault)'
+          : 'Optional (TRON only)',
+      purpose:
+        'Free API key (holds NO money) for faster, rate-limit-free TRON balance checks.',
+      rec: 'Optional: paste directly on any TRON card in Chains & Adapters (no restart or .env edit needed).',
+    },
+    {
+      name: 'SETTINGS_ENCRYPTION_KEY',
+      status: 'ok',
+      statusLabel: env.vaultKeyViaEnv ? 'Locked in .env' : 'Auto-Generated (data/.vault-key)',
+      purpose:
+        'AES-256-GCM master key that encrypts every Fee Wallet key, Approval Stamp, SMTP password, webhook secret, and API key at rest.',
+      rec: 'Works automatically via data/.vault-key inside your Docker volume. Back up /app/data or optionally pin in .env.',
     },
   ];
 
@@ -251,24 +289,24 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
             <div className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs leading-relaxed">
                 <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-                  <div className="font-semibold text-slate-900">ESCROW_SIGNER_KEY</div>
-                  <div className="text-slate-500">Digital approval stamp · Holds no money</div>
+                  <div className="font-semibold text-slate-900">Approval Stamp (No .env Needed)</div>
+                  <div className="text-slate-500">Digital seal · Holds no money</div>
                   <p className="text-slate-600">
-                    Signs off when held funds can be released. Generate a random string once, save it in <code className="font-mono">.env</code>, and back it up.
+                    Generated in one click in <strong>Chains &amp; Adapters</strong> and saved in your encrypted server vault. <code className="font-mono">ESCROW_SIGNER_KEY</code> in <code className="font-mono">.env</code> is optional.
                   </p>
                 </div>
                 <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-                  <div className="font-semibold text-slate-900">RELAYER_PRIVATE_KEY</div>
-                  <div className="text-slate-500">Petty-cash card · Keep small balance</div>
+                  <div className="font-semibold text-slate-900">Per-Chain Fee Wallets (Automated)</div>
+                  <div className="text-slate-500">Petty-cash gas float · Encrypted per chain</div>
                   <p className="text-slate-600">
-                    Pays pennies in blockchain fees so users pay $0. Use a fresh wallet with only working gas money inside—never a main treasury.
+                    Created automatically in <strong>Chains &amp; Adapters</strong> with a Deposit QR—no <code className="font-mono">RELAYER_PRIVATE_KEY</code> needed in <code className="font-mono">.env</code>. Just fund gas and set daily caps.
                   </p>
                 </div>
                 <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-                  <div className="font-semibold text-slate-900">TRON_PRO_API_KEY</div>
-                  <div className="text-slate-500">Free speed-pass · Holds no money</div>
+                  <div className="font-semibold text-slate-900">TRON API Key (Optional Speed-Pass)</div>
+                  <div className="text-slate-500">Read-only key · Holds no money</div>
                   <p className="text-slate-600">
-                    A free API key from <code className="font-mono">trongrid.io</code> so TRON balance checks stay fast. Safe to leave blank if not using TRON.
+                    Free key from <code className="font-mono">trongrid.io</code> pasted directly onto any TRON card—safe to skip if you only use EVM networks.
                   </p>
                 </div>
               </div>
@@ -289,13 +327,17 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
                           {row.name}
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap">
-                          {row.configured ? (
+                          {row.status === 'ok' ? (
                             <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                              <ShieldCheck className="w-3.5 h-3.5" /> Configured
+                              <ShieldCheck className="w-3.5 h-3.5" /> {row.statusLabel}
+                            </span>
+                          ) : row.status === 'optional' ? (
+                            <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
+                              {row.statusLabel}
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
-                              <AlertTriangle className="w-3.5 h-3.5" /> Not Set in .env
+                              <AlertTriangle className="w-3.5 h-3.5" /> {row.statusLabel}
                             </span>
                           )}
                         </td>

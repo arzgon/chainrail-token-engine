@@ -1056,16 +1056,23 @@ class ArzRailEngineStore {
 
   getSnapshot(): PlatformSnapshot {
     const rawRelayerKey = process.env.RELAYER_PRIVATE_KEY?.trim() || '';
+    const hasEnvRelayerKey = Boolean(rawRelayerKey && /^0x[0-9a-fA-F]{64}$/.test(rawRelayerKey));
     const rawAdminPass = process.env.ADMIN_PASSCODE?.trim() || '';
     const rawTronKey = process.env.TRON_PRO_API_KEY?.trim() || '';
     const activeSigner = this.getActiveEscrowSigner();
     const chainWallets = this.buildChainFeeWalletsPublic();
+    const feeWalletEntries = Object.values(chainWallets);
+    const relayerFeeWalletCount = feeWalletEntries.filter(
+      (w) => w.source === 'admin-generated' || w.source === 'admin-imported'
+    ).length;
+    const relayerFundedWalletCount = feeWalletEntries.filter(
+      (w) => w.hasPrivateKey && typeof w.nativeBalance === 'number' && w.nativeBalance > 0
+    ).length;
     const anyRelayerConfigured =
-      Boolean(rawRelayerKey && /^0x[0-9a-fA-F]{64}$/.test(rawRelayerKey)) ||
-      Object.values(chainWallets).some((w) => w.hasPrivateKey);
+      hasEnvRelayerKey || feeWalletEntries.some((w) => w.hasPrivateKey);
     const anyTronKeyConfigured =
       rawTronKey.length > 0 ||
-      Object.values(chainWallets).some((w) => w.vmType === 'TRON' && w.hasRpcApiKey);
+      feeWalletEntries.some((w) => w.vmType === 'TRON' && w.hasRpcApiKey);
     const chainSymbols = this.store.chains.map((c) => c.nativeSymbol);
     const nativePrices = getCachedNativePrices([...chainSymbols, 'USDC']);
 
@@ -1111,10 +1118,15 @@ class ArzRailEngineStore {
       escrowSignerAddress: activeSigner.wallet.address,
       enterpriseStatus: {
         adminPasscodeViaEnv: rawAdminPass.length > 0,
+        adminPasscodeBootstrapped: Boolean(this.store.adminCredHash),
         escrowSignerConfigured: activeSigner.source !== 'temporary',
         escrowSignerSource: activeSigner.source,
         relayerKeyConfigured: anyRelayerConfigured,
+        relayerEnvConfigured: hasEnvRelayerKey,
+        relayerFeeWalletCount,
+        relayerFundedWalletCount,
         tronApiKeyConfigured: anyTronKeyConfigured,
+        tronEnvApiKeyConfigured: rawTronKey.length > 0,
         vaultKeyViaEnv: isEncryptionKeyViaEnv(),
         nodeEnv: process.env.NODE_ENV || 'development',
         storePath: STORE_FILE,
@@ -2007,7 +2019,13 @@ class ArzRailEngineStore {
   }
 
   resetChecklistManual(): Record<string, ChecklistItemState> {
-    this.store.checklistState = {};
+    const preserved: Record<string, ChecklistItemState> = {};
+    for (const [key, val] of Object.entries(this.store.checklistState)) {
+      if (key.startsWith('econ-')) {
+        preserved[key] = val;
+      }
+    }
+    this.store.checklistState = preserved;
     this.persistStore();
     return this.store.checklistState;
   }

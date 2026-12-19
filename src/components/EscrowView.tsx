@@ -190,7 +190,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
           </h1>
           <p className="mt-1 text-sm text-slate-600 max-w-2xl">
             Lock ERC-20 (Ethereum, BNB, Polygon, Base, Arbitrum, Optimism, Avalanche) or TRC-20 (TRON) tokens into non-custodial escrow and release
-            payouts upon verified EIP-712/TIP-712 backend signatures, relayed gaslessly via your Sponsor Tank or on-chain when <code className="font-mono text-xs">RELAYER_PRIVATE_KEY</code> is set.
+            payouts upon verified EIP-712/TIP-712 backend signatures, relayed automatically via your chain&apos;s encrypted Fee Wallet (or optional <code className="font-mono text-xs">RELAYER_PRIVATE_KEY</code> fallback).
           </p>
         </div>
         <div className="text-xs font-mono text-slate-600 bg-white border border-slate-200 rounded-lg px-3 py-2 shrink-0">
@@ -207,12 +207,14 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
       >
         <span className="font-semibold">
           {snapshot.enterpriseStatus.escrowSignerConfigured
-            ? 'Enterprise Signer Active:'
-            : 'Ephemeral Signer Warning:'}
+            ? snapshot.enterpriseStatus.escrowSignerSource === 'env'
+              ? 'Permanent Signer Active (.env):'
+              : 'Permanent Signer Active (Encrypted Admin Vault):'
+            : 'Temporary Signer Warning:'}
         </span>{' '}
         {snapshot.enterpriseStatus.escrowSignerConfigured
-          ? 'ESCROW_SIGNER_KEY is pinned in server environment. EIP-712 (EVM) and TIP-712 (TRON) typed-data signatures include chainId, verifyingContract, incrementing nonce, and 24-hour deadline for replay protection.'
-          : 'ESCROW_SIGNER_KEY is not set in .env — this authorized signer address will rotate on container restart. Set ESCROW_SIGNER_KEY in .env and match it in EscrowSettlementRouter.sol before going live.'}
+          ? 'Your approval stamp persists across restarts. EIP-712 (EVM) and TIP-712 (TRON) typed-data signatures include chainId, verifyingContract, incrementing nonce, and 24-hour deadline for replay protection.'
+          : 'This approval stamp is temporary and will rotate on container restart. Open Chains & Adapters and click Generate Permanent Stamp (no .env edit required).'}
       </div>
 
       {error && (

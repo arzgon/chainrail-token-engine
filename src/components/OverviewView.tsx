@@ -58,25 +58,29 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snapshot, onNavigate
   const readinessItems = [
     {
       id: 'signer',
-      title: 'Persistent Escrow Signer (ESCROW_SIGNER_KEY)',
+      title: 'Platform Approval Stamp (Escrow Signer)',
       ready: envStatus.escrowSignerConfigured,
       detail: envStatus.escrowSignerConfigured
-        ? `Pinned key active (${shortHex(snapshot.escrowSignerAddress, 8, 6)})`
-        : 'Using ephemeral boot key — set ESCROW_SIGNER_KEY in .env so EIP-712/TIP-712 signers persist across restarts.',
-      actionLabel: 'Env Guide',
-      tab: 'api',
+        ? `Permanent stamp active (${shortHex(snapshot.escrowSignerAddress, 8, 6)}) · ${
+            envStatus.escrowSignerSource === 'env' ? 'locked in .env' : 'encrypted Admin Vault'
+          }`
+        : 'Temporary boot key — click Generate Permanent Stamp in Chains & Adapters so approvals persist across restarts.',
+      actionLabel: 'Chains & Adapters',
+      tab: 'chains',
     },
     {
       id: 'relayer',
-      title: 'On-Chain Relayer & TRON Grid Key',
-      ready: envStatus.relayerKeyConfigured && envStatus.tronApiKeyConfigured,
+      title: 'Per-Chain Fee Wallets (Automated Relayer)',
+      ready: envStatus.relayerKeyConfigured,
       detail:
-        envStatus.relayerKeyConfigured && envStatus.tronApiKeyConfigured
-          ? 'RELAYER_PRIVATE_KEY and TRON_PRO_API_KEY configured.'
-          : `Missing ${!envStatus.relayerKeyConfigured ? 'RELAYER_PRIVATE_KEY' : ''}${
-              !envStatus.relayerKeyConfigured && !envStatus.tronApiKeyConfigured ? ' and ' : ''
-            }${!envStatus.tronApiKeyConfigured ? 'TRON_PRO_API_KEY' : ''} in .env for production throughput.`,
-      actionLabel: 'Chain Bindings',
+        envStatus.relayerFeeWalletCount > 0
+          ? `${envStatus.relayerFeeWalletCount} encrypted Fee Wallet${envStatus.relayerFeeWalletCount === 1 ? '' : 's'} created (${envStatus.relayerFundedWalletCount} funded with gas).${
+              envStatus.tronApiKeyConfigured ? ' TRON API key active.' : ''
+            }`
+          : envStatus.relayerEnvConfigured
+            ? 'Using legacy RELAYER_PRIVATE_KEY fallback from .env.'
+            : 'No Fee Wallet created yet — create isolated per-chain Fee Wallets in Chains & Adapters (no .env needed).',
+      actionLabel: 'Manage Fee Wallets',
       tab: 'chains',
     },
     {

@@ -232,10 +232,15 @@ export interface MailDeliveryRecord {
 
 export interface EnterpriseEnvironmentStatus {
   adminPasscodeViaEnv: boolean;
+  adminPasscodeBootstrapped: boolean;
   escrowSignerConfigured: boolean;
   escrowSignerSource: 'env' | 'admin-generated' | 'admin-imported' | 'temporary';
   relayerKeyConfigured: boolean;
+  relayerEnvConfigured: boolean;
+  relayerFeeWalletCount: number;
+  relayerFundedWalletCount: number;
   tronApiKeyConfigured: boolean;
+  tronEnvApiKeyConfigured: boolean;
   vaultKeyViaEnv: boolean;
   nodeEnv: string;
   storePath: string;

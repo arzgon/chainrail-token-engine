@@ -117,21 +117,23 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         id: 'admin-env-passcode',
         phase: '01. Admin Access & Edge Security',
         phaseOrder: 1,
-        title: 'Lock /admin with server ADMIN_PASSCODE environment secret',
+        title: 'Admin Passcode secured (bootstrapped scrypt hash or .env override)',
         mode: 'auto',
-        done: env.adminPasscodeViaEnv,
+        done: env.adminPasscodeViaEnv || env.adminPasscodeBootstrapped,
         priority: 'Required',
-        summary: 'Ensure /admin credentials live in your server environment rather than relying solely on the initial browser claim.',
+        summary: 'Protect /admin with a strong scrypt-hashed passcode saved on the server. Bootstrapping in the browser already completes this requirement; setting ADMIN_PASSCODE in .env is strictly optional.',
         liveDetail: env.adminPasscodeViaEnv
-          ? 'ADMIN_PASSCODE is active via server environment variable.'
-          : 'Currently using UI-claimed scrypt passcode. Set ADMIN_PASSCODE (24+ chars) in .env for immutable production enforcement.',
+          ? 'ADMIN_PASSCODE is locked via server environment variable (immutable override).'
+          : env.adminPasscodeBootstrapped
+            ? 'Secured with your bootstrapped scrypt-hashed Admin Passcode persisted on the server. Setting ADMIN_PASSCODE in .env is optional.'
+            : 'No Admin Passcode configured yet. Claim access on the /admin setup screen or set ADMIN_PASSCODE in .env.',
         steps: [
-          'Generate a high-entropy passphrase (24+ characters) using your password manager or openssl.',
-          'Add ADMIN_PASSCODE=<secret> to your server .env file or Docker Compose secret store.',
-          'Recreate the container (docker compose up -d arzrail) and verify login succeeds.',
+          'Done automatically when you claim your Admin Passcode on first launch (stored as a scrypt hash in store.json).',
+          'You can rotate it anytime using the Admin Passcode Rotation card below.',
+          'Optional: set ADMIN_PASSCODE=<24+ char secret> in .env only if you want an immutable override or env-based recovery path.',
         ],
-        hint: 'When ADMIN_PASSCODE is set in env, it overrides any browser-claimed passcode immediately—making it also your recovery path if someone loses the UI passcode.',
-        snippetLabel: 'Generate strong ADMIN_PASSCODE',
+        hint: 'When ADMIN_PASSCODE is set in env, it overrides the UI-claimed passcode immediately—making it useful as an emergency recovery path.',
+        snippetLabel: 'Optional: generate strong ADMIN_PASSCODE for .env',
         snippet: `openssl rand -base64 32`,
       },
       {
@@ -241,7 +243,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         mode: 'manual',
         done: isManualChecked('secrets-vault-backup'),
         priority: 'Recommended',
-        summary: 'If your server ever crashes or moves to a new machine, you need a backup of your ADMIN_PASSCODE, each Fee Wallet key, and the encryption vault key (data/.vault-key or SETTINGS_ENCRYPTION_KEY in .env).',
+        summary: 'If your server ever crashes or moves to a new machine, keep an off-server backup of your Admin Passcode, each Fee Wallet key, and the encryption vault key (data/.vault-key or optional SETTINGS_ENCRYPTION_KEY in .env).',
         liveDetail: isManualChecked('secrets-vault-backup')
           ? `Signed off ${new Date(savedChecklist['secrets-vault-backup'].updatedAt).toLocaleDateString()}`
           : env.vaultKeyViaEnv
@@ -305,20 +307,26 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         id: 'relayer-gas-float-funded',
         phase: '03. Chains, RPCs & Core Contracts',
         phaseOrder: 3,
-        title: 'Fund relayer hot wallet gas float & TRON Energy delegation',
-        mode: 'manual',
-        done: isManualChecked('relayer-gas-float-funded'),
+        title: 'Fund Fee Wallet gas float & TRON Energy delegation',
+        mode: 'auto',
+        done: env.relayerFundedWalletCount > 0 || isManualChecked('relayer-gas-float-funded'),
         priority: 'Required',
-        summary: 'Keep native POL/ETH in the relayer wallet and stake TRX for Energy/Bandwidth on TRON.',
-        liveDetail: isManualChecked('relayer-gas-float-funded')
-          ? `Signed off ${new Date(savedChecklist['relayer-gas-float-funded'].updatedAt).toLocaleDateString()}`
-          : 'Verify on-chain native gas balance covers expected daily user activity.',
+        summary: 'Keep a small native gas balance (POL, ETH, BNB, AVAX, or TRX) in each active chain Fee Wallet so sponsored user transactions never stall.',
+        liveDetail:
+          env.relayerFundedWalletCount > 0
+            ? `${env.relayerFundedWalletCount} Fee Wallet${env.relayerFundedWalletCount === 1 ? '' : 's'} detected with live native gas balance.`
+            : isManualChecked('relayer-gas-float-funded')
+              ? `Signed off ${new Date(savedChecklist['relayer-gas-float-funded'].updatedAt).toLocaleDateString()}`
+              : 'No funded Fee Wallet balance detected yet. Click Deposit QR on your chain card in Chains & Adapters, then click Refresh Balance.',
         steps: [
-          'Send an initial operational float of POL/ETH to the public address derived from RELAYER_PRIVATE_KEY.',
-          'For TRON networks, stake TRX for Energy & Bandwidth or configure energy rental on your sponsor address.',
-          'Set up a low-balance alert in your monitoring tool to top up before transactions revert.',
+          'Open Chains & Adapters and click Deposit QR on each active chain Fee Wallet card.',
+          'Send a small operational gas float (POL/ETH/BNB/AVAX/TRX) directly to that address—no .env key required.',
+          'For TRON networks, stake TRX for Energy & Bandwidth or keep extra TRX in the Fee Wallet.',
+          'Enable low-balance email alerts in Ops & Automation so you get notified before funds run low.',
         ],
-        hint: 'Users only pay zero gas because your relayer sponsors the network fee—an empty relayer balance will immediately pause sponsored swaps and transfers.',
+        hint: 'Users pay zero gas because your encrypted Fee Wallet sponsors the network fee automatically. Keep only a working float there, separate from company reserves.',
+        actionLabel: 'Open Fee Wallets',
+        actionTab: 'chains',
       },
 
       // Phase 04: SMTP & Mail Deliverability
@@ -878,7 +886,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
               <div>
                 <div className="text-sm font-semibold text-slate-900">Admin Passcode Rotation</div>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  This instance currently uses a browser-claimed scrypt passcode. Rotate it anytime here, or lock it permanently via <code className="font-mono">ADMIN_PASSCODE</code> in <code className="font-mono">.env</code>.
+                  This instance is secured with your bootstrapped scrypt-hashed Admin Passcode. Rotate it anytime here—setting <code className="font-mono">ADMIN_PASSCODE</code> in <code className="font-mono">.env</code> is optional (only needed as an immutable override).
                 </p>
               </div>
             </div>
