@@ -1,5 +1,6 @@
 import type {
   ChainAdapter,
+  ChainFeeWalletPublic,
   ChecklistItemState,
   DeployedToken,
   LedgerEvent,
@@ -210,6 +211,66 @@ export const api = {
     request<RpcPingResult & { snapshot?: PlatformSnapshot }>(`/api/v1/chains/${chainId}/ping`, {
       method: 'POST',
     }),
+
+  generateChainFeeWallet: (chainId: number) =>
+    request<{ wallet: ChainFeeWalletPublic; snapshot: PlatformSnapshot }>(
+      `/api/v1/chains/${chainId}/fee-wallet/generate`,
+      { method: 'POST' }
+    ),
+
+  importChainFeeWallet: (chainId: number, privateKey: string) =>
+    request<{ wallet: ChainFeeWalletPublic; snapshot: PlatformSnapshot }>(
+      `/api/v1/chains/${chainId}/fee-wallet/import`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ privateKey }),
+      }
+    ),
+
+  refreshChainFeeWalletBalance: (chainId: number) =>
+    request<{ wallet: ChainFeeWalletPublic; snapshot: PlatformSnapshot }>(
+      `/api/v1/chains/${chainId}/fee-wallet/balance`,
+      { method: 'POST' }
+    ),
+
+  updateChainRpcApiKey: (chainId: number, apiKey: string, clear = false) =>
+    request<{ wallet: ChainFeeWalletPublic; snapshot: PlatformSnapshot }>(
+      `/api/v1/chains/${chainId}/rpc-api-key`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ apiKey, clear }),
+      }
+    ),
+
+  deleteChainFeeWallet: (chainId: number) =>
+    request<{ wallet: ChainFeeWalletPublic; snapshot: PlatformSnapshot }>(
+      `/api/v1/chains/${chainId}/fee-wallet`,
+      { method: 'DELETE' }
+    ),
+
+  exportChainFeeWalletPrivateKey: (chainId: number, adminPassword: string) =>
+    request<{ address: string; privateKey: string; vmType: VMType }>(
+      `/api/v1/chains/${chainId}/fee-wallet/export`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ adminPassword }),
+      }
+    ),
+
+  generateEscrowSigner: () =>
+    request<{ address: string; source: 'admin-generated' | 'admin-imported'; snapshot: PlatformSnapshot }>(
+      '/api/v1/admin/escrow-signer/generate',
+      { method: 'POST' }
+    ),
+
+  importEscrowSigner: (privateKey: string) =>
+    request<{ address: string; source: 'admin-generated' | 'admin-imported'; snapshot: PlatformSnapshot }>(
+      '/api/v1/admin/escrow-signer/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ privateKey }),
+      }
+    ),
 
   createTenant: (payload: {
     name: string;

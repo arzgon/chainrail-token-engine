@@ -81,6 +81,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const isManualChecked = (id: string) => Boolean(savedChecklist[id]?.checked);
 
   const verifiedRpcChains = activeChains.filter((c) => rpcChecks[c.chainId]?.ok);
+  const feeWalletChains = activeChains.filter((c) => snapshot.chainWallets?.[c.chainId]?.hasPrivateKey);
   const contractVerifiedChains = activeChains.filter((c) => {
     const res = rpcChecks[c.chainId]?.contracts;
     return Boolean(res?.factoryDeployed && res?.escrowDeployed && res?.relayerDeployed);
@@ -164,65 +165,90 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         id: 'escrow-signer-key',
         phase: '02. Signing Keys & Server Secrets',
         phaseOrder: 2,
-        title: 'Pin ESCROW_SIGNER_KEY so signer address persists across restarts',
+        title: 'Approval Stamp (ESCROW_SIGNER_KEY) — holds no money',
         mode: 'auto',
         done: env.escrowSignerConfigured,
         priority: 'Required',
-        summary: 'EIP-712 / TIP-712 escrow payout authorizations must always come from the same configured signer address.',
+        summary: 'Think of this like your company’s wax seal or digital rubber stamp. When a held payment (escrow) is ready to pay someone out, the server uses this secret stamp to prove the approval really came from you. You can generate it in one click inside Chains & Adapters—no .env editing needed.',
         liveDetail: env.escrowSignerConfigured
-          ? `Pinned signer active (${shortHex(snapshot.escrowSignerAddress, 10, 6)}).`
-          : `Ephemeral boot signer in use (${shortHex(snapshot.escrowSignerAddress, 10, 6)}) — rotates on every container restart.`,
+          ? `Permanent stamp active (${shortHex(snapshot.escrowSignerAddress, 10, 6)}) — ${
+              env.escrowSignerSource === 'env' ? 'locked by server .env' : 'saved in encrypted server vault'
+            }.`
+          : `Temporary stamp in use (${shortHex(snapshot.escrowSignerAddress, 10, 6)}) — click Generate Permanent Stamp in Chains & Adapters so it never resets on restart.`,
         steps: [
-          'Generate a dedicated 32-byte 0x hex key strictly for escrow authorization signatures.',
-          'Set ESCROW_SIGNER_KEY=0x... in your server .env (never commit it to Git).',
-          'Update EscrowSettlementRouter.sol authorized signer address on-chain to match this public address.',
+          'Open Chains & Adapters and find the Platform Approval Stamp card at the top.',
+          'Click Generate Permanent Stamp—your server creates and encrypts the key automatically.',
+          'Optional: if you prefer server files, set ESCROW_SIGNER_KEY=0x... in .env instead (it overrides the UI).',
         ],
-        hint: 'Do not reuse your personal wallet or deployer cold key for ESCROW_SIGNER_KEY. Keep this dedicated signing key separate from your funded relayer hot wallet.',
-        snippetLabel: 'Generate 32-byte hex key',
+        hint: 'Zero crypto knowledge needed: you do NOT need to buy coins, install a wallet app, or pay anything. Once generated, keep it the same after going live.',
+        actionLabel: 'Open Chains & Adapters',
+        actionTab: 'chains',
+        snippetLabel: 'Optional .env generator (if not using Admin UI)',
         snippet: `node -e "console.log('0x' + require('crypto').randomBytes(32).toString('hex'))"`,
       },
       {
-        id: 'relayer-tron-keys',
+        id: 'relayer-private-key',
         phase: '02. Signing Keys & Server Secrets',
         phaseOrder: 2,
-        title: 'Configure RELAYER_PRIVATE_KEY and TRON_PRO_API_KEY',
+        title: 'Per-Chain Fee Wallets — petty cash that pays user fees',
         mode: 'auto',
-        done: env.relayerKeyConfigured && env.tronApiKeyConfigured,
+        done: env.relayerKeyConfigured,
         priority: 'Required',
-        summary: 'Required for live EVM meta-transaction broadcasting and rate-limit-free TRON Mainnet / Nile RPC queries.',
-        liveDetail:
-          env.relayerKeyConfigured && env.tronApiKeyConfigured
-            ? 'Both RELAYER_PRIVATE_KEY and TRON_PRO_API_KEY are configured.'
-            : `Missing: ${[!env.relayerKeyConfigured ? 'RELAYER_PRIVATE_KEY' : '', !env.tronApiKeyConfigured ? 'TRON_PRO_API_KEY' : '']
-                .filter(Boolean)
-                .join(', ')}`,
+        summary: 'Blockchains charge a tiny fee (usually pennies) whenever someone sends or swaps coins. Create a separate Fee Wallet per network right in Chains & Adapters—the server saves and encrypts each key on the fly, then shows you a deposit address and QR code to fund it.',
+        liveDetail: env.relayerKeyConfigured
+          ? `Fee wallet ready on ${feeWalletChains.length} of ${activeChains.length} active chain${activeChains.length === 1 ? '' : 's'}. Deposit a small working balance (e.g. POL, ETH, or TRX) to cover user fees.`
+          : 'No Fee Wallet created yet. Open Chains & Adapters and click Create Fee Wallet on each chain you want to support.',
         steps: [
-          'Create a fresh operational EVM wallet for RELAYER_PRIVATE_KEY and fund it only with a small gas float (POL/ETH).',
-          'Create a TronGrid Pro API key at trongrid.io and set TRON_PRO_API_KEY in .env.',
-          'Recreate the container and inspect the Environment Audit table under Docs & API.',
+          'Open Chains & Adapters and pick the network you want to support (Polygon, Base, Arbitrum, or TRON).',
+          'Click Create Fee Wallet—the server generates a brand-new encrypted wallet on the fly.',
+          'Click Deposit QR to scan/copy the public address and send a small working balance (like $20–$100 of native gas).',
+          'Optional: click Backup Key inside the card (requires your admin passcode) to store a copy in your password manager.',
         ],
-        hint: 'Keep the relayer gas float modest and set tight daily budget caps per tenant so gas spikes or spam cannot drain operational reserves.',
-        actionLabel: 'Open Docs & API',
-        actionTab: 'api',
+        hint: 'Each chain can have its own isolated petty-cash wallet. You can also set daily spending limits per app in Tenants & Relayer so no single app drains your fee balance.',
+        actionLabel: 'Manage Fee Wallets',
+        actionTab: 'chains',
+      },
+      {
+        id: 'tron-api-key',
+        phase: '02. Signing Keys & Server Secrets',
+        phaseOrder: 2,
+        title: 'TRON API Key — free speed-pass for TRON balances (holds no money)',
+        mode: 'auto',
+        done: env.tronApiKeyConfigured,
+        priority: 'Recommended',
+        summary: 'This is just a normal website API key (like a Google Maps key) that lets your server look up balances on the TRON network reliably without getting slowed down or blocked. Paste it directly on the TRON card in Chains & Adapters—no restart needed.',
+        liveDetail: env.tronApiKeyConfigured
+          ? 'TRON API key is configured (either encrypted in Admin vault or via TRON_PRO_API_KEY in .env).'
+          : 'Not set yet. Optional if you only use Polygon/Base/Arbitrum; strongly recommended if your users hold TRON (TRX / TRC-20) assets.',
+        steps: [
+          'Go to https://www.trongrid.io and create a free developer account.',
+          'Open the API Keys section in your dashboard and click Create API Key.',
+          'Open Chains & Adapters, click Set API Key on your TRON network card, and paste it in.',
+        ],
+        hint: 'Even if this key leaks or expires, nobody can steal any money with it—you simply delete it on trongrid.io and paste a new one. You can leave it blank if you do not use TRON.',
+        actionLabel: 'Configure on TRON Card',
+        actionTab: 'chains',
       },
       {
         id: 'secrets-vault-backup',
         phase: '02. Signing Keys & Server Secrets',
         phaseOrder: 2,
-        title: 'Store .env keys in an encrypted vault / secrets manager',
+        title: 'Save a private backup of your vault & .env passwords',
         mode: 'manual',
         done: isManualChecked('secrets-vault-backup'),
         priority: 'Recommended',
-        summary: 'Ensure recovery copies of ESCROW_SIGNER_KEY, RELAYER_PRIVATE_KEY, and ADMIN_PASSCODE exist outside the VPS.',
+        summary: 'If your server ever crashes or moves to a new machine, you need a backup of your ADMIN_PASSCODE, each Fee Wallet key, and the encryption vault key (data/.vault-key or SETTINGS_ENCRYPTION_KEY in .env).',
         liveDetail: isManualChecked('secrets-vault-backup')
           ? `Signed off ${new Date(savedChecklist['secrets-vault-backup'].updatedAt).toLocaleDateString()}`
-          : 'Confirm offline or secrets-manager backup exists.',
+          : env.vaultKeyViaEnv
+            ? 'Vault encryption uses SETTINGS_ENCRYPTION_KEY from .env — confirm it is backed up off-server.'
+            : 'Vault encryption uses auto-generated data/.vault-key inside your Docker volume — back up that file or set SETTINGS_ENCRYPTION_KEY in .env.',
         steps: [
-          'Save your production .env variables in 1Password, Vault, AWS Secrets Manager, or Doppler.',
-          'Verify .env is listed in .gitignore and excluded from Docker images (.dockerignore).',
-          'Document who has rotation access and schedule quarterly key review.',
+          'Use Backup Key on each Fee Wallet card (in Chains & Adapters) to copy and store each key in 1Password or Bitwarden.',
+          'Back up your Docker data/ directory (which holds store.json and .vault-key), or set a permanent SETTINGS_ENCRYPTION_KEY in .env.',
+          'Never email keys, paste them in group chats, or commit .env to GitHub.',
         ],
-        hint: 'Losing ESCROW_SIGNER_KEY forces re-assigning the authorized signer role on every deployed EscrowSettlementRouter contract.',
+        hint: 'Think of your vault key like the master key to a safe: keep the Docker data volume backed up off-server so you can restore everything cleanly.',
       },
 
       // Phase 03: Chains, RPCs & Core Contracts

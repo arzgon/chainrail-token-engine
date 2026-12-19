@@ -171,26 +171,26 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
     {
       name: 'ADMIN_PASSCODE',
       configured: env.adminPasscodeViaEnv,
-      purpose: 'Locks /admin console access via server environment secret (overrides claimed browser passcode).',
-      rec: 'Set a strong 24+ character secret in .env before exposing /admin publicly.',
+      purpose: 'The master password to unlock this /admin dashboard (overrides the password chosen in the setup screen).',
+      rec: 'Pick a long 24+ character password in .env before putting /admin on the public internet.',
     },
     {
       name: 'ESCROW_SIGNER_KEY',
       configured: env.escrowSignerConfigured,
-      purpose: '32-byte 0x hex key that signs EIP-712 / TIP-712 escrow settlement digests.',
-      rec: 'Required in production so authorized signer address never rotates on container restart.',
+      purpose: 'Digital rubber stamp (holds NO money). Used to prove that escrow payout approvals genuinely came from your server.',
+      rec: 'Generate one random 0x hex key once, save it in .env + a password manager, and keep it unchanged forever.',
     },
     {
       name: 'RELAYER_PRIVATE_KEY',
       configured: env.relayerKeyConfigured,
-      purpose: 'EVM hot-wallet key funded with native POL/ETH to broadcast on-chain escrow & meta-tx settlements.',
-      rec: 'Fund only an operational gas float and enforce maxTxFeeUsd & dailyBudgetUsd caps per tenant.',
+      purpose: 'Petty-cash wallet that pays tiny network fees so your end-users can send and swap coins for free.',
+      rec: 'Use a brand-new wallet with only a small balance (e.g. $20–$100 of POL/ETH). Never use a personal savings wallet.',
     },
     {
       name: 'TRON_PRO_API_KEY',
       configured: env.tronApiKeyConfigured,
-      purpose: 'Authenticated TronGrid API key for TRC-20 balance sync, contract inspection, and block queries.',
-      rec: 'Prevents HTTP 429 rate limits on TRON Mainnet during high-concurrency wallet logins.',
+      purpose: 'Free website API key (holds NO money, like a Google Maps key) for fast, reliable TRON balance checks.',
+      rec: 'Grab one free from trongrid.io to prevent slowdowns if your users hold TRON (TRX / TRC-20). Optional otherwise.',
     },
   ];
 
@@ -249,6 +249,29 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
         <div className="p-4 sm:p-6">
           {guideTab === 'custody' && (
             <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs leading-relaxed">
+                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+                  <div className="font-semibold text-slate-900">ESCROW_SIGNER_KEY</div>
+                  <div className="text-slate-500">Digital approval stamp · Holds no money</div>
+                  <p className="text-slate-600">
+                    Signs off when held funds can be released. Generate a random string once, save it in <code className="font-mono">.env</code>, and back it up.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+                  <div className="font-semibold text-slate-900">RELAYER_PRIVATE_KEY</div>
+                  <div className="text-slate-500">Petty-cash card · Keep small balance</div>
+                  <p className="text-slate-600">
+                    Pays pennies in blockchain fees so users pay $0. Use a fresh wallet with only working gas money inside—never a main treasury.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+                  <div className="font-semibold text-slate-900">TRON_PRO_API_KEY</div>
+                  <div className="text-slate-500">Free speed-pass · Holds no money</div>
+                  <p className="text-slate-600">
+                    A free API key from <code className="font-mono">trongrid.io</code> so TRON balance checks stay fast. Safe to leave blank if not using TRON.
+                  </p>
+                </div>
+              </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>

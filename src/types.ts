@@ -223,10 +223,26 @@ export interface MailDeliveryRecord {
 export interface EnterpriseEnvironmentStatus {
   adminPasscodeViaEnv: boolean;
   escrowSignerConfigured: boolean;
+  escrowSignerSource: 'env' | 'admin-generated' | 'admin-imported' | 'temporary';
   relayerKeyConfigured: boolean;
   tronApiKeyConfigured: boolean;
+  vaultKeyViaEnv: boolean;
   nodeEnv: string;
   storePath: string;
+}
+
+export interface ChainFeeWalletPublic {
+  chainId: number;
+  vmType: VMType;
+  address: string | null;
+  source: 'admin-generated' | 'admin-imported' | 'env' | 'none';
+  hasPrivateKey: boolean;
+  hasRpcApiKey: boolean;
+  rpcApiKeySource: 'admin' | 'env' | 'none';
+  nativeBalance: number | null;
+  lastBalanceCheckAt: string | null;
+  balanceError?: string;
+  createdAt: string | null;
 }
 
 export interface NativePriceQuote {
@@ -297,4 +313,5 @@ export interface PlatformSnapshot {
   totalUserAssetsUsd?: number;
   checklistState?: Record<string, ChecklistItemState>;
   rpcChecks?: Record<number, RpcPingResult>;
+  chainWallets?: Record<number, ChainFeeWalletPublic>;
 }

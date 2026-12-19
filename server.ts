@@ -356,6 +356,123 @@ async function startServer() {
     }
   });
 
+  // Per-Chain Fee Wallets, RPC API Keys & Escrow Signer Vault (Admin Protected)
+  app.post('/api/v1/chains/:chainId/fee-wallet/generate', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      if (!Number.isInteger(chainId) || chainId <= 0) {
+        res.status(400).json({ error: 'Invalid chain ID.' });
+        return;
+      }
+      const wallet = chainEngine.generateChainFeeWallet(chainId);
+      res.status(201).json({ wallet, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create fee wallet.' });
+    }
+  });
+
+  app.post('/api/v1/chains/:chainId/fee-wallet/import', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      const privateKey = typeof req.body?.privateKey === 'string' ? req.body.privateKey : '';
+      if (!Number.isInteger(chainId) || chainId <= 0 || !privateKey.trim()) {
+        res.status(400).json({ error: 'Valid chain ID and private key are required.' });
+        return;
+      }
+      const wallet = chainEngine.importChainFeeWallet(chainId, privateKey);
+      res.json({ wallet, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to import fee wallet.' });
+    }
+  });
+
+  app.post('/api/v1/chains/:chainId/fee-wallet/balance', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      if (!Number.isInteger(chainId) || chainId <= 0) {
+        res.status(400).json({ error: 'Invalid chain ID.' });
+        return;
+      }
+      const wallet = await chainEngine.refreshChainFeeWalletBalance(chainId);
+      res.json({ wallet, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Balance check failed.' });
+    }
+  });
+
+  app.patch('/api/v1/chains/:chainId/rpc-api-key', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      if (!Number.isInteger(chainId) || chainId <= 0) {
+        res.status(400).json({ error: 'Invalid chain ID.' });
+        return;
+      }
+      const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : '';
+      const clear = Boolean(req.body?.clear);
+      const wallet = chainEngine.updateChainRpcApiKey(chainId, apiKey, clear);
+      res.json({ wallet, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save RPC API key.' });
+    }
+  });
+
+  app.delete('/api/v1/chains/:chainId/fee-wallet', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      if (!Number.isInteger(chainId) || chainId <= 0) {
+        res.status(400).json({ error: 'Invalid chain ID.' });
+        return;
+      }
+      const wallet = chainEngine.deleteChainFeeWallet(chainId);
+      res.json({ wallet, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to remove fee wallet.' });
+    }
+  });
+
+  app.post('/api/v1/chains/:chainId/fee-wallet/export', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const chainId = Number(req.params.chainId);
+      const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
+      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
+        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+        return;
+      }
+      if (!Number.isInteger(chainId) || chainId <= 0) {
+        res.status(400).json({ error: 'Invalid chain ID.' });
+        return;
+      }
+      const exported = chainEngine.exportChainFeeWalletPrivateKey(chainId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(exported);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to export private key.' });
+    }
+  });
+
+  app.post('/api/v1/admin/escrow-signer/generate', requireAdminAuth, (_req: Request, res: Response) => {
+    try {
+      const result = chainEngine.generateOrImportEscrowSigner();
+      res.status(201).json({ ...result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate approval stamp.' });
+    }
+  });
+
+  app.post('/api/v1/admin/escrow-signer/import', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const privateKey = typeof req.body?.privateKey === 'string' ? req.body.privateKey : '';
+      if (!privateKey.trim()) {
+        res.status(400).json({ error: 'Private key is required.' });
+        return;
+      }
+      const result = chainEngine.generateOrImportEscrowSigner(privateKey);
+      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to import approval stamp key.' });
+    }
+  });
+
   // Tenants & White-Label Branding + Custom Fee Sponsor Tank
   app.get('/api/v1/tenants', requireAdminAuth, (_req: Request, res: Response) => {
     res.json({ tenants: chainEngine.getSnapshot().tenants });

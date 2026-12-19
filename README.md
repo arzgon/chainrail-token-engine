@@ -151,13 +151,16 @@ docker exec -ti arzrail-mailserver setup config dkim
 ```
 Then open **`/admin` → SMTP & Mail**, click **Use Docker Mailserver Preset** (or enter your external SMTP provider), enter your `SMTP_USER` / `SMTP_PASS`, and click **Send Test Email**.
 
-### Step 4 — Configure Mainnet Keys & Chain Adapters
-For live on-chain token deployment, meta-transaction relaying, and escrow settlement, add to `.env` (then recreate with `docker compose up -d arzrail`):
-- `ESCROW_SIGNER_KEY`: `0x...` 32-byte private key for EIP-712 / TIP-712 escrow payout signatures (must stay fixed across upgrades).
-- `RELAYER_PRIVATE_KEY`: `0x...` funded EVM hot-wallet key for gasless relay execution.
-- `TRON_PRO_API_KEY`: TronGrid Pro key for high-throughput TRON Mainnet / Nile balance & contract sync.
+### Step 4 — Understand the 3 Blockchain Keys in `.env` (Plain English)
+You can leave all three blank while exploring and setting up your admin dashboard. Add them when you are ready for real customer transactions (then run `docker compose up -d arzrail`):
 
-Configure dedicated RPC URLs and deployed factory/relayer/escrow addresses in **`/admin` → Chains & Adapters**.
+| Variable | Everyday Analogy | Holds Money? | How to Get It |
+| :--- | :--- | :--- | :--- |
+| `ESCROW_SIGNER_KEY` | Your company’s **official rubber stamp** that approves held payouts | **No** ($0) | Generate a random string once (free, offline) and never change it later: `node -e "console.log('0x' + require('crypto').randomBytes(32).toString('hex'))"` |
+| `RELAYER_PRIVATE_KEY` | A **petty-cash card** that covers tiny network fees so your users pay $0 | **Yes (small float)** | Create a brand-new wallet (never a personal savings wallet), paste its `0x...` private key, and fund only a small balance (e.g. $20–$100 of POL/ETH) |
+| `TRON_PRO_API_KEY` | A **free speed-pass** so TRON balance checks don’t get rate-limited | **No** ($0) | Sign up free at [trongrid.io](https://www.trongrid.io), create an API key, and paste it in. Optional if you don’t use TRON |
+
+Configure dedicated RPC URLs and deployed contract addresses in **`/admin` → Chains & Adapters**.
 
 ---
 

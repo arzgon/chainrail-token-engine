@@ -5,6 +5,7 @@ import { ethers } from 'ethers';
 import type {
   ApiKeyRecord,
   ChainAdapter,
+  ChainFeeWalletPublic,
   ChecklistItemState,
   ContractVerificationResult,
   DeployedToken,
@@ -23,6 +24,12 @@ import type {
   WebhookDeliveryRecord,
 } from '../src/types.ts';
 import { fetchLiveNativePrices, getCachedNativePrices } from './priceOracle.ts';
+import {
+  decryptSecret,
+  encryptSecret,
+  isEncryptionKeyViaEnv,
+  type EncryptedSecret,
+} from './keyVault.ts';
 import {
   buildOtpEmailContent,
   buildReceiptEmailContent,
@@ -48,6 +55,26 @@ interface PendingOtp {
   attempts: number;
 }
 
+interface StoredChainFeeWallet {
+  chainId: number;
+  vmType: VMType;
+  address: string | null;
+  source: 'admin-generated' | 'admin-imported';
+  encryptedPrivateKey: EncryptedSecret | null;
+  encryptedRpcApiKey: EncryptedSecret | null;
+  nativeBalance: number | null;
+  lastBalanceCheckAt: string | null;
+  balanceError?: string;
+  createdAt: string | null;
+}
+
+interface StoredEscrowSigner {
+  address: string;
+  source: 'admin-generated' | 'admin-imported';
+  encryptedPrivateKey: EncryptedSecret;
+  createdAt: string;
+}
+
 interface InternalStore {
   chains: ChainAdapter[];
   tenants: TenantApp[];
@@ -63,6 +90,8 @@ interface InternalStore {
   adminCredHash: AdminCredHash | null;
   checklistState: Record<string, ChecklistItemState>;
   rpcChecks: Record<number, RpcPingResult>;
+  chainFeeWallets: Record<number, StoredChainFeeWallet>;
+  escrowSignerVault: StoredEscrowSigner | null;
 }
 
 const STORE_FILE = path.resolve(process.cwd(), 'data/arzrail-store.json');
@@ -416,6 +445,8 @@ function createEmptyProductionStore(): InternalStore {
     adminCredHash: null,
     checklistState: {},
     rpcChecks: {},
+    chainFeeWallets: {},
+    escrowSignerVault: null,
   };
 }
 
@@ -452,6 +483,9 @@ class ArzRailEngineStore {
         checklistState:
           parsed.checklistState && typeof parsed.checklistState === 'object' ? parsed.checklistState : {},
         rpcChecks: parsed.rpcChecks && typeof parsed.rpcChecks === 'object' ? parsed.rpcChecks : {},
+        chainFeeWallets:
+          parsed.chainFeeWallets && typeof parsed.chainFeeWallets === 'object' ? parsed.chainFeeWallets : {},
+        escrowSignerVault: parsed.escrowSignerVault ?? null,
       };
     } catch {
       return null;
@@ -481,10 +515,343 @@ class ArzRailEngineStore {
     this.persistStore();
   }
 
+  getActiveEscrowSigner(): {
+    wallet: ethers.Wallet | ethers.HDNodeWallet;
+    source: 'env' | 'admin-generated' | 'admin-imported' | 'temporary';
+  } {
+    const envRaw = process.env.ESCROW_SIGNER_KEY?.trim();
+    if (envRaw && /^0x[0-9a-fA-F]{64}$/.test(envRaw)) {
+      return { wallet: new ethers.Wallet(envRaw), source: 'env' };
+    }
+    if (this.store.escrowSignerVault?.encryptedPrivateKey) {
+      try {
+        const pk = decryptSecret(this.store.escrowSignerVault.encryptedPrivateKey);
+        if (/^0x[0-9a-fA-F]{64}$/.test(pk)) {
+          return { wallet: new ethers.Wallet(pk), source: this.store.escrowSignerVault.source };
+        }
+      } catch {
+        // Fall through to boot signer if master key changed
+      }
+    }
+    return { wallet: escrowSigner, source: 'temporary' };
+  }
+
+  private getEffectiveRelayerKey(chainId: number): string | null {
+    const entry = this.store.chainFeeWallets[chainId];
+    if (entry?.encryptedPrivateKey) {
+      try {
+        const pk = decryptSecret(entry.encryptedPrivateKey);
+        if (/^0x[0-9a-fA-F]{64}$/.test(pk)) return pk;
+      } catch {
+        // Ignore unreadable vault entry
+      }
+    }
+    const chain = this.getChain(chainId);
+    const envRelayer = process.env.RELAYER_PRIVATE_KEY?.trim();
+    if (chain?.vmType === 'EVM' && envRelayer && /^0x[0-9a-fA-F]{64}$/.test(envRelayer)) {
+      return envRelayer;
+    }
+    return null;
+  }
+
+  private getEffectiveTronApiKey(chainId?: number): string {
+    if (chainId !== undefined) {
+      const entry = this.store.chainFeeWallets[chainId];
+      if (entry?.encryptedRpcApiKey) {
+        try {
+          const val = decryptSecret(entry.encryptedRpcApiKey).trim();
+          if (val) return val;
+        } catch {
+          // Fall through to env
+        }
+      }
+    }
+    return process.env.TRON_PRO_API_KEY?.trim() || '';
+  }
+
+  private buildChainFeeWalletsPublic(): Record<number, ChainFeeWalletPublic> {
+    const envRelayer = process.env.RELAYER_PRIVATE_KEY?.trim() || '';
+    const hasEnvRelayer = /^0x[0-9a-fA-F]{64}$/.test(envRelayer);
+    let envRelayerAddr: string | null = null;
+    if (hasEnvRelayer) {
+      try {
+        envRelayerAddr = new ethers.Wallet(envRelayer).address;
+      } catch {
+        envRelayerAddr = null;
+      }
+    }
+    const hasEnvTronKey = Boolean(process.env.TRON_PRO_API_KEY?.trim());
+    const map: Record<number, ChainFeeWalletPublic> = {};
+
+    for (const chain of this.store.chains) {
+      const stored = this.store.chainFeeWallets[chain.chainId];
+      const hasStoredKey = Boolean(stored?.encryptedPrivateKey);
+      const hasStoredApi = Boolean(stored?.encryptedRpcApiKey);
+
+      let address: string | null = stored?.address || null;
+      let source: ChainFeeWalletPublic['source'] = hasStoredKey
+        ? stored.source
+        : 'none';
+      if (!hasStoredKey && chain.vmType === 'EVM' && envRelayerAddr) {
+        address = envRelayerAddr;
+        source = 'env';
+      }
+
+      map[chain.chainId] = {
+        chainId: chain.chainId,
+        vmType: chain.vmType,
+        address,
+        source,
+        hasPrivateKey: hasStoredKey || (chain.vmType === 'EVM' && hasEnvRelayer),
+        hasRpcApiKey: hasStoredApi || (chain.vmType === 'TRON' && hasEnvTronKey),
+        rpcApiKeySource: hasStoredApi
+          ? 'admin'
+          : chain.vmType === 'TRON' && hasEnvTronKey
+            ? 'env'
+            : 'none',
+        nativeBalance: stored?.nativeBalance ?? null,
+        lastBalanceCheckAt: stored?.lastBalanceCheckAt ?? null,
+        ...(stored?.balanceError ? { balanceError: stored.balanceError } : {}),
+        createdAt: stored?.createdAt ?? null,
+      };
+    }
+    return map;
+  }
+
+  private normalizePrivateKeyHex(raw: string): string {
+    const trimmed = raw.trim();
+    const withPrefix = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? `0x${trimmed.slice(2)}` : `0x${trimmed}`;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(withPrefix)) {
+      throw new Error('Private key must be 64 hex characters (with or without leading 0x).');
+    }
+    return withPrefix;
+  }
+
+  generateChainFeeWallet(chainId: number): ChainFeeWalletPublic {
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const randomWallet = ethers.Wallet.createRandom();
+    const address =
+      chain.vmType === 'TRON' ? evmToTronAddress(randomWallet.address) : randomWallet.address;
+    const existing = this.store.chainFeeWallets[chainId];
+    const now = new Date().toISOString();
+    this.store.chainFeeWallets[chainId] = {
+      chainId,
+      vmType: chain.vmType,
+      address,
+      source: 'admin-generated',
+      encryptedPrivateKey: encryptSecret(randomWallet.privateKey),
+      encryptedRpcApiKey: existing?.encryptedRpcApiKey ?? null,
+      nativeBalance: 0,
+      lastBalanceCheckAt: now,
+      createdAt: now,
+    };
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId,
+      tenantId: 'platform',
+      summary: `Created encrypted ${chain.shortName} fee wallet (${address.slice(0, 8)}…${address.slice(-6)})`,
+      txHash: deterministicTxHash(`fee-wallet-gen:${chainId}:${address}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return this.buildChainFeeWalletsPublic()[chainId];
+  }
+
+  importChainFeeWallet(chainId: number, rawPrivateKey: string): ChainFeeWalletPublic {
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const pk = this.normalizePrivateKeyHex(rawPrivateKey);
+    const evmWallet = new ethers.Wallet(pk);
+    const address =
+      chain.vmType === 'TRON' ? evmToTronAddress(evmWallet.address) : evmWallet.address;
+    const existing = this.store.chainFeeWallets[chainId];
+    const now = new Date().toISOString();
+    this.store.chainFeeWallets[chainId] = {
+      chainId,
+      vmType: chain.vmType,
+      address,
+      source: 'admin-imported',
+      encryptedPrivateKey: encryptSecret(pk),
+      encryptedRpcApiKey: existing?.encryptedRpcApiKey ?? null,
+      nativeBalance: null,
+      lastBalanceCheckAt: null,
+      createdAt: now,
+    };
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId,
+      tenantId: 'platform',
+      summary: `Imported ${chain.shortName} fee wallet (${address.slice(0, 8)}…${address.slice(-6)})`,
+      txHash: deterministicTxHash(`fee-wallet-import:${chainId}:${address}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return this.buildChainFeeWalletsPublic()[chainId];
+  }
+
+  updateChainRpcApiKey(chainId: number, apiKey: string, clear = false): ChainFeeWalletPublic {
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const existing = this.store.chainFeeWallets[chainId];
+    const cleanKey = apiKey.trim();
+    this.store.chainFeeWallets[chainId] = {
+      chainId,
+      vmType: chain.vmType,
+      address: existing?.address ?? null,
+      source: existing?.source ?? 'admin-generated',
+      encryptedPrivateKey: existing?.encryptedPrivateKey ?? null,
+      encryptedRpcApiKey: clear || !cleanKey ? null : encryptSecret(cleanKey),
+      nativeBalance: existing?.nativeBalance ?? null,
+      lastBalanceCheckAt: existing?.lastBalanceCheckAt ?? null,
+      createdAt: existing?.createdAt ?? null,
+    };
+    this.persistStore();
+    return this.buildChainFeeWalletsPublic()[chainId];
+  }
+
+  deleteChainFeeWallet(chainId: number): ChainFeeWalletPublic {
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const existing = this.store.chainFeeWallets[chainId];
+    if (existing) {
+      if (existing.encryptedRpcApiKey) {
+        this.store.chainFeeWallets[chainId] = {
+          chainId,
+          vmType: chain.vmType,
+          address: null,
+          source: 'admin-generated',
+          encryptedPrivateKey: null,
+          encryptedRpcApiKey: existing.encryptedRpcApiKey,
+          nativeBalance: null,
+          lastBalanceCheckAt: null,
+          createdAt: null,
+        };
+      } else {
+        delete this.store.chainFeeWallets[chainId];
+      }
+      this.persistStore();
+    }
+    return this.buildChainFeeWalletsPublic()[chainId];
+  }
+
+  exportChainFeeWalletPrivateKey(chainId: number): { address: string; privateKey: string; vmType: VMType } {
+    const existing = this.store.chainFeeWallets[chainId];
+    if (!existing?.encryptedPrivateKey || !existing.address) {
+      throw new Error('No admin-managed fee wallet key is stored for this chain.');
+    }
+    return {
+      address: existing.address,
+      privateKey: decryptSecret(existing.encryptedPrivateKey),
+      vmType: existing.vmType,
+    };
+  }
+
+  async refreshChainFeeWalletBalance(chainId: number): Promise<ChainFeeWalletPublic> {
+    const chain = this.getChain(chainId);
+    if (!chain) throw new Error('Chain adapter not found.');
+    const pub = this.buildChainFeeWalletsPublic()[chainId];
+    if (!pub?.address) {
+      throw new Error('Create or import a fee wallet for this chain first.');
+    }
+    if (!isSafeWebhookUrl(chain.rpcUrl)) {
+      throw new Error('Blocked unsafe or private RPC URL.');
+    }
+    const now = new Date().toISOString();
+    let balance: number | null = null;
+    let errorMsg: string | undefined;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5500);
+    try {
+      if (chain.vmType === 'TRON') {
+        const base = chain.rpcUrl.replace(/\/$/, '');
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        const tronKey = this.getEffectiveTronApiKey(chainId);
+        if (tronKey) headers['TRON-PRO-API-KEY'] = tronKey;
+        const res = await fetch(`${base}/wallet/getaccount`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ address: pub.address, visible: true }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as { balance?: number };
+        balance = typeof data?.balance === 'number' ? Number((data.balance / 1e6).toFixed(6)) : 0;
+      } else {
+        const res = await fetch(chain.rpcUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_getBalance',
+            params: [pub.address, 'latest'],
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as { result?: string; error?: { message?: string } };
+        if (data?.result) {
+          balance = Number(Number(ethers.formatEther(BigInt(data.result))).toFixed(6));
+        } else {
+          throw new Error(data?.error?.message || 'Unexpected RPC response');
+        }
+      }
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : 'Balance check failed';
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    const existing = this.store.chainFeeWallets[chainId];
+    this.store.chainFeeWallets[chainId] = {
+      chainId,
+      vmType: chain.vmType,
+      address: existing?.address ?? pub.address,
+      source: existing?.source ?? 'admin-generated',
+      encryptedPrivateKey: existing?.encryptedPrivateKey ?? null,
+      encryptedRpcApiKey: existing?.encryptedRpcApiKey ?? null,
+      nativeBalance: balance ?? existing?.nativeBalance ?? null,
+      lastBalanceCheckAt: now,
+      ...(errorMsg ? { balanceError: errorMsg } : {}),
+      createdAt: existing?.createdAt ?? null,
+    };
+    this.persistStore();
+    return this.buildChainFeeWalletsPublic()[chainId];
+  }
+
+  generateOrImportEscrowSigner(rawPrivateKey?: string): { address: string; source: 'admin-generated' | 'admin-imported' } {
+    if (process.env.ESCROW_SIGNER_KEY?.trim()) {
+      throw new Error('ESCROW_SIGNER_KEY is locked by server environment variable. Update it in .env instead.');
+    }
+    const wallet = rawPrivateKey
+      ? new ethers.Wallet(this.normalizePrivateKeyHex(rawPrivateKey))
+      : ethers.Wallet.createRandom();
+    const source = rawPrivateKey ? 'admin-imported' : 'admin-generated';
+    this.store.escrowSignerVault = {
+      address: wallet.address,
+      source,
+      encryptedPrivateKey: encryptSecret(wallet.privateKey),
+      createdAt: new Date().toISOString(),
+    };
+    this.store.signerNonces[wallet.address] = this.store.signerNonces[wallet.address] || 1;
+    this.persistStore();
+    return { address: wallet.address, source };
+  }
+
   getSnapshot(): PlatformSnapshot {
     const rawRelayerKey = process.env.RELAYER_PRIVATE_KEY?.trim() || '';
     const rawAdminPass = process.env.ADMIN_PASSCODE?.trim() || '';
     const rawTronKey = process.env.TRON_PRO_API_KEY?.trim() || '';
+    const activeSigner = this.getActiveEscrowSigner();
+    const chainWallets = this.buildChainFeeWalletsPublic();
+    const anyRelayerConfigured =
+      Boolean(rawRelayerKey && /^0x[0-9a-fA-F]{64}$/.test(rawRelayerKey)) ||
+      Object.values(chainWallets).some((w) => w.hasPrivateKey);
+    const anyTronKeyConfigured =
+      rawTronKey.length > 0 ||
+      Object.values(chainWallets).some((w) => w.vmType === 'TRON' && w.hasRpcApiKey);
     const chainSymbols = this.store.chains.map((c) => c.nativeSymbol);
     const nativePrices = getCachedNativePrices([...chainSymbols, 'USDC']);
 
@@ -514,12 +881,14 @@ class ArzRailEngineStore {
       webhookDeliveries: this.store.webhookDeliveries,
       smtpConfig: toPublicSmtpConfig(this.store.smtpConfig),
       mailLogs: this.store.mailLogs,
-      escrowSignerAddress: escrowSigner.address,
+      escrowSignerAddress: activeSigner.wallet.address,
       enterpriseStatus: {
         adminPasscodeViaEnv: rawAdminPass.length > 0,
-        escrowSignerConfigured: Boolean(rawSignerKey && /^0x[0-9a-fA-F]{64}$/.test(rawSignerKey)),
-        relayerKeyConfigured: Boolean(rawRelayerKey && /^0x[0-9a-fA-F]{64}$/.test(rawRelayerKey)),
-        tronApiKeyConfigured: rawTronKey.length > 0,
+        escrowSignerConfigured: activeSigner.source !== 'temporary',
+        escrowSignerSource: activeSigner.source,
+        relayerKeyConfigured: anyRelayerConfigured,
+        tronApiKeyConfigured: anyTronKeyConfigured,
+        vaultKeyViaEnv: isEncryptionKeyViaEnv(),
         nodeEnv: process.env.NODE_ENV || 'development',
         storePath: STORE_FILE,
       },
@@ -527,6 +896,7 @@ class ArzRailEngineStore {
       totalUserAssetsUsd: Number(totalUserAssetsUsd.toFixed(2)),
       checklistState: this.store.checklistState,
       rpcChecks: this.store.rpcChecks,
+      chainWallets,
     };
   }
 
@@ -560,7 +930,7 @@ class ArzRailEngineStore {
       exportedAt: new Date().toISOString(),
       platform: 'ArzRail',
       notice:
-        'Sanitized operational backup (excludes ADMIN_PASSCODE hash, SMTP password, API key hashes, and server env private keys).',
+        'Sanitized operational backup (excludes ADMIN_PASSCODE hash, SMTP password, API key hashes, encrypted fee wallet private keys, encrypted RPC API keys, and server env keys).',
       data: snapshot,
     };
   }
@@ -752,7 +1122,7 @@ class ArzRailEngineStore {
   ): Promise<WebhookDeliveryRecord> {
     const timestamp = Math.floor(Date.now() / 1000);
     const bodyStr = JSON.stringify({ event: eventType, tenantId: tenant.id, timestamp, ...payload });
-    const signingKey = `${tenant.webhookSecretHint}:${escrowSigner.address.slice(0, 12)}`;
+    const signingKey = `${tenant.webhookSecretHint}:${this.getActiveEscrowSigner().wallet.address.slice(0, 12)}`;
     const sigHex = crypto
       .createHmac('sha256', signingKey)
       .update(`${timestamp}.${bodyStr}`)
@@ -1026,8 +1396,9 @@ class ArzRailEngineStore {
       if (chain.vmType === 'TRON') {
         const base = chain.rpcUrl.replace(/\/$/, '');
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (process.env.TRON_PRO_API_KEY?.trim()) {
-          headers['TRON-PRO-API-KEY'] = process.env.TRON_PRO_API_KEY.trim();
+        const tronKey = this.getEffectiveTronApiKey(chainId);
+        if (tronKey) {
+          headers['TRON-PRO-API-KEY'] = tronKey;
         }
         const res = await fetch(`${base}/wallet/getnowblock`, {
           method: 'POST',
@@ -1305,7 +1676,7 @@ class ArzRailEngineStore {
       },
       webhookUrl: input.webhookUrl?.trim() || '',
       webhookSecretHint: `whsec_...${crypto.randomBytes(2).toString('hex')}`,
-      escrowSignerAddress: escrowSigner.address,
+      escrowSignerAddress: this.getActiveEscrowSigner().wallet.address,
       createdAt: new Date().toISOString(),
     };
 
@@ -1720,8 +2091,9 @@ class ArzRailEngineStore {
     // TRON TVM triggerconstantcontract reader
     const base = chain.rpcUrl.replace(/\/$/, '');
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (process.env.TRON_PRO_API_KEY?.trim()) {
-      headers['TRON-PRO-API-KEY'] = process.env.TRON_PRO_API_KEY.trim();
+    const tronKey = this.getEffectiveTronApiKey(chain.chainId);
+    if (tronKey) {
+      headers['TRON-PRO-API-KEY'] = tronKey;
     }
 
     const contractRes = await fetch(`${base}/wallet/getcontract`, {
@@ -2100,8 +2472,9 @@ class ArzRailEngineStore {
     } else {
       const base = chain.rpcUrl.replace(/\/$/, '');
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (process.env.TRON_PRO_API_KEY?.trim()) {
-        headers['TRON-PRO-API-KEY'] = process.env.TRON_PRO_API_KEY.trim();
+      const tronKey = this.getEffectiveTronApiKey(chain.chainId);
+      if (tronKey) {
+        headers['TRON-PRO-API-KEY'] = tronKey;
       }
       const res = await fetch(`${base}/v1/accounts/${encodeURIComponent(wallet.smartAccountAddress)}`, { headers });
       if (res.ok) {
@@ -2361,8 +2734,9 @@ class ArzRailEngineStore {
 
     const escrowIdStr = input.referenceId?.trim() || `esc_${crypto.randomBytes(4).toString('hex')}`;
     const escrowIdBytes32 = ethers.keccak256(ethers.toUtf8Bytes(`${tenant.id}:${escrowIdStr}:${Date.now()}`));
-    const currentNonce = this.store.signerNonces[escrowSigner.address] || 1;
-    this.store.signerNonces[escrowSigner.address] = currentNonce + 1;
+    const activeSigner = this.getActiveEscrowSigner().wallet;
+    const currentNonce = this.store.signerNonces[activeSigner.address] || 1;
+    this.store.signerNonces[activeSigner.address] = currentNonce + 1;
 
     const txHash = deterministicTxHash(`escrow-lock:${escrowIdBytes32}`);
     const record: EscrowRecord = {
@@ -2380,7 +2754,7 @@ class ArzRailEngineStore {
       nonce: currentNonce,
       deadline: Math.floor(Date.now() / 1000) + 86400,
       signature: null,
-      signerAddress: escrowSigner.address,
+      signerAddress: activeSigner.address,
       status: 'LOCKED',
       txHash,
       createdAt: new Date().toISOString(),
@@ -2478,9 +2852,10 @@ class ArzRailEngineStore {
       deadline: BigInt(escrow.deadline),
     };
 
-    const signature = await escrowSigner.signTypedData(domain, types, value);
+    const activeSigner = this.getActiveEscrowSigner().wallet;
+    const signature = await activeSigner.signTypedData(domain, types, value);
     const recoveredSigner = ethers.verifyTypedData(domain, types, value, signature);
-    const eip712DigestVerified = recoveredSigner.toLowerCase() === escrowSigner.address.toLowerCase();
+    const eip712DigestVerified = recoveredSigner.toLowerCase() === activeSigner.address.toLowerCase();
 
     if (!eip712DigestVerified) {
       throw new Error('Typed-data signature verification mismatch.');
@@ -2495,8 +2870,8 @@ class ArzRailEngineStore {
     let executionMode: 'on-chain' | 'ledger-settlement' = 'ledger-settlement';
     let finalTxHash = deterministicTxHash(`escrow-settle:${escrow.escrowIdBytes32}:${recipientDisplay}`);
 
-    // If RELAYER_PRIVATE_KEY is configured and EscrowSettlementRouter has a live locked position on-chain, broadcast settlement tx
-    const rawRelayerKey = process.env.RELAYER_PRIVATE_KEY?.trim();
+    // Use per-chain admin-managed fee wallet (falling back to RELAYER_PRIVATE_KEY env var) when broadcasting live
+    const rawRelayerKey = this.getEffectiveRelayerKey(chain.chainId);
     if (
       chain.vmType === 'EVM' &&
       rawRelayerKey &&

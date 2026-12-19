@@ -9,10 +9,19 @@ import {
   SlidersHorizontal,
   Save,
   ExternalLink,
+  Wallet,
+  QrCode,
+  RefreshCw,
+  KeyRound,
+  Trash2,
+  Eye,
+  EyeOff,
+  ShieldCheck,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ChainAdapter, PlatformSnapshot, RpcPingResult, VMType } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
+import { QrCodeDisplay } from './QrComponents';
 import { getAddressExplorerUrl, isAddressValidForVm } from '../utils/explorer';
 
 interface ChainsViewProps {
@@ -91,10 +100,197 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
   });
   const [chainSuccess, setChainSuccess] = useState<string | null>(null);
 
+  // Escrow Signer (Platform Approval Stamp) controls
+  const [escrowBusy, setEscrowBusy] = useState(false);
+  const [showEscrowImport, setShowEscrowImport] = useState(false);
+  const [escrowImportKey, setEscrowImportKey] = useState('');
+  const [confirmEscrowReplace, setConfirmEscrowReplace] = useState(false);
+
+  // Per-chain Fee Wallet & API Key controls
+  const [walletBusyId, setWalletBusyId] = useState<number | null>(null);
+  const [balanceBusyId, setBalanceBusyId] = useState<number | null>(null);
+  const [qrOpenId, setQrOpenId] = useState<number | null>(null);
+  const [importOpenId, setImportOpenId] = useState<number | null>(null);
+  const [importKeyDraft, setImportKeyDraft] = useState('');
+  const [apiKeyOpenId, setApiKeyOpenId] = useState<number | null>(null);
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [apiKeyBusyId, setApiKeyBusyId] = useState<number | null>(null);
+  const [exportOpenId, setExportOpenId] = useState<number | null>(null);
+  const [exportPassword, setExportPassword] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [revealedKeys, setRevealedKeys] = useState<Record<number, string>>({});
+  const [confirmRemoveId, setConfirmRemoveId] = useState<number | null>(null);
+
   const handleCopy = (key: string, val: string) => {
     navigator.clipboard.writeText(val);
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const handleGenerateEscrowSigner = async () => {
+    setEscrowBusy(true);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.generateEscrowSigner();
+      onSnapshot(res.snapshot);
+      setConfirmEscrowReplace(false);
+      setChainSuccess(`Permanent approval stamp saved (${shortHex(res.address, 8, 6)}). Encrypted in server vault.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate approval stamp.');
+    } finally {
+      setEscrowBusy(false);
+    }
+  };
+
+  const handleImportEscrowSigner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!escrowImportKey.trim()) return;
+    setEscrowBusy(true);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.importEscrowSigner(escrowImportKey.trim());
+      onSnapshot(res.snapshot);
+      setEscrowImportKey('');
+      setShowEscrowImport(false);
+      setChainSuccess(`Imported approval stamp (${shortHex(res.address, 8, 6)}). Encrypted in server vault.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to import approval stamp key.');
+    } finally {
+      setEscrowBusy(false);
+    }
+  };
+
+  const handleGenerateFeeWallet = async (chain: ChainAdapter) => {
+    setWalletBusyId(chain.chainId);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.generateChainFeeWallet(chain.chainId);
+      onSnapshot(res.snapshot);
+      setQrOpenId(chain.chainId);
+      setImportOpenId(null);
+      setImportKeyDraft('');
+      setChainSuccess(
+        `Created ${chain.shortName} fee wallet (${shortHex(res.wallet.address || '', 8, 6)}). Send a small ${chain.nativeSymbol} balance to fund user fees.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to create ${chain.shortName} fee wallet.`);
+    } finally {
+      setWalletBusyId(null);
+    }
+  };
+
+  const handleImportFeeWallet = async (e: React.FormEvent, chain: ChainAdapter) => {
+    e.preventDefault();
+    if (!importKeyDraft.trim()) return;
+    setWalletBusyId(chain.chainId);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.importChainFeeWallet(chain.chainId, importKeyDraft.trim());
+      onSnapshot(res.snapshot);
+      setImportKeyDraft('');
+      setImportOpenId(null);
+      setQrOpenId(chain.chainId);
+      setChainSuccess(`Imported ${chain.shortName} fee wallet (${shortHex(res.wallet.address || '', 8, 6)}). Encrypted on server.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to import ${chain.shortName} fee wallet.`);
+    } finally {
+      setWalletBusyId(null);
+    }
+  };
+
+  const handleCheckFeeBalance = async (chain: ChainAdapter) => {
+    setBalanceBusyId(chain.chainId);
+    setError(null);
+    try {
+      const res = await api.refreshChainFeeWalletBalance(chain.chainId);
+      onSnapshot(res.snapshot);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Could not check ${chain.shortName} balance.`);
+    } finally {
+      setBalanceBusyId(null);
+    }
+  };
+
+  const handleSaveApiKey = async (e: React.FormEvent, chain: ChainAdapter) => {
+    e.preventDefault();
+    setApiKeyBusyId(chain.chainId);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.updateChainRpcApiKey(chain.chainId, apiKeyDraft.trim(), false);
+      onSnapshot(res.snapshot);
+      setApiKeyDraft('');
+      setApiKeyOpenId(null);
+      setChainSuccess(`Saved encrypted API key for ${chain.shortName}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to save ${chain.shortName} API key.`);
+    } finally {
+      setApiKeyBusyId(null);
+    }
+  };
+
+  const handleClearApiKey = async (chain: ChainAdapter) => {
+    setApiKeyBusyId(chain.chainId);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.updateChainRpcApiKey(chain.chainId, '', true);
+      onSnapshot(res.snapshot);
+      setChainSuccess(`Cleared saved API key for ${chain.shortName}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to clear ${chain.shortName} API key.`);
+    } finally {
+      setApiKeyBusyId(null);
+    }
+  };
+
+  const handleExportPrivateKey = async (e: React.FormEvent, chain: ChainAdapter) => {
+    e.preventDefault();
+    setExportBusy(true);
+    setExportError(null);
+    try {
+      const res = await api.exportChainFeeWalletPrivateKey(chain.chainId, exportPassword);
+      setRevealedKeys((prev) => ({ ...prev, [chain.chainId]: res.privateKey }));
+      setExportPassword('');
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Incorrect admin passcode.');
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const closeExportPanel = (targetChainId: number) => {
+    setExportOpenId(null);
+    setExportPassword('');
+    setExportError(null);
+    setRevealedKeys((prev) => {
+      const next = { ...prev };
+      delete next[targetChainId];
+      return next;
+    });
+  };
+
+  const handleRemoveFeeWallet = async (chain: ChainAdapter) => {
+    setWalletBusyId(chain.chainId);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.deleteChainFeeWallet(chain.chainId);
+      onSnapshot(res.snapshot);
+      setConfirmRemoveId(null);
+      setQrOpenId((prev) => (prev === chain.chainId ? null : prev));
+      closeExportPanel(chain.chainId);
+      setChainSuccess(`Removed admin-managed fee wallet from ${chain.shortName}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to remove ${chain.shortName} fee wallet.`);
+    } finally {
+      setWalletBusyId(null);
+    }
   };
 
   const handleVmChange = (nextVm: VMType) => {
@@ -299,13 +495,139 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
         })}
       </div>
 
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
+              <h2 className="text-sm font-semibold text-slate-900">
+                Platform Approval Stamp (Escrow Signer)
+              </h2>
+            </div>
+            <p className="text-xs text-slate-600 max-w-2xl leading-relaxed">
+              Your platform&apos;s digital rubber stamp for approving held escrow payouts. It holds{' '}
+              <strong>no money</strong>—create it once here so it stays permanent across restarts.
+            </p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-xs text-slate-600">
+              <button
+                type="button"
+                onClick={() => handleCopy('escrow-signer', snapshot.escrowSignerAddress)}
+                className="inline-flex items-center gap-1.5 font-mono text-slate-900 hover:text-blue-600 cursor-pointer"
+              >
+                {shortHex(snapshot.escrowSignerAddress, 10, 8)}
+                {copiedKey === 'escrow-signer' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-slate-400" />
+                )}
+              </button>
+              <span
+                className={`font-medium ${
+                  snapshot.enterpriseStatus.escrowSignerSource === 'temporary'
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+                }`}
+              >
+                {snapshot.enterpriseStatus.escrowSignerSource === 'env'
+                  ? 'Locked by server .env'
+                  : snapshot.enterpriseStatus.escrowSignerSource === 'admin-generated'
+                    ? 'Saved in encrypted vault'
+                    : snapshot.enterpriseStatus.escrowSignerSource === 'admin-imported'
+                      ? 'Imported in encrypted vault'
+                      : 'Temporary (resets on restart)'}
+              </span>
+              <span className="text-slate-500">
+                Vault encryption:{' '}
+                {snapshot.enterpriseStatus.vaultKeyViaEnv
+                  ? 'SETTINGS_ENCRYPTION_KEY (.env)'
+                  : 'Auto-generated key (data/.vault-key)'}
+              </span>
+            </div>
+          </div>
+
+          {snapshot.enterpriseStatus.escrowSignerSource !== 'env' && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {snapshot.enterpriseStatus.escrowSignerSource === 'temporary' ? (
+                <button
+                  type="button"
+                  disabled={escrowBusy}
+                  onClick={handleGenerateEscrowSigner}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  {escrowBusy ? 'Saving...' : 'Generate Permanent Stamp'}
+                </button>
+              ) : confirmEscrowReplace ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={escrowBusy}
+                    onClick={handleGenerateEscrowSigner}
+                    className="min-h-[44px] px-3 py-2 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 cursor-pointer disabled:opacity-60"
+                  >
+                    {escrowBusy ? 'Replacing...' : 'Confirm Rotate'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmEscrowReplace(false)}
+                    className="min-h-[44px] px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmEscrowReplace(true)}
+                  className="min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  Rotate Stamp
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowEscrowImport((v) => !v)}
+                className="min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                {showEscrowImport ? 'Close Import' : 'Import Key'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {showEscrowImport && snapshot.enterpriseStatus.escrowSignerSource !== 'env' && (
+          <form
+            onSubmit={handleImportEscrowSigner}
+            className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row gap-2.5"
+          >
+            <input
+              type="password"
+              required
+              autoComplete="off"
+              value={escrowImportKey}
+              onChange={(e) => setEscrowImportKey(e.target.value)}
+              placeholder="Paste 64-character hex private key (0x...)"
+              className={`${monoInputClass} flex-1`}
+            />
+            <button
+              type="submit"
+              disabled={escrowBusy}
+              className="min-h-[44px] px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer shrink-0 disabled:opacity-60"
+            >
+              {escrowBusy ? 'Importing...' : 'Save Encrypted Key'}
+            </button>
+          </form>
+        )}
+      </div>
+
       <div className="p-4 rounded-xl bg-white border border-slate-200 text-xs text-slate-600 leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <span className="font-semibold text-slate-900">Live Mainnet Verification:</span>{' '}
           Click <strong>Ping RPC</strong> on any network below to query live block height and inspect whether <code className="font-mono text-slate-800">MultiTokenFactory</code>, <code className="font-mono text-slate-800">EscrowSettlementRouter</code>, <code className="font-mono text-slate-800">SponsorRelayerVault</code>, and <code className="font-mono text-slate-800">USDC</code> have verified on-chain bytecode. Click <strong>Configure</strong> to bind your deployed mainnet contracts.
         </div>
-        <span className="font-mono text-[11px] text-slate-500 shrink-0">
-          TRON Key: {snapshot.enterpriseStatus.tronApiKeyConfigured ? 'Configured' : 'Public tier'}
+        <span className="font-mono text-[11px] text-slate-500 shrink-0 tabular-nums">
+          Fee Wallets: {Object.values(snapshot.chainWallets || {}).filter((w) => w.hasPrivateKey).length}/{snapshot.chains.length}
         </span>
       </div>
 
@@ -465,6 +787,11 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
         {snapshot.chains.map((chain) => {
           const tokenCount = snapshot.tokens.filter((t) => t.chainId === chain.chainId).length;
           const ping = pingResults[chain.chainId];
+          const feeWallet = snapshot.chainWallets?.[chain.chainId];
+          const hasStoredVaultKey =
+            feeWallet?.source === 'admin-generated' || feeWallet?.source === 'admin-imported';
+          const feeExplorerUrl = feeWallet?.address ? getAddressExplorerUrl(chain, feeWallet.address) : null;
+          const apiKeyLabel = chain.vmType === 'TRON' ? 'TronGrid API Key' : 'RPC API Key';
           return (
             <div key={chain.id} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
@@ -701,6 +1028,360 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Per-Chain Fee Wallet & API Key Section */}
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Wallet className="w-4 h-4 text-slate-700 shrink-0" />
+                    <span className="text-xs font-semibold text-slate-900">
+                      {chain.shortName} Fee Wallet ({chain.nativeSymbol})
+                    </span>
+                  </div>
+                  <span
+                    className={`text-[11px] font-medium ${
+                      feeWallet?.address ? 'text-emerald-700' : 'text-slate-500'
+                    }`}
+                  >
+                    {feeWallet?.source === 'admin-generated'
+                      ? 'Admin-created (encrypted)'
+                      : feeWallet?.source === 'admin-imported'
+                        ? 'Imported (encrypted)'
+                        : feeWallet?.source === 'env'
+                          ? 'From server .env'
+                          : 'Not created yet'}
+                  </span>
+                </div>
+
+                {!feeWallet?.address ? (
+                  <div className="space-y-3">
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Create a fresh wallet for {chain.shortName} right here. The private key is encrypted on the server automatically—just deposit a small amount of{' '}
+                      <strong>{chain.nativeSymbol}</strong> so your users can transact free.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={walletBusyId === chain.chainId}
+                        onClick={() => handleGenerateFeeWallet(chain)}
+                        className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer disabled:opacity-60"
+                      >
+                        <Wallet className="w-3.5 h-3.5" />
+                        {walletBusyId === chain.chainId ? 'Creating...' : 'Create Fee Wallet'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImportOpenId((prev) => (prev === chain.chainId ? null : chain.chainId));
+                          setImportKeyDraft('');
+                        }}
+                        className="min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                      >
+                        {importOpenId === chain.chainId ? 'Cancel Import' : 'Import Existing Key'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-slate-500">Deposit Address</div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(`fee:${chain.chainId}`, feeWallet.address || '')}
+                            className="inline-flex items-center gap-1.5 font-mono text-slate-900 hover:text-blue-600 cursor-pointer"
+                          >
+                            {shortHex(feeWallet.address, 10, 8)}
+                            {copiedKey === `fee:${chain.chainId}` ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5 text-slate-400" />
+                            )}
+                          </button>
+                          {feeExplorerUrl && (
+                            <a
+                              href={feeExplorerUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              aria-label={`Open ${chain.shortName} fee wallet on explorer`}
+                              className="text-slate-400 hover:text-blue-600"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="sm:text-right shrink-0">
+                        <div className="text-[11px] text-slate-500">Native Balance</div>
+                        <div className="font-mono font-semibold text-slate-900 tabular-nums mt-0.5">
+                          {feeWallet.nativeBalance !== null
+                            ? `${feeWallet.nativeBalance.toFixed(4)} ${chain.nativeSymbol}`
+                            : 'Not checked'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {feeWallet.balanceError && (
+                      <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                        Balance check error: {feeWallet.balanceError}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setQrOpenId((prev) => (prev === chain.chainId ? null : chain.chainId))}
+                        className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        {qrOpenId === chain.chainId ? 'Hide QR' : 'Deposit QR'}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={balanceBusyId === chain.chainId}
+                        onClick={() => handleCheckFeeBalance(chain)}
+                        className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${balanceBusyId === chain.chainId ? 'animate-spin' : ''}`} />
+                        {balanceBusyId === chain.chainId ? 'Checking...' : 'Check Balance'}
+                      </button>
+
+                      {hasStoredVaultKey && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (exportOpenId === chain.chainId) {
+                                closeExportPanel(chain.chainId);
+                              } else {
+                                setExportOpenId(chain.chainId);
+                                setExportPassword('');
+                                setExportError(null);
+                              }
+                            }}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                          >
+                            {exportOpenId === chain.chainId ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            Backup Key
+                          </button>
+
+                          {confirmRemoveId === chain.chainId ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={walletBusyId === chain.chainId}
+                                onClick={() => handleRemoveFeeWallet(chain)}
+                                className="min-h-[40px] px-2.5 py-1.5 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 cursor-pointer disabled:opacity-60"
+                              >
+                                Confirm Remove
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRemoveId(null)}
+                                className="min-h-[40px] px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveId(chain.chainId)}
+                              className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-700 bg-white border border-rose-200 rounded-lg hover:bg-rose-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Remove
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {qrOpenId === chain.chainId && (
+                      <div className="pt-3 border-t border-slate-200 flex flex-col items-center gap-2">
+                        <p className="text-[11px] text-slate-600 text-center max-w-sm">
+                          Scan or copy this address to send a small working balance of{' '}
+                          <strong>{chain.nativeSymbol}</strong> on <strong>{chain.name}</strong>.
+                        </p>
+                        <QrCodeDisplay
+                          value={feeWallet.address}
+                          size={168}
+                          label={feeWallet.address}
+                          fileName={`${chain.shortName.toLowerCase().replace(/\s+/g, '-')}-fee-wallet.png`}
+                        />
+                      </div>
+                    )}
+
+                    {exportOpenId === chain.chainId && hasStoredVaultKey && (
+                      <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                        {!revealedKeys[chain.chainId] ? (
+                          <form
+                            onSubmit={(e) => handleExportPrivateKey(e, chain)}
+                            className="space-y-2"
+                          >
+                            <p className="text-[11px] text-slate-600">
+                              Enter your current admin passcode to reveal this private key once for offline backup.
+                            </p>
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <input
+                                type="password"
+                                required
+                                autoComplete="current-password"
+                                value={exportPassword}
+                                onChange={(e) => setExportPassword(e.target.value)}
+                                placeholder="Current admin passcode"
+                                className={`${inputClass} flex-1`}
+                              />
+                              <button
+                                type="submit"
+                                disabled={exportBusy}
+                                className="min-h-[44px] px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0 disabled:opacity-60"
+                              >
+                                {exportBusy ? 'Verifying...' : 'Reveal Key'}
+                              </button>
+                            </div>
+                            {exportError && (
+                              <p className="text-[11px] text-rose-700">{exportError}</p>
+                            )}
+                          </form>
+                        ) : (
+                          <div className="space-y-2 p-3 rounded-lg bg-amber-50 border border-amber-200">
+                            <p className="text-[11px] font-medium text-amber-900">
+                              Store this key safely in a password manager. Anyone with this key can spend funds in this fee wallet.
+                            </p>
+                            <div className="font-mono text-xs break-all bg-white border border-amber-200 rounded px-2.5 py-2 text-slate-900 select-all">
+                              {revealedKeys[chain.chainId]}
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleCopy(`pk:${chain.chainId}`, revealedKeys[chain.chainId])}
+                                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                              >
+                                {copiedKey === `pk:${chain.chainId}` ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                                {copiedKey === `pk:${chain.chainId}` ? 'Copied' : 'Copy Key'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => closeExportPanel(chain.chainId)}
+                                className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                              >
+                                Hide Key
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {importOpenId === chain.chainId && !feeWallet?.address && (
+                  <form
+                    onSubmit={(e) => handleImportFeeWallet(e, chain)}
+                    className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row gap-2"
+                  >
+                    <input
+                      type="password"
+                      required
+                      autoComplete="off"
+                      value={importKeyDraft}
+                      onChange={(e) => setImportKeyDraft(e.target.value)}
+                      placeholder="Paste 64-character hex private key (0x...)"
+                      className={`${monoInputClass} flex-1`}
+                    />
+                    <button
+                      type="submit"
+                      disabled={walletBusyId === chain.chainId}
+                      className="min-h-[44px] px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0 disabled:opacity-60"
+                    >
+                      {walletBusyId === chain.chainId ? 'Importing...' : 'Save Encrypted'}
+                    </button>
+                  </form>
+                )}
+
+                {/* Per-Chain API Key Row */}
+                <div className="pt-2.5 border-t border-slate-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-600 inline-flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+                      {apiKeyLabel}:{' '}
+                      <strong
+                        className={
+                          feeWallet?.hasRpcApiKey ? 'text-emerald-700 font-medium' : 'text-slate-500 font-medium'
+                        }
+                      >
+                        {feeWallet?.rpcApiKeySource === 'admin'
+                          ? 'Saved in vault'
+                          : feeWallet?.rpcApiKeySource === 'env'
+                            ? 'From server .env'
+                            : 'Public tier'}
+                      </strong>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {feeWallet?.rpcApiKeySource === 'admin' && (
+                        <button
+                          type="button"
+                          disabled={apiKeyBusyId === chain.chainId}
+                          onClick={() => handleClearApiKey(chain)}
+                          className="min-h-[36px] px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          Clear
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setApiKeyOpenId((prev) => (prev === chain.chainId ? null : chain.chainId));
+                          setApiKeyDraft('');
+                        }}
+                        className="min-h-[36px] px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
+                      >
+                        {apiKeyOpenId === chain.chainId
+                          ? 'Cancel'
+                          : feeWallet?.rpcApiKeySource === 'admin'
+                            ? 'Replace Key'
+                            : 'Set API Key'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {apiKeyOpenId === chain.chainId && (
+                    <form
+                      onSubmit={(e) => handleSaveApiKey(e, chain)}
+                      className="flex flex-col sm:flex-row gap-2"
+                    >
+                      <input
+                        type="password"
+                        required
+                        autoComplete="off"
+                        value={apiKeyDraft}
+                        onChange={(e) => setApiKeyDraft(e.target.value)}
+                        placeholder={
+                          chain.vmType === 'TRON'
+                            ? 'Paste free key from trongrid.io'
+                            : 'Optional node provider API key'
+                        }
+                        className={`${monoInputClass} flex-1`}
+                      />
+                      <button
+                        type="submit"
+                        disabled={apiKeyBusyId === chain.chainId}
+                        className="min-h-[44px] px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0 disabled:opacity-60"
+                      >
+                        {apiKeyBusyId === chain.chainId ? 'Saving...' : 'Save Key'}
+                      </button>
+                    </form>
+                  )}
+                </div>
               </div>
 
               <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
