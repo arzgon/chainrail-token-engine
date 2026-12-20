@@ -774,6 +774,46 @@ async function startServer() {
     }
   });
 
+  // Per-Tenant Dedicated SMTP Relay (Admin Only — encrypted at rest)
+  app.put('/api/v1/tenants/:tenantId/smtp', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const smtpConfig = chainEngine.updateTenantSmtpConfig(String(req.params.tenantId), req.body || {});
+      res.json({ smtpConfig, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save tenant SMTP settings.' });
+    }
+  });
+
+  app.delete('/api/v1/tenants/:tenantId/smtp', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      chainEngine.deleteTenantSmtpConfig(String(req.params.tenantId));
+      res.json({ ok: true, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to remove tenant SMTP settings.' });
+    }
+  });
+
+  app.post('/api/v1/tenants/:tenantId/smtp/verify', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const result = await chainEngine.verifyTenantSmtp(String(req.params.tenantId));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Tenant SMTP verification failed.' });
+    }
+  });
+
+  app.post('/api/v1/tenants/:tenantId/smtp/test', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const record = await chainEngine.sendTenantTestMail(
+        String(req.params.tenantId),
+        String(req.body?.to || '')
+      );
+      res.json({ record, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Tenant test email failed.' });
+    }
+  });
+
   // API Keys (Admin Only)
   app.post('/api/v1/tenants/:tenantId/api-keys', requireAdminAuth, (req: Request, res: Response) => {
     try {
@@ -1033,8 +1073,9 @@ async function startServer() {
   // Non-Custodial Wallet Auth (Email OTP via SMTP, WebAuthn Passkey, EIP-191 Browser Wallet, or Partner API Key)
   app.post('/api/v1/wallet/request-otp', async (req: Request, res: Response) => {
     try {
+      const tenantId = String(req.body?.tenantId || '').trim();
       const email = String(req.body?.email || '').trim().toLowerCase();
-      const rateKey = `${req.ip || 'unknown'}:${email}`;
+      const rateKey = `${req.ip || 'unknown'}:${tenantId}:${email}`;
       const now = Date.now();
       const entry = otpRequestTracker.get(rateKey);
       if (entry && entry.resetAt > now && entry.count >= 5) {
@@ -1043,7 +1084,7 @@ async function startServer() {
         });
         return;
       }
-      const result = await chainEngine.requestWalletOtp(String(req.body?.tenantId || ''), email);
+      const result = await chainEngine.requestWalletOtp(tenantId, email);
       otpRequestTracker.set(rateKey, {
         count: entry && entry.resetAt > now ? entry.count + 1 : 1,
         resetAt: entry && entry.resetAt > now ? entry.resetAt : now + 15 * 60 * 1000,
@@ -1264,6 +1305,30 @@ async function startServer() {
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to activate network wallet.' });
+    }
+  });
+
+  app.patch('/api/v1/wallet/preferences', async (req: Request, res: Response) => {
+    try {
+      const tenantId = String(req.body?.tenantId || '');
+      const email = String(req.body?.email || '');
+      if (!hasWalletAccess(req, tenantId, email)) {
+        res.status(401).json({ error: 'Wallet session or admin authorization required.' });
+        return;
+      }
+      const preferences = chainEngine.updateWalletPreferences(tenantId, email, {
+        emailReceiptsEnabled: req.body?.emailReceiptsEnabled,
+        preferredChainId: req.body?.preferredChainId,
+        displayLabel: req.body?.displayLabel,
+      });
+      const portfolio = await chainEngine.syncUserPortfolio({
+        tenantId,
+        email,
+        syncOnChain: false,
+      });
+      res.json({ preferences, portfolio });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save wallet preferences.' });
     }
   });
 

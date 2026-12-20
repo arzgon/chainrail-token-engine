@@ -36,8 +36,11 @@ import type {
   RpcPingResult,
   SmartWalletAccount,
   TenantApp,
+  TenantAuthPolicy,
+  TenantMailPolicy,
   UserPortfolioSummary,
   VMType,
+  WalletPreferences,
   WebhookDeliveryRecord,
 } from '../src/types.ts';
 import { fetchLiveNativePrices, getCachedNativePrices } from './priceOracle.ts';
@@ -75,7 +78,9 @@ import {
 import {
   buildOtpEmailContent,
   buildReceiptEmailContent,
+  buildStoredSmtpWithEncryptedPass,
   resolveEffectiveSmtp,
+  resolveTenantSmtp,
   sendMailViaSmtp,
   toPublicSmtpConfig,
   verifySmtpConnection,
@@ -171,6 +176,7 @@ interface InternalStore {
   chainFeeWallets: Record<number, StoredChainFeeWallet>;
   escrowSignerVault: StoredEscrowSigner | null;
   tenantWebhookSecrets: Record<string, EncryptedSecret>;
+  tenantSmtpConfigs: Record<string, StoredSmtpConfig>;
   automationConfig: AutomationConfig;
   alertLogs: AlertLogRecord[];
   lastAutoCheckAt: string | null;
@@ -190,6 +196,26 @@ const DEFAULT_AUTOMATION_CONFIG: AutomationConfig = {
   backupIntervalHours: 24,
   maxLocalBackups: 14,
   autoSyncSponsorTanks: false,
+};
+
+const DEFAULT_TENANT_MAIL_POLICY: TenantMailPolicy = {
+  useCustomSmtp: false,
+  sendOtpEmails: true,
+  sendReceiptEmails: true,
+  otpExpiryMinutes: 10,
+  fromName: '',
+  fromEmail: '',
+  replyToEmail: '',
+  supportEmail: '',
+  alertEmail: '',
+  whiteLabelBrand: false,
+};
+
+const DEFAULT_TENANT_AUTH_POLICY: TenantAuthPolicy = {
+  allowEmailOtp: true,
+  allowPasskey: true,
+  allowBrowserWallet: true,
+  allowedChainIds: [],
 };
 
 const STORE_FILE = path.resolve(process.cwd(), 'data/arzrail-store.json');
@@ -708,6 +734,7 @@ function createEmptyProductionStore(): InternalStore {
     chainFeeWallets: {},
     escrowSignerVault: null,
     tenantWebhookSecrets: {},
+    tenantSmtpConfigs: {},
     automationConfig: { ...DEFAULT_AUTOMATION_CONFIG },
     alertLogs: [],
     lastAutoCheckAt: null,
@@ -790,6 +817,10 @@ class ArzRailEngineStore {
         tenantWebhookSecrets:
           parsed.tenantWebhookSecrets && typeof parsed.tenantWebhookSecrets === 'object'
             ? parsed.tenantWebhookSecrets
+            : {},
+        tenantSmtpConfigs:
+          parsed.tenantSmtpConfigs && typeof parsed.tenantSmtpConfigs === 'object'
+            ? parsed.tenantSmtpConfigs
             : {},
         automationConfig: {
           ...DEFAULT_AUTOMATION_CONFIG,
@@ -1416,6 +1447,11 @@ class ArzRailEngineStore {
 
     const publicTenants: TenantApp[] = this.store.tenants.map((t) => ({
       ...t,
+      mailPolicy: { ...DEFAULT_TENANT_MAIL_POLICY, ...(t.mailPolicy || {}) },
+      authPolicy: { ...DEFAULT_TENANT_AUTH_POLICY, ...(t.authPolicy || {}) },
+      smtpConfig: this.store.tenantSmtpConfigs[t.id]
+        ? toPublicSmtpConfig(this.store.tenantSmtpConfigs[t.id], false)
+        : null,
       hasWebhookSecret: Boolean(this.store.tenantWebhookSecrets[t.id]),
     }));
 
@@ -2408,16 +2444,48 @@ class ArzRailEngineStore {
   }
 
   getPublicPortalSnapshot(matchedTenantId?: string | null) {
-    const smtp = toPublicSmtpConfig(this.store.smtpConfig);
     const scopedTenant = matchedTenantId
       ? this.store.tenants.find((t) => t.id === matchedTenantId) || null
       : null;
 
-    const tenants = (scopedTenant ? [scopedTenant] : this.store.tenants).map((t) => ({
-      ...t,
-      webhookUrl: '',
-      webhookSecretHint: '',
-    }));
+    const tenants = (scopedTenant ? [scopedTenant] : this.store.tenants).map((t) => {
+      const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(t.mailPolicy || {}) };
+      const ap = { ...DEFAULT_TENANT_AUTH_POLICY, ...(t.authPolicy || {}) };
+      return {
+        ...t,
+        webhookUrl: '',
+        webhookSecretHint: '',
+        smtpConfig: null,
+        mailPolicy: {
+          useCustomSmtp: mp.useCustomSmtp,
+          sendOtpEmails: mp.sendOtpEmails,
+          sendReceiptEmails: mp.sendReceiptEmails,
+          otpExpiryMinutes: mp.otpExpiryMinutes,
+          supportEmail: mp.supportEmail || '',
+          whiteLabelBrand: Boolean(mp.whiteLabelBrand),
+        },
+        authPolicy: ap,
+      };
+    });
+
+    const isMailEnabledForTenant = (t?: TenantApp | null): boolean => {
+      if (!t) {
+        const s = toPublicSmtpConfig(this.store.smtpConfig);
+        return s.enabled && Boolean(s.host);
+      }
+      const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(t.mailPolicy || {}) };
+      const ap = { ...DEFAULT_TENANT_AUTH_POLICY, ...(t.authPolicy || {}) };
+      if (!mp.sendOtpEmails || !ap.allowEmailOtp) return false;
+      const resolved = resolveTenantSmtp(this.store.smtpConfig, this.store.tenantSmtpConfigs[t.id], mp);
+      const eff = resolveEffectiveSmtp(resolved.stored, resolved.allowEnvFallback).config;
+      return eff.enabled && Boolean(eff.host);
+    };
+
+    const allowedChains =
+      scopedTenant?.authPolicy?.allowedChainIds && scopedTenant.authPolicy.allowedChainIds.length > 0
+        ? this.store.chains.filter((c) => scopedTenant.authPolicy!.allowedChainIds!.includes(c.chainId))
+        : this.store.chains;
+
     const tokens = scopedTenant
       ? this.store.tokens.filter((tok) => tok.tenantId === scopedTenant.id)
       : this.store.tokens;
@@ -2434,12 +2502,12 @@ class ArzRailEngineStore {
       }));
 
     return {
-      chains: this.store.chains,
+      chains: allowedChains.length > 0 ? allowedChains : this.store.chains,
       tenants,
       tokens,
       wallets: [] as SmartWalletAccount[],
       events,
-      mailEnabled: smtp.enabled && Boolean(smtp.host),
+      mailEnabled: isMailEnabledForTenant(scopedTenant),
       matchedTenantId: scopedTenant ? scopedTenant.id : null,
     };
   }
@@ -2476,26 +2544,7 @@ class ArzRailEngineStore {
   }
 
   updateSmtpConfig(input: Partial<StoredSmtpConfig> & { clearPassword?: boolean }): ReturnType<typeof toPublicSmtpConfig> {
-    const current = resolveEffectiveSmtp(this.store.smtpConfig).config;
-    const clearPassword = Boolean(input.clearPassword);
-    const hasNewPass = typeof input.pass === 'string' && input.pass.length > 0;
-    const next: StoredSmtpConfig = {
-      enabled: input.enabled !== undefined ? Boolean(input.enabled) : current.enabled,
-      host: input.host !== undefined ? input.host.trim() : current.host,
-      port: input.port !== undefined ? Math.min(65535, Math.max(1, Number(input.port) || 587)) : current.port,
-      secure: input.secure !== undefined ? Boolean(input.secure) : current.secure,
-      user: input.user !== undefined ? input.user.trim() : current.user,
-      pass: clearPassword
-        ? ''
-        : hasNewPass
-          ? input.pass!
-          : this.store.smtpConfig?.pass || '',
-      passCleared: clearPassword ? true : hasNewPass ? false : this.store.smtpConfig?.passCleared,
-      fromName: input.fromName !== undefined ? input.fromName.trim() : current.fromName,
-      fromEmail: input.fromEmail !== undefined ? input.fromEmail.trim() : current.fromEmail,
-      rejectUnauthorized:
-        input.rejectUnauthorized !== undefined ? Boolean(input.rejectUnauthorized) : current.rejectUnauthorized,
-    };
+    const next = buildStoredSmtpWithEncryptedPass(this.store.smtpConfig, input);
 
     if (next.enabled && !next.host) {
       throw new Error('SMTP host is required when mail delivery is enabled.');
@@ -2506,7 +2555,7 @@ class ArzRailEngineStore {
       type: 'ADMIN_ACTION',
       chainId: 137,
       tenantId: 'platform',
-      summary: `Updated SMTP / Docker Mailserver settings (${next.host || 'unconfigured'}:${next.port}, ${next.enabled ? 'enabled' : 'disabled'})`,
+      summary: `Updated platform SMTP / Docker Mailserver settings (${next.host || 'unconfigured'}:${next.port}, ${next.enabled ? 'enabled' : 'disabled'})`,
       txHash: deterministicTxHash(`smtp:${next.host}:${next.port}`),
       feeSponsoredUsd: 0,
     });
@@ -2514,8 +2563,74 @@ class ArzRailEngineStore {
     return toPublicSmtpConfig(this.store.smtpConfig);
   }
 
+  getTenantSmtpPublic(tenantId: string): ReturnType<typeof toPublicSmtpConfig> | null {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const stored = this.store.tenantSmtpConfigs[tenantId];
+    return stored ? toPublicSmtpConfig(stored, false) : null;
+  }
+
+  updateTenantSmtpConfig(
+    tenantId: string,
+    input: Partial<StoredSmtpConfig> & { clearPassword?: boolean; useCustomSmtp?: boolean }
+  ): ReturnType<typeof toPublicSmtpConfig> {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const existing = this.store.tenantSmtpConfigs[tenantId] || null;
+    const next = buildStoredSmtpWithEncryptedPass(existing, input, {
+      enabled: false,
+      host: '',
+      port: 587,
+      secure: false,
+      user: '',
+      fromName: tenant.name,
+      fromEmail: tenant.mailPolicy?.fromEmail || '',
+      replyToEmail: tenant.mailPolicy?.replyToEmail || '',
+      rejectUnauthorized: true,
+    });
+    if (next.enabled && !next.host) {
+      throw new Error('SMTP host is required when custom tenant mail delivery is enabled.');
+    }
+    this.store.tenantSmtpConfigs[tenantId] = next;
+    tenant.mailPolicy = {
+      ...DEFAULT_TENANT_MAIL_POLICY,
+      ...(tenant.mailPolicy || {}),
+      ...(input.useCustomSmtp !== undefined ? { useCustomSmtp: Boolean(input.useCustomSmtp) } : {}),
+    };
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId: tenant.defaultChainId,
+      tenantId: tenant.id,
+      summary: `Updated dedicated SMTP relay for ${tenant.name} (${next.host || 'unconfigured'}:${next.port}, ${next.enabled ? 'enabled' : 'disabled'})`,
+      txHash: deterministicTxHash(`tenant-smtp:${tenant.id}:${next.host}:${next.port}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return toPublicSmtpConfig(next, false);
+  }
+
+  deleteTenantSmtpConfig(tenantId: string): void {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    delete this.store.tenantSmtpConfigs[tenantId];
+    if (tenant.mailPolicy) {
+      tenant.mailPolicy = { ...DEFAULT_TENANT_MAIL_POLICY, ...tenant.mailPolicy, useCustomSmtp: false };
+    }
+    this.persistStore();
+  }
+
   async verifySmtp() {
     return verifySmtpConnection(this.store.smtpConfig);
+  }
+
+  async verifyTenantSmtp(tenantId: string) {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const stored = this.store.tenantSmtpConfigs[tenantId] || null;
+    if (!stored || !stored.host) {
+      throw new Error(`No dedicated SMTP host configured for ${tenant.name}.`);
+    }
+    return verifySmtpConnection(stored, false);
   }
 
   async sendTestMail(recipientEmail: string): Promise<MailDeliveryRecord> {
@@ -2532,6 +2647,7 @@ class ArzRailEngineStore {
         <p style="margin:0;font-size:14px;color:#334155">Your SMTP / Docker Mailserver relay is connected and ready for user OTP authentication and transaction receipts.</p>
       </div>`,
       kind: 'test',
+      smtpScope: 'platform',
     });
     this.pushMailLog(record);
     if (record.status === 'failed') {
@@ -2540,22 +2656,76 @@ class ArzRailEngineStore {
     return record;
   }
 
+  async sendTenantTestMail(tenantId: string, recipientEmail: string): Promise<MailDeliveryRecord> {
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const cleanTo = recipientEmail.trim();
+    if (!cleanTo || !cleanTo.includes('@')) {
+      throw new Error('A valid recipient email address is required.');
+    }
+    const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(tenant.mailPolicy || {}) };
+    const resolved = resolveTenantSmtp(
+      this.store.smtpConfig,
+      this.store.tenantSmtpConfigs[tenant.id],
+      mp
+    );
+    const content = buildOtpEmailContent({
+      tenantName: tenant.name,
+      code: '123456',
+      expiresMinutes: mp.otpExpiryMinutes || 10,
+      primaryColor: tenant.primaryColor,
+      supportEmail: mp.supportEmail,
+      whiteLabelBrand: mp.whiteLabelBrand,
+    });
+    const record = await sendMailViaSmtp(resolved.stored, {
+      to: cleanTo,
+      subject: `[Test] ${content.subject.replace('123456 is your ', 'Mail test for ')}`,
+      text: `Live mail test for ${tenant.name} via ${resolved.smtpScope === 'tenant' ? 'dedicated tenant SMTP' : 'platform SMTP fallback'}.\n\n${new Date().toISOString()}`,
+      html: content.html.replace('123456', 'TEST OK'),
+      kind: 'test',
+      tenantId: tenant.id,
+      smtpScope: resolved.smtpScope,
+      allowEnvFallback: resolved.allowEnvFallback,
+      fromNameOverride: resolved.fromNameOverride,
+      fromEmailOverride: resolved.fromEmailOverride,
+      replyToOverride: resolved.replyToOverride,
+    });
+    this.pushMailLog(record);
+    if (record.status === 'failed') {
+      throw new Error(record.error || `Test email failed for ${tenant.name}.`);
+    }
+    return record;
+  }
+
   async requestWalletOtp(tenantId: string, email: string): Promise<{ sent: boolean; expiresInMinutes: number }> {
     const tenant = this.store.tenants.find((t) => t.id === tenantId);
     if (!tenant) throw new Error('Tenant not found.');
+
+    const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(tenant.mailPolicy || {}) };
+    const ap = { ...DEFAULT_TENANT_AUTH_POLICY, ...(tenant.authPolicy || {}) };
+    if (!ap.allowEmailOtp || !mp.sendOtpEmails) {
+      throw new Error(`Email OTP sign-in is disabled for ${tenant.name}.`);
+    }
 
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       throw new Error('Please enter a valid email address.');
     }
 
-    const { config } = resolveEffectiveSmtp(this.store.smtpConfig);
+    const resolved = resolveTenantSmtp(
+      this.store.smtpConfig,
+      this.store.tenantSmtpConfigs[tenant.id],
+      mp
+    );
+    const { config } = resolveEffectiveSmtp(resolved.stored, resolved.allowEnvFallback);
     if (!config.enabled || !config.host) {
-      throw new Error('SMTP mail delivery is not configured yet. Set up your Docker Mailserver in /admin -> SMTP & Mail.');
+      throw new Error(
+        `SMTP mail delivery is not configured yet for ${tenant.name}. Configure Mailserver settings in Admin.`
+      );
     }
 
     const code = String(crypto.randomInt(100000, 1000000));
-    const expiresMinutes = 10;
+    const expiresMinutes = Math.min(30, Math.max(3, Math.floor(Number(mp.otpExpiryMinutes) || 10)));
     const key = `${tenant.id}:${cleanEmail}`;
     const existingOtp = this.pendingOtps.get(key);
     const now = Date.now();
@@ -2574,14 +2744,23 @@ class ArzRailEngineStore {
       tenantName: tenant.name,
       code,
       expiresMinutes,
+      primaryColor: tenant.primaryColor,
+      supportEmail: mp.supportEmail,
+      whiteLabelBrand: mp.whiteLabelBrand,
     });
 
-    const log = await sendMailViaSmtp(this.store.smtpConfig, {
+    const log = await sendMailViaSmtp(resolved.stored, {
       to: cleanEmail,
       subject: content.subject,
       text: content.text,
       html: content.html,
       kind: 'otp',
+      tenantId: tenant.id,
+      smtpScope: resolved.smtpScope,
+      allowEnvFallback: resolved.allowEnvFallback,
+      fromNameOverride: resolved.fromNameOverride,
+      fromEmailOverride: resolved.fromEmailOverride,
+      replyToOverride: resolved.replyToOverride,
     });
     this.pushMailLog(log);
 
@@ -2686,8 +2865,18 @@ class ArzRailEngineStore {
     summary: string,
     txHash: string
   ): void {
-    const { config } = resolveEffectiveSmtp(this.store.smtpConfig);
-    if (!config.enabled || !config.host || !wallet.email) return;
+    const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(tenant.mailPolicy || {}) };
+    if (!mp.sendReceiptEmails) return;
+    if (wallet.preferences?.emailReceiptsEnabled === false) return;
+    if (!wallet.email) return;
+
+    const resolved = resolveTenantSmtp(
+      this.store.smtpConfig,
+      this.store.tenantSmtpConfigs[tenant.id],
+      mp
+    );
+    const { config } = resolveEffectiveSmtp(resolved.stored, resolved.allowEnvFallback);
+    if (!config.enabled || !config.host) return;
 
     const mail = buildReceiptEmailContent({
       tenantName: tenant.name,
@@ -2695,14 +2884,23 @@ class ArzRailEngineStore {
       summary,
       txHash,
       chainName: chain.name,
+      primaryColor: tenant.primaryColor,
+      supportEmail: mp.supportEmail,
+      whiteLabelBrand: mp.whiteLabelBrand,
     });
 
-    void sendMailViaSmtp(this.store.smtpConfig, {
+    void sendMailViaSmtp(resolved.stored, {
       to: wallet.email,
       subject: mail.subject,
       text: mail.text,
       html: mail.html,
       kind: 'receipt',
+      tenantId: tenant.id,
+      smtpScope: resolved.smtpScope,
+      allowEnvFallback: resolved.allowEnvFallback,
+      fromNameOverride: resolved.fromNameOverride,
+      fromEmailOverride: resolved.fromEmailOverride,
+      replyToOverride: resolved.replyToOverride,
     }).then((log) => {
       this.pushMailLog(log);
     });
@@ -3231,6 +3429,8 @@ class ArzRailEngineStore {
         sponsorTransfers: true,
         sponsorEscrow: true,
       },
+      mailPolicy: { ...DEFAULT_TENANT_MAIL_POLICY },
+      authPolicy: { ...DEFAULT_TENANT_AUTH_POLICY },
       webhookUrl: input.webhookUrl?.trim() || '',
       webhookSecretHint: `whsec_...${realSecret.slice(-6)}`,
       webhookSecretRotatedAt: nowIso,
@@ -3256,6 +3456,8 @@ class ArzRailEngineStore {
     tenantId: string,
     patch: Partial<Pick<TenantApp, 'name' | 'primaryColor' | 'allowedOrigins' | 'walletUrl' | 'assignedTokenId' | 'defaultChainId' | 'webhookUrl'>> & {
       sponsorPolicy?: Partial<TenantApp['sponsorPolicy']>;
+      mailPolicy?: Partial<TenantMailPolicy>;
+      authPolicy?: Partial<TenantAuthPolicy>;
     }
   ): TenantApp {
     const tenant = this.store.tenants.find((t) => t.id === tenantId);
@@ -3295,17 +3497,119 @@ class ArzRailEngineStore {
     if (patch.sponsorPolicy) {
       tenant.sponsorPolicy = { ...tenant.sponsorPolicy, ...patch.sponsorPolicy };
     }
+    if (patch.mailPolicy) {
+      const curMp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(tenant.mailPolicy || {}) };
+      const validateOptEmail = (v: unknown, label: string): string => {
+        const clean = String(v ?? '').trim();
+        if (clean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+          throw new Error(`${label} must be a valid email address.`);
+        }
+        return clean;
+      };
+      const nextMp: TenantMailPolicy = {
+        useCustomSmtp:
+          patch.mailPolicy.useCustomSmtp !== undefined ? Boolean(patch.mailPolicy.useCustomSmtp) : curMp.useCustomSmtp,
+        sendOtpEmails:
+          patch.mailPolicy.sendOtpEmails !== undefined ? Boolean(patch.mailPolicy.sendOtpEmails) : curMp.sendOtpEmails,
+        sendReceiptEmails:
+          patch.mailPolicy.sendReceiptEmails !== undefined
+            ? Boolean(patch.mailPolicy.sendReceiptEmails)
+            : curMp.sendReceiptEmails,
+        otpExpiryMinutes:
+          patch.mailPolicy.otpExpiryMinutes !== undefined
+            ? Math.min(30, Math.max(3, Math.floor(Number(patch.mailPolicy.otpExpiryMinutes) || 10)))
+            : curMp.otpExpiryMinutes,
+        fromName:
+          patch.mailPolicy.fromName !== undefined
+            ? String(patch.mailPolicy.fromName).replace(/[\r\n]+/g, ' ').trim().slice(0, 80)
+            : curMp.fromName,
+        fromEmail:
+          patch.mailPolicy.fromEmail !== undefined
+            ? validateOptEmail(patch.mailPolicy.fromEmail, 'Sender From Email')
+            : curMp.fromEmail,
+        replyToEmail:
+          patch.mailPolicy.replyToEmail !== undefined
+            ? validateOptEmail(patch.mailPolicy.replyToEmail, 'Reply-To Email')
+            : curMp.replyToEmail,
+        supportEmail:
+          patch.mailPolicy.supportEmail !== undefined
+            ? validateOptEmail(patch.mailPolicy.supportEmail, 'Support Email')
+            : curMp.supportEmail,
+        alertEmail:
+          patch.mailPolicy.alertEmail !== undefined
+            ? validateOptEmail(patch.mailPolicy.alertEmail, 'Tenant Alert Email')
+            : curMp.alertEmail,
+        whiteLabelBrand:
+          patch.mailPolicy.whiteLabelBrand !== undefined
+            ? Boolean(patch.mailPolicy.whiteLabelBrand)
+            : curMp.whiteLabelBrand,
+      };
+      tenant.mailPolicy = nextMp;
+    }
+    if (patch.authPolicy) {
+      const curAp = { ...DEFAULT_TENANT_AUTH_POLICY, ...(tenant.authPolicy || {}) };
+      const nextAp: TenantAuthPolicy = {
+        allowEmailOtp:
+          patch.authPolicy.allowEmailOtp !== undefined ? Boolean(patch.authPolicy.allowEmailOtp) : curAp.allowEmailOtp,
+        allowPasskey:
+          patch.authPolicy.allowPasskey !== undefined ? Boolean(patch.authPolicy.allowPasskey) : curAp.allowPasskey,
+        allowBrowserWallet:
+          patch.authPolicy.allowBrowserWallet !== undefined
+            ? Boolean(patch.authPolicy.allowBrowserWallet)
+            : curAp.allowBrowserWallet,
+        allowedChainIds:
+          patch.authPolicy.allowedChainIds !== undefined
+            ? Array.from(new Set(patch.authPolicy.allowedChainIds.map(Number).filter((n) => Number.isFinite(n) && n > 0)))
+            : curAp.allowedChainIds,
+      };
+      if (!nextAp.allowEmailOtp && !nextAp.allowPasskey && !nextAp.allowBrowserWallet) {
+        throw new Error('At least one wallet sign-in method must stay enabled for this tenant.');
+      }
+      tenant.authPolicy = nextAp;
+    }
 
     this.pushEvent({
       type: 'ADMIN_ACTION',
       chainId: tenant.defaultChainId,
       tenantId: tenant.id,
-      summary: `Updated branding, wallet URL & Relayer Sponsor rules for ${tenant.name}`,
+      summary: `Updated branding, mail, auth & Relayer Sponsor rules for ${tenant.name}`,
       txHash: deterministicTxHash(`update-tenant:${tenant.id}`),
       feeSponsoredUsd: 0,
     });
     this.persistStore();
     return tenant;
+  }
+
+  updateWalletPreferences(
+    tenantId: string,
+    email: string,
+    patch: Partial<WalletPreferences>
+  ): WalletPreferences {
+    const cleanEmail = email.trim().toLowerCase();
+    const wallets = this.store.wallets.filter((w) => w.tenantId === tenantId && w.email === cleanEmail);
+    if (wallets.length === 0) {
+      throw new Error('Wallet account not found.');
+    }
+    const existingPrefs = wallets[0].preferences || {};
+    const nextPrefs: WalletPreferences = {
+      emailReceiptsEnabled:
+        patch.emailReceiptsEnabled !== undefined
+          ? Boolean(patch.emailReceiptsEnabled)
+          : existingPrefs.emailReceiptsEnabled !== false,
+      preferredChainId:
+        patch.preferredChainId !== undefined && Number(patch.preferredChainId) > 0
+          ? Number(patch.preferredChainId)
+          : existingPrefs.preferredChainId,
+      displayLabel:
+        patch.displayLabel !== undefined
+          ? String(patch.displayLabel).replace(/[\r\n]+/g, ' ').trim().slice(0, 48)
+          : existingPrefs.displayLabel,
+    };
+    for (const w of wallets) {
+      w.preferences = { ...nextPrefs };
+    }
+    this.persistStore();
+    return nextPrefs;
   }
 
   fundSponsorTank(tenantId: string, amountUsd: number): TenantApp {
@@ -3987,6 +4291,14 @@ class ArzRailEngineStore {
       throw new Error('Please enter a valid email address.');
     }
 
+    const ap = { ...DEFAULT_TENANT_AUTH_POLICY, ...(tenant.authPolicy || {}) };
+    if (input.purpose === 'browser-wallet' && !ap.allowBrowserWallet) {
+      throw new Error(`Browser wallet sign-in is disabled for ${tenant.name}.`);
+    }
+    if (input.purpose === 'passkey-auth' && !ap.allowPasskey) {
+      throw new Error(`Passkey sign-in is disabled for ${tenant.name}.`);
+    }
+
     const challengeId = `chl_${crypto.randomBytes(12).toString('hex')}`;
     const challenge = base64UrlEncode(crypto.randomBytes(32));
     const expiresInSeconds = 300;
@@ -4275,6 +4587,16 @@ class ArzRailEngineStore {
     );
 
     if (!input.trustedPartnerApiCall) {
+      const ap = { ...DEFAULT_TENANT_AUTH_POLICY, ...(tenant.authPolicy || {}) };
+      if (input.authMethod === 'email' && !ap.allowEmailOtp) {
+        throw new Error(`Email OTP sign-in is disabled for ${tenant.name}.`);
+      }
+      if (input.authMethod === 'passkey' && !ap.allowPasskey) {
+        throw new Error(`Passkey sign-in is disabled for ${tenant.name}.`);
+      }
+      if (input.authMethod === 'browser-wallet' && !ap.allowBrowserWallet) {
+        throw new Error(`Browser wallet sign-in is disabled for ${tenant.name}.`);
+      }
       if (input.authMethod === 'email') {
         const otpKey = `${tenant.id}:${cleanEmail}`;
         const pending = this.pendingOtps.get(otpKey);
@@ -5223,6 +5545,10 @@ class ArzRailEngineStore {
     if (!targetChain) throw new Error('Target chain adapter not found.');
     if (targetChain.status === 'paused') {
       throw new Error(`Chain ${targetChain.name} is currently paused.`);
+    }
+    const allowedChainIds = tenant.authPolicy?.allowedChainIds;
+    if (allowedChainIds && allowedChainIds.length > 0 && !allowedChainIds.includes(targetChain.chainId)) {
+      throw new Error(`Chain ${targetChain.name} is not enabled for ${tenant.name}.`);
     }
 
     const existingOnTarget = this.store.wallets.find(

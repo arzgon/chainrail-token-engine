@@ -117,6 +117,7 @@ export const api = {
     clearPassword?: boolean;
     fromName: string;
     fromEmail: string;
+    replyToEmail?: string;
     rejectUnauthorized: boolean;
   }) =>
     request<{ smtpConfig: SmtpPublicConfig; snapshot: PlatformSnapshot }>('/api/v1/admin/smtp', {
@@ -134,6 +135,51 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ to }),
     }),
+
+  updateTenantSmtpConfig: (
+    tenantId: string,
+    payload: {
+      enabled: boolean;
+      useCustomSmtp?: boolean;
+      host: string;
+      port: number;
+      secure: boolean;
+      user: string;
+      pass?: string;
+      clearPassword?: boolean;
+      fromName: string;
+      fromEmail: string;
+      replyToEmail?: string;
+      rejectUnauthorized: boolean;
+    }
+  ) =>
+    request<{ smtpConfig: SmtpPublicConfig; snapshot: PlatformSnapshot }>(
+      `/api/v1/tenants/${tenantId}/smtp`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteTenantSmtpConfig: (tenantId: string) =>
+    request<{ ok: boolean; snapshot: PlatformSnapshot }>(`/api/v1/tenants/${tenantId}/smtp`, {
+      method: 'DELETE',
+    }),
+
+  verifyTenantSmtp: (tenantId: string) =>
+    request<{ ok: boolean; host: string; port: number; error?: string }>(
+      `/api/v1/tenants/${tenantId}/smtp/verify`,
+      { method: 'POST' }
+    ),
+
+  sendTenantTestMail: (tenantId: string, to: string) =>
+    request<{ record: MailDeliveryRecord; snapshot: PlatformSnapshot }>(
+      `/api/v1/tenants/${tenantId}/smtp/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ to }),
+      }
+    ),
 
   getPublicPortal: () => request<PublicPortalSnapshot>('/api/v1/public/portal'),
   getState: () => request<PlatformSnapshot>('/api/v1/state'),
@@ -754,6 +800,25 @@ export const api = {
       portal: PublicPortalSnapshot;
     }>('/api/v1/wallet/activate-chain', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateWalletPreferences: (payload: {
+    tenantId: string;
+    email: string;
+    emailReceiptsEnabled?: boolean;
+    preferredChainId?: number;
+    displayLabel?: string;
+  }) =>
+    request<{
+      preferences: {
+        emailReceiptsEnabled?: boolean;
+        preferredChainId?: number;
+        displayLabel?: string;
+      };
+      portfolio: UserPortfolioSummary;
+    }>('/api/v1/wallet/preferences', {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 

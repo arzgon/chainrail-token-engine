@@ -118,16 +118,42 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [passkeyBusy, setPasskeyBusy] = useState(false);
 
+  // Per-wallet independent preferences
+  const [prefEmailReceipts, setPrefEmailReceipts] = useState(true);
+  const [prefChainId, setPrefChainId] = useState<string>('');
+  const [prefDisplayLabel, setPrefDisplayLabel] = useState('');
+  const [prefBusy, setPrefBusy] = useState(false);
+
   useEffect(() => {
     if (!activeWallet) {
       setPasskeys([]);
       return;
     }
+    setPrefEmailReceipts(activeWallet.preferences?.emailReceiptsEnabled !== false);
+    setPrefChainId(
+      activeWallet.preferences?.preferredChainId
+        ? String(activeWallet.preferences.preferredChainId)
+        : ''
+    );
+    setPrefDisplayLabel(activeWallet.preferences?.displayLabel || '');
     api
       .getWalletPasskeys(activeWallet.tenantId, activeWallet.email)
       .then((res) => setPasskeys(res.passkeys))
       .catch(() => setPasskeys([]));
-  }, [activeWallet?.tenantId, activeWallet?.email]);
+  }, [activeWallet?.tenantId, activeWallet?.email, activeWallet?.id]);
+
+  useEffect(() => {
+    const t = portal?.tenants.find((x) => x.id === selectedTenantId);
+    const ap = t?.authPolicy;
+    if (!ap) return;
+    if (authMethod === 'email' && ap.allowEmailOtp === false) {
+      setAuthMethod(ap.allowPasskey !== false ? 'passkey' : 'browser-wallet');
+    } else if (authMethod === 'passkey' && ap.allowPasskey === false) {
+      setAuthMethod(ap.allowEmailOtp !== false ? 'email' : 'browser-wallet');
+    } else if (authMethod === 'browser-wallet' && ap.allowBrowserWallet === false) {
+      setAuthMethod(ap.allowEmailOtp !== false ? 'email' : 'passkey');
+    }
+  }, [portal?.tenants, selectedTenantId, authMethod]);
 
   useEffect(() => {
     api
@@ -423,6 +449,28 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       setError(err instanceof Error ? err.message : 'Failed to remove passkey.');
     } finally {
       setPasskeyBusy(false);
+    }
+  };
+
+  const handleSavePreferences = async () => {
+    if (!activeWallet) return;
+    setPrefBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.updateWalletPreferences({
+        tenantId: activeWallet.tenantId,
+        email: activeWallet.email,
+        emailReceiptsEnabled: prefEmailReceipts,
+        preferredChainId: prefChainId ? Number(prefChainId) : undefined,
+        displayLabel: prefDisplayLabel.trim(),
+      });
+      setPortfolio(res.portfolio);
+      setNotice('Saved your wallet preferences.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save wallet preferences.');
+    } finally {
+      setPrefBusy(false);
     }
   };
 
@@ -752,33 +800,38 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1.5">Sign-In Method</label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {(
-                      [
-                        ['email', 'Email OTP'],
-                        ['passkey', 'Passkey'],
-                        ['browser-wallet', 'Browser Wallet'],
-                      ] as const
-                    ).map(([m, label]) => (
-                      <button
-                        type="button"
-                        key={m}
-                        onClick={() => {
-                          setAuthMethod(m);
-                          setOtpRequested(false);
-                          setOtpCode('');
-                          setError(null);
-                        }}
-                        className={`min-h-[44px] py-2 px-1 text-xs font-medium rounded-lg border cursor-pointer ${
-                          authMethod === m
-                            ? 'border-slate-900 bg-slate-900 text-white'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  {(() => {
+                    const ap = tenant?.authPolicy;
+                    const methods: Array<['email' | 'passkey' | 'browser-wallet', string]> = [];
+                    if (ap?.allowEmailOtp !== false) methods.push(['email', 'Email OTP']);
+                    if (ap?.allowPasskey !== false) methods.push(['passkey', 'Passkey']);
+                    if (ap?.allowBrowserWallet !== false) methods.push(['browser-wallet', 'Browser Wallet']);
+                    const list = methods.length > 0 ? methods : ([['email', 'Email OTP']] as const);
+                    const colsClass = list.length === 1 ? 'grid-cols-1' : list.length === 2 ? 'grid-cols-2' : 'grid-cols-3';
+                    return (
+                      <div className={`grid ${colsClass} gap-2`}>
+                        {list.map(([m, label]) => (
+                          <button
+                            type="button"
+                            key={m}
+                            onClick={() => {
+                              setAuthMethod(m);
+                              setOtpRequested(false);
+                              setOtpCode('');
+                              setError(null);
+                            }}
+                            className={`min-h-[44px] py-2 px-1 text-xs font-medium rounded-lg border cursor-pointer ${
+                              authMethod === m
+                                ? 'border-slate-900 bg-slate-900 text-white'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {authMethod === 'email' && !portal.mailEnabled && (
@@ -1561,6 +1614,71 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
             {tab === 'security' && (
               <div className="space-y-4 max-w-lg">
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+                  <h2 className="text-base font-semibold text-slate-900">Wallet Preferences</h2>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Customize notifications, label, and default network strictly for your wallet account.
+                  </p>
+                  <label className="flex items-center gap-2.5 min-h-[40px] text-xs font-medium text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={prefEmailReceipts}
+                      onChange={(e) => setPrefEmailReceipts(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-600"
+                    />
+                    Email me transaction receipts
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">Display Label</label>
+                      <input
+                        type="text"
+                        maxLength={48}
+                        value={prefDisplayLabel}
+                        onChange={(e) => setPrefDisplayLabel(e.target.value)}
+                        placeholder="e.g. Primary Treasury"
+                        className={INPUT_CLASS}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1.5">Preferred Network</label>
+                      <select
+                        value={prefChainId}
+                        onChange={(e) => setPrefChainId(e.target.value)}
+                        className={INPUT_CLASS}
+                      >
+                        <option value="">Tenant Default</option>
+                        {portal.chains.map((c) => (
+                          <option key={c.chainId} value={String(c.chainId)}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={prefBusy}
+                    onClick={handleSavePreferences}
+                    className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white rounded-lg cursor-pointer disabled:opacity-60"
+                    style={{ backgroundColor: tenant.primaryColor }}
+                  >
+                    {prefBusy ? 'Saving...' : 'Save Preferences'}
+                  </button>
+                  {tenant.mailPolicy?.supportEmail && (
+                    <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500">
+                      Need help with {tenant.name}? Contact{' '}
+                      <a
+                        href={`mailto:${tenant.mailPolicy.supportEmail}`}
+                        className="font-medium underline"
+                        style={{ color: tenant.primaryColor }}
+                      >
+                        {tenant.mailPolicy.supportEmail}
+                      </a>
+                    </div>
+                  )}
+                </div>
+
                 <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="text-base font-semibold text-slate-900">Passkeys (Biometric / Hardware)</h2>

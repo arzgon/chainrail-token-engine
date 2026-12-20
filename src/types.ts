@@ -46,6 +46,32 @@ export interface FeeSponsorPolicy {
   sponsorEscrow: boolean;
 }
 
+export interface TenantMailPolicy {
+  useCustomSmtp: boolean;
+  sendOtpEmails: boolean;
+  sendReceiptEmails: boolean;
+  otpExpiryMinutes: number;
+  fromName?: string;
+  fromEmail?: string;
+  replyToEmail?: string;
+  supportEmail?: string;
+  alertEmail?: string;
+  whiteLabelBrand?: boolean;
+}
+
+export interface TenantAuthPolicy {
+  allowEmailOtp: boolean;
+  allowPasskey: boolean;
+  allowBrowserWallet: boolean;
+  allowedChainIds?: number[];
+}
+
+export interface WalletPreferences {
+  emailReceiptsEnabled?: boolean;
+  preferredChainId?: number;
+  displayLabel?: string;
+}
+
 export interface TenantApp {
   id: string;
   name: string;
@@ -58,6 +84,9 @@ export interface TenantApp {
   assignedTokenId: string | null;
   defaultChainId: number;
   sponsorPolicy: FeeSponsorPolicy;
+  mailPolicy?: TenantMailPolicy;
+  authPolicy?: TenantAuthPolicy;
+  smtpConfig?: SmtpPublicConfig | null;
   webhookUrl: string;
   webhookSecretHint: string;
   hasWebhookSecret?: boolean;
@@ -142,6 +171,7 @@ export interface SmartWalletAccount {
   tokenBalances: Record<string, number>;
   feesSponsoredUsd: number;
   energyDelegatedUnits: number;
+  preferences?: WalletPreferences;
   lastSyncedAt?: string;
   createdAt: string;
 }
@@ -216,6 +246,7 @@ export interface SmtpPublicConfig {
   passwordSource: 'env' | 'store' | 'unset';
   fromName: string;
   fromEmail: string;
+  replyToEmail?: string;
   rejectUnauthorized: boolean;
 }
 
@@ -225,6 +256,8 @@ export interface MailDeliveryRecord {
   subject: string;
   kind: 'otp' | 'receipt' | 'test';
   status: 'sent' | 'failed';
+  tenantId?: string;
+  smtpScope?: 'platform' | 'tenant';
   messageId?: string;
   error?: string;
   timestamp: string;

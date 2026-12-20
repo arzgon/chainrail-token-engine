@@ -128,6 +128,35 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
     activeTenant?.sponsorPolicy.sponsorEscrow ?? true
   );
 
+  // Per-tenant Mail & Auth Isolation Policies
+  const [mailSendOtp, setMailSendOtp] = useState(activeTenant?.mailPolicy?.sendOtpEmails ?? true);
+  const [mailSendReceipts, setMailSendReceipts] = useState(
+    activeTenant?.mailPolicy?.sendReceiptEmails ?? true
+  );
+  const [mailOtpExpiry, setMailOtpExpiry] = useState(
+    String(activeTenant?.mailPolicy?.otpExpiryMinutes ?? 10)
+  );
+  const [mailFromName, setMailFromName] = useState(activeTenant?.mailPolicy?.fromName || '');
+  const [mailFromEmail, setMailFromEmail] = useState(activeTenant?.mailPolicy?.fromEmail || '');
+  const [mailReplyTo, setMailReplyTo] = useState(activeTenant?.mailPolicy?.replyToEmail || '');
+  const [mailSupportEmail, setMailSupportEmail] = useState(
+    activeTenant?.mailPolicy?.supportEmail || ''
+  );
+  const [mailAlertEmail, setMailAlertEmail] = useState(activeTenant?.mailPolicy?.alertEmail || '');
+  const [mailWhiteLabel, setMailWhiteLabel] = useState(
+    Boolean(activeTenant?.mailPolicy?.whiteLabelBrand)
+  );
+  const [allowEmailOtp, setAllowEmailOtp] = useState(
+    activeTenant?.authPolicy?.allowEmailOtp ?? true
+  );
+  const [allowPasskey, setAllowPasskey] = useState(activeTenant?.authPolicy?.allowPasskey ?? true);
+  const [allowBrowserWallet, setAllowBrowserWallet] = useState(
+    activeTenant?.authPolicy?.allowBrowserWallet ?? true
+  );
+  const [allowedChainIds, setAllowedChainIds] = useState<number[]>(
+    activeTenant?.authPolicy?.allowedChainIds || []
+  );
+
   useEffect(() => {
     if (!activeTenant) return;
     setEditName(activeTenant.name);
@@ -144,6 +173,19 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
     setSponsorSwaps(activeTenant.sponsorPolicy.sponsorSwaps);
     setSponsorTransfers(activeTenant.sponsorPolicy.sponsorTransfers);
     setSponsorEscrow(activeTenant.sponsorPolicy.sponsorEscrow);
+    setMailSendOtp(activeTenant.mailPolicy?.sendOtpEmails ?? true);
+    setMailSendReceipts(activeTenant.mailPolicy?.sendReceiptEmails ?? true);
+    setMailOtpExpiry(String(activeTenant.mailPolicy?.otpExpiryMinutes ?? 10));
+    setMailFromName(activeTenant.mailPolicy?.fromName || '');
+    setMailFromEmail(activeTenant.mailPolicy?.fromEmail || '');
+    setMailReplyTo(activeTenant.mailPolicy?.replyToEmail || '');
+    setMailSupportEmail(activeTenant.mailPolicy?.supportEmail || '');
+    setMailAlertEmail(activeTenant.mailPolicy?.alertEmail || '');
+    setMailWhiteLabel(Boolean(activeTenant.mailPolicy?.whiteLabelBrand));
+    setAllowEmailOtp(activeTenant.authPolicy?.allowEmailOtp ?? true);
+    setAllowPasskey(activeTenant.authPolicy?.allowPasskey ?? true);
+    setAllowBrowserWallet(activeTenant.authPolicy?.allowBrowserWallet ?? true);
+    setAllowedChainIds(activeTenant.authPolicy?.allowedChainIds || []);
   }, [activeTenant?.id]);
 
   const selectTenant = (t: TenantApp) => {
@@ -221,9 +263,26 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
           sponsorTransfers,
           sponsorEscrow,
         },
+        mailPolicy: {
+          sendOtpEmails: mailSendOtp,
+          sendReceiptEmails: mailSendReceipts,
+          otpExpiryMinutes: Math.min(30, Math.max(3, Number(mailOtpExpiry) || 10)),
+          fromName: mailFromName.trim(),
+          fromEmail: mailFromEmail.trim(),
+          replyToEmail: mailReplyTo.trim(),
+          supportEmail: mailSupportEmail.trim(),
+          alertEmail: mailAlertEmail.trim(),
+          whiteLabelBrand: mailWhiteLabel,
+        },
+        authPolicy: {
+          allowEmailOtp,
+          allowPasskey,
+          allowBrowserWallet,
+          allowedChainIds,
+        },
       });
       onSnapshot(res.snapshot);
-      setStatusMsg('Tenant branding, end-user wallet URL, and Relayer Sponsor rules saved.');
+      setStatusMsg('Tenant branding, mail/auth policies, wallet URL, and Relayer Sponsor rules saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save tenant.');
     } finally {
@@ -1046,6 +1105,168 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
               <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 leading-relaxed">
                 <strong className="text-slate-800">Enterprise Relayer Guardrails:</strong>{' '}
                 Set tight <code className="font-mono">Max Fee / Tx</code> and <code className="font-mono">Daily Cap</code> limits per tenant to isolate gas spikes, keep <code className="font-mono">Allowed Widget Origins</code> scoped to exact HTTPS origins, and verify <code className="font-mono">X-ArzRail-Signature</code> on every webhook endpoint.
+              </div>
+            </div>
+
+            {/* Independent Tenant Mail, Auth & Network Policies */}
+            <div className="pt-4 border-t border-slate-200 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Independent Mail, Auth &amp; Network Policies
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Isolate sender identity, sign-in methods, OTP expiry, white-label branding, and allowed blockchains for {activeTenant.name}. Configure a dedicated SMTP server in <strong>SMTP &amp; Mail</strong>.
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono text-slate-600">
+                  {activeTenant.mailPolicy?.useCustomSmtp && activeTenant.smtpConfig?.enabled
+                    ? 'Dedicated SMTP active'
+                    : 'Platform SMTP fallback'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {[
+                  ['Allow Email OTP Sign-In', allowEmailOtp, setAllowEmailOtp],
+                  ['Allow Passkey Sign-In', allowPasskey, setAllowPasskey],
+                  ['Allow Browser Wallet', allowBrowserWallet, setAllowBrowserWallet],
+                  ['Send OTP Emails', mailSendOtp, setMailSendOtp],
+                  ['Send Tx Receipt Emails', mailSendReceipts, setMailSendReceipts],
+                  ['White-Label Emails (Hide ArzRail)', mailWhiteLabel, setMailWhiteLabel],
+                ].map(([label, checked, setter]) => (
+                  <label
+                    key={label as string}
+                    className="flex items-center gap-2 min-h-[42px] px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 cursor-pointer hover:bg-slate-50"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked as boolean}
+                      onChange={(e) => (setter as (v: boolean) => void)(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-600"
+                    />
+                    {label as string}
+                  </label>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    OTP Expiry (Minutes, 3–30)
+                  </label>
+                  <input
+                    type="number"
+                    min="3"
+                    max="30"
+                    value={mailOtpExpiry}
+                    onChange={(e) => setMailOtpExpiry(e.target.value)}
+                    className={`${monoInputClass} tabular-nums`}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Sender Name Override
+                  </label>
+                  <input
+                    value={mailFromName}
+                    onChange={(e) => setMailFromName(e.target.value)}
+                    placeholder={activeTenant.name}
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Sender From Email Override
+                  </label>
+                  <input
+                    type="email"
+                    value={mailFromEmail}
+                    onChange={(e) => setMailFromEmail(e.target.value)}
+                    placeholder="noreply@brand.com"
+                    className={monoInputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Reply-To Email
+                  </label>
+                  <input
+                    type="email"
+                    value={mailReplyTo}
+                    onChange={(e) => setMailReplyTo(e.target.value)}
+                    placeholder="replies@brand.com"
+                    className={monoInputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Support Email (Shown in Emails &amp; Footer)
+                  </label>
+                  <input
+                    type="email"
+                    value={mailSupportEmail}
+                    onChange={(e) => setMailSupportEmail(e.target.value)}
+                    placeholder="support@brand.com"
+                    className={monoInputClass}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Tenant Alert Email
+                  </label>
+                  <input
+                    type="email"
+                    value={mailAlertEmail}
+                    onChange={(e) => setMailAlertEmail(e.target.value)}
+                    placeholder="ops@brand.com"
+                    className={monoInputClass}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-700">
+                    Allowed Networks (leave unchecked to allow all active chains)
+                  </label>
+                  {allowedChainIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setAllowedChainIds([])}
+                      className="text-[11px] font-medium text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Allow all chains
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {snapshot.chains
+                    .filter((c) => c.status !== 'paused')
+                    .map((c) => {
+                      const active = allowedChainIds.includes(c.chainId);
+                      return (
+                        <button
+                          type="button"
+                          key={c.chainId}
+                          onClick={() =>
+                            setAllowedChainIds((prev) =>
+                              prev.includes(c.chainId)
+                                ? prev.filter((id) => id !== c.chainId)
+                                : [...prev, c.chainId]
+                            )
+                          }
+                          className={`min-h-[36px] px-3 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {c.shortName}
+                        </button>
+                      );
+                    })}
+                </div>
               </div>
             </div>
 
