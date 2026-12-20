@@ -324,7 +324,7 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
     nativeSymbol: 'POL',
     gasModel: 'EIP-1559 Gas',
     dexName: 'Uniswap V3',
-    rpcUrl: 'https://polygon-rpc.com',
+    rpcUrl: 'https://polygon.drpc.org',
     explorerUrl: 'https://polygonscan.com',
     factoryAddress: checksum('0x742d35cc6634c0532925a3b844bc454e4438f44e'),
     escrowRouterAddress: checksum('0x9a8f92a830a5cb89a3816e3d267cb7791c16b047'),
@@ -346,7 +346,7 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
     nativeSymbol: 'POL',
     gasModel: 'EIP-1559 Gas',
     dexName: 'Uniswap V3',
-    rpcUrl: 'https://rpc-amoy.polygon.technology',
+    rpcUrl: 'https://polygon-amoy-bor-rpc.publicnode.com',
     explorerUrl: 'https://amoy.polygonscan.com',
     factoryAddress: checksum('0x5b38da6a701c568545dcfcb03fcb875f56beddc4'),
     escrowRouterAddress: checksum('0xab8483f64d9c6d1ecf9b849ae677dd3315835cb2'),
@@ -373,7 +373,7 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
     factoryAddress: evmToTronAddress('0x8b4d2c10e8a13f4b56c29d0a11b2c3d4e5f60718'),
     escrowRouterAddress: evmToTronAddress('0x9c5e3d21f9b24e5c67d3ae1b22c3d4e5f6071829'),
     usdcAddress: 'TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8',
-    dexFactoryAddress: evmToTronAddress('0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3'),
+    dexFactoryAddress: 'TThJt8zaJzJMhCEScH7zWKnp5buVZqys9x',
     relayerVaultAddress: evmToTronAddress('0x33e2b9d4c5e6f708192a3b4c5d6e7f8091a2b3c4'),
     avgSponsorCostUsd: 0.002,
     blockTimeSec: 3.0,
@@ -394,7 +394,7 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
     explorerUrl: 'https://nile.tronscan.org',
     factoryAddress: evmToTronAddress('0x44f3c0e5d6f708192a3b4c5d6e7f8091a2b3c4d5'),
     escrowRouterAddress: evmToTronAddress('0x55a4d1f6e708192a3b4c5d6e7f8091a2b3c4d5e6'),
-    usdcAddress: 'TEMVynWYntEq3b8E3yT1z3w5hX8M3bQ3cZ',
+    usdcAddress: 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf',
     dexFactoryAddress: evmToTronAddress('0x66b5e207f8192a3b4c5d6e7f8091a2b3c4d5e6f7'),
     relayerVaultAddress: evmToTronAddress('0x77c6f318092a3b4c5d6e7f8091a2b3c4d5e6f708'),
     avgSponsorCostUsd: 0.001,
@@ -647,8 +647,27 @@ class ArzRailEngineStore {
       const parsed = JSON.parse(raw) as Partial<InternalStore>;
       if (!Array.isArray(parsed.chains)) return null;
       const existingChainIds = new Set(parsed.chains.map((c) => c.chainId));
+      const oldTronMainnetDex = evmToTronAddress('0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3');
+      const healedChains = parsed.chains.map((c) => {
+        if (c.chainId === 137 && c.rpcUrl.replace(/\/+$/, '') === 'https://polygon-rpc.com') {
+          return { ...c, rpcUrl: 'https://polygon.drpc.org' };
+        }
+        if (
+          c.chainId === 80002 &&
+          c.rpcUrl.replace(/\/+$/, '') === 'https://rpc-amoy.polygon.technology'
+        ) {
+          return { ...c, rpcUrl: 'https://polygon-amoy-bor-rpc.publicnode.com' };
+        }
+        if (c.chainId === 728126428 && c.dexFactoryAddress === oldTronMainnetDex) {
+          return { ...c, dexFactoryAddress: 'TThJt8zaJzJMhCEScH7zWKnp5buVZqys9x' };
+        }
+        if (c.chainId === 3448148188 && c.usdcAddress === 'TEMVynWYntEq3b8E3yT1z3w5hX8M3bQ3cZ') {
+          return { ...c, usdcAddress: 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf' };
+        }
+        return c;
+      });
       const mergedChains = [
-        ...parsed.chains,
+        ...healedChains,
         ...DEFAULT_CHAINS.filter((d) => !existingChainIds.has(d.chainId)),
       ];
       return {
@@ -2552,65 +2571,121 @@ class ArzRailEngineStore {
           contracts: { factoryDeployed, escrowDeployed, relayerDeployed, usdcDeployed },
         });
       } else {
-        const res = await fetch(chain.rpcUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }),
-          signal: controller.signal,
-        });
-        const latencyMs = Date.now() - start;
-        if (!res.ok) {
-          return this.saveRpcCheck({ chainId, ok: false, blockHeight: null, latencyMs, checkedAt, error: `HTTP ${res.status}` });
-        }
-        const data = (await res.json()) as { result?: string; error?: { message?: string } };
-        if (data?.result && typeof data.result === 'string') {
-          const blockHeight = Number.parseInt(data.result, 16);
-          const checkEvmCode = async (addr: string): Promise<boolean | null> => {
-            try {
-              const r = await fetch(chain.rpcUrl, {
+        const EVM_RPC_FALLBACKS: Record<number, string[]> = {
+          1: ['https://eth.drpc.org', 'https://1rpc.io/eth'],
+          10: ['https://optimism.drpc.org', 'https://1rpc.io/op'],
+          56: ['https://bsc.drpc.org', 'https://1rpc.io/bnb'],
+          137: ['https://polygon.drpc.org', 'https://1rpc.io/matic'],
+          8453: ['https://base.drpc.org', 'https://1rpc.io/base'],
+          42161: ['https://arbitrum.drpc.org', 'https://1rpc.io/arb'],
+          43114: ['https://avalanche.drpc.org', 'https://1rpc.io/avax/c'],
+          80002: ['https://polygon-amoy-bor-rpc.publicnode.com', 'https://polygon-amoy.drpc.org'],
+          84532: ['https://base-sepolia.drpc.org'],
+          421614: ['https://arbitrum-sepolia.drpc.org'],
+          11155111: ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.drpc.org'],
+        };
+
+        const candidates = [chain.rpcUrl, ...(EVM_RPC_FALLBACKS[chainId] || []).filter((u) => u !== chain.rpcUrl)];
+        let lastErr = 'RPC unreachable';
+        let lastLatency = 0;
+
+        for (let i = 0; i < candidates.length; i++) {
+          const candidateUrl = candidates[i];
+          const attemptStart = Date.now();
+          const attemptController = new AbortController();
+          const attemptTimer = setTimeout(() => attemptController.abort(), 4500);
+          try {
+            const res = await fetch(candidateUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }),
+              signal: attemptController.signal,
+            });
+            lastLatency = Date.now() - attemptStart;
+            if (!res.ok) {
+              lastErr = `HTTP ${res.status}`;
+              continue;
+            }
+            const data = (await res.json()) as { result?: string; error?: { message?: string } };
+            if (!data?.result || typeof data.result !== 'string') {
+              lastErr = data?.error?.message || 'Unexpected JSON-RPC response';
+              continue;
+            }
+
+            // When failing over to a backup public RPC, verify eth_chainId matches
+            if (i > 0) {
+              const cidRes = await fetch(candidateUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'eth_getCode', params: [addr, 'latest'] }),
-                signal: controller.signal,
+                body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'eth_chainId', params: [] }),
+                signal: attemptController.signal,
               });
-              if (!r.ok) return null;
-              const j = (await r.json()) as { result?: string };
-              return Boolean(j?.result && j.result !== '0x' && j.result.length > 4);
-            } catch {
-              return null;
+              if (!cidRes.ok) {
+                lastErr = `Backup chainId HTTP ${cidRes.status}`;
+                continue;
+              }
+              const cidJson = (await cidRes.json()) as { result?: string };
+              const gotChainId = cidJson?.result ? Number.parseInt(cidJson.result, 16) : NaN;
+              if (gotChainId !== chainId) {
+                lastErr = `Backup chainId mismatch (${gotChainId})`;
+                continue;
+              }
             }
-          };
 
-          const [factoryDeployed, escrowDeployed, relayerDeployed, usdcDeployed] = await Promise.all([
-            checkEvmCode(chain.factoryAddress),
-            checkEvmCode(chain.escrowRouterAddress),
-            checkEvmCode(chain.relayerVaultAddress),
-            checkEvmCode(chain.usdcAddress),
-          ]);
+            const blockHeight = Number.parseInt(data.result, 16);
+            const checkEvmCode = async (addr: string): Promise<boolean | null> => {
+              try {
+                const r = await fetch(candidateUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'eth_getCode', params: [addr, 'latest'] }),
+                  signal: attemptController.signal,
+                });
+                if (!r.ok) return null;
+                const j = (await r.json()) as { result?: string };
+                return Boolean(j?.result && j.result !== '0x' && j.result.length > 4);
+              } catch {
+                return null;
+              }
+            };
 
-          const contracts: ContractVerificationResult = {
-            factoryDeployed,
-            escrowDeployed,
-            relayerDeployed,
-            usdcDeployed,
-          };
+            const [factoryDeployed, escrowDeployed, relayerDeployed, usdcDeployed] = await Promise.all([
+              checkEvmCode(chain.factoryAddress),
+              checkEvmCode(chain.escrowRouterAddress),
+              checkEvmCode(chain.relayerVaultAddress),
+              checkEvmCode(chain.usdcAddress),
+            ]);
 
-          return this.saveRpcCheck({
-            chainId,
-            ok: true,
-            blockHeight,
-            latencyMs,
-            checkedAt,
-            contracts,
-          });
+            const contracts: ContractVerificationResult = {
+              factoryDeployed,
+              escrowDeployed,
+              relayerDeployed,
+              usdcDeployed,
+            };
+
+            return this.saveRpcCheck({
+              chainId,
+              ok: true,
+              blockHeight,
+              latencyMs: lastLatency,
+              checkedAt,
+              contracts,
+            });
+          } catch (attemptErr) {
+            lastLatency = Date.now() - attemptStart;
+            lastErr = attemptErr instanceof Error ? attemptErr.message : 'RPC ping failed';
+          } finally {
+            clearTimeout(attemptTimer);
+          }
         }
+
         return this.saveRpcCheck({
           chainId,
           ok: false,
           blockHeight: null,
-          latencyMs,
+          latencyMs: lastLatency || Date.now() - start,
           checkedAt,
-          error: data?.error?.message || 'Unexpected JSON-RPC response',
+          error: lastErr,
         });
       }
     } catch (err) {

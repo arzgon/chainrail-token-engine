@@ -65,7 +65,7 @@ const PRESET_PLUGINS = [
     nativeSymbol: 'TRX',
     rpcUrl: 'https://api.shasta.trongrid.io',
     explorerUrl: 'https://shasta.tronscan.org',
-    usdcAddress: 'TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8',
+    usdcAddress: 'TG3XXyExBkPp9nzdajDZsozEu4BkaSJozs',
   },
 ];
 
@@ -995,20 +995,45 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                     <span>{ping.latencyMs}ms</span>
                   </div>
                   {ping.ok && ping.contracts && (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1.5 border-t border-emerald-200/70 text-[11px]">
-                      {[
-                        ['Factory', ping.contracts.factoryDeployed],
-                        ['Escrow', ping.contracts.escrowDeployed],
-                        ['Relayer', ping.contracts.relayerDeployed],
-                        ['USDC', ping.contracts.usdcDeployed],
-                      ].map(([label, deployed]) => (
-                        <div key={label as string} className="flex items-center justify-between gap-1">
-                          <span className="text-emerald-800/80">{label}:</span>
-                          <span className={deployed ? 'text-emerald-800 font-semibold' : 'text-amber-700'}>
-                            {deployed === true ? 'Live' : deployed === false ? 'Unbound' : 'N/A'}
-                          </span>
+                    <div className="space-y-1.5 pt-1.5 border-t border-emerald-200/70">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
+                        {[
+                          ['Factory', ping.contracts.factoryDeployed, false],
+                          ['Escrow', ping.contracts.escrowDeployed, chain.vmType === 'TRON'],
+                          ['Relayer', ping.contracts.relayerDeployed, chain.vmType === 'TRON'],
+                          ['USDC', ping.contracts.usdcDeployed, false],
+                        ].map(([label, deployed, evmOnly]) => (
+                          <div key={label as string} className="flex items-center justify-between gap-1">
+                            <span className="text-emerald-800/80">{label}:</span>
+                            <span
+                              className={
+                                deployed === true
+                                  ? 'text-emerald-800 font-semibold'
+                                  : evmOnly
+                                    ? 'text-slate-500'
+                                    : 'text-amber-700'
+                              }
+                            >
+                              {deployed === true
+                                ? 'Live'
+                                : evmOnly
+                                  ? 'EVM only'
+                                  : deployed === false
+                                    ? 'Not deployed'
+                                    : 'N/A'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                      {(ping.contracts.factoryDeployed === false ||
+                        (chain.vmType === 'EVM' &&
+                          (ping.contracts.escrowDeployed === false ||
+                            ping.contracts.relayerDeployed === false))) && (
+                        <div className="text-[11px] font-sans text-emerald-900/80 leading-relaxed">
+                          RPC is healthy. Platform contracts show &ldquo;Not deployed&rdquo; until you fund this chain&apos;s Fee Wallet and click{' '}
+                          <strong>{chain.vmType === 'TRON' ? 'Deploy TRON Factory' : 'Deploy Platform Contracts'}</strong>.
                         </div>
-                      ))}
+                      )}
                     </div>
                   )}
                 </div>
