@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Key, Plus, Trash2, Play, Copy, Check, BookOpen, ShieldCheck, AlertTriangle } from 'lucide-react';
-import { api } from '../api';
+import { api, getAdminBearerToken } from '../api';
 import type { PlatformSnapshot } from '../types';
 
 interface ApiDocsViewProps {
@@ -76,7 +76,8 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
       } else if (endpoint === 'escrows') {
         url = '/api/v1/escrows';
       }
-      const res = await fetch(url);
+      const token = getAdminBearerToken();
+      const res = await fetch(url, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined);
       const json = await res.json();
       setApiResponse(JSON.stringify(json, null, 2));
     } catch (err) {

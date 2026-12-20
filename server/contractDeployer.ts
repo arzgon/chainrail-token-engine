@@ -514,3 +514,178 @@ export async function createAndFundUniswapV3Pool(opts: {
     gasCostNative: Number(ethers.formatEther(spent)).toFixed(6),
   };
 }
+
+export async function deployEvmHomeLockbox(opts: {
+  rpcUrl: string;
+  privateKey: string;
+  chainId: number;
+  nativeSymbol: string;
+  canonicalTokenAddress: string;
+  canonicalMaxSupplyUnits: bigint;
+  messagingEndpoint: string;
+  frameworkCode: 0 | 1 | 2;
+}): Promise<{
+  lockboxAddress: string;
+  txHash: string;
+  deployerAddress: string;
+  gasCostNative: string;
+}> {
+  const bundle = loadBundle();
+  const art = bundle.contracts.ArzRailHomeLockbox;
+  if (!art) {
+    throw new Error('ArzRailHomeLockbox artifact missing. Run npm run compile:contracts first.');
+  }
+
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
+  const wallet = new ethers.Wallet(opts.privateKey, provider);
+  const startBalance = await provider.getBalance(wallet.address);
+  if (startBalance === 0n) {
+    throw new Error(
+      `Fee Wallet (${wallet.address}) has 0 ${opts.nativeSymbol}. Deposit gas before deploying the Home Lockbox.`
+    );
+  }
+
+  const factory = new ethers.ContractFactory(art.abi, art.bytecode, wallet);
+  const endpoint =
+    opts.messagingEndpoint && /^0x[0-9a-fA-F]{40}$/.test(opts.messagingEndpoint)
+      ? opts.messagingEndpoint
+      : ethers.ZeroAddress;
+  const contract = await factory.deploy(
+    opts.canonicalTokenAddress,
+    opts.canonicalMaxSupplyUnits,
+    wallet.address,
+    endpoint,
+    opts.frameworkCode
+  );
+  const deployTx = contract.deploymentTransaction();
+  await contract.waitForDeployment();
+  const lockboxAddress = await contract.getAddress();
+
+  const endBalance = await provider.getBalance(wallet.address);
+  const spent = startBalance > endBalance ? startBalance - endBalance : 0n;
+
+  return {
+    lockboxAddress,
+    txHash: deployTx?.hash || '',
+    deployerAddress: wallet.address,
+    gasCostNative: Number(ethers.formatEther(spent)).toFixed(6),
+  };
+}
+
+export async function deployEvmSatelliteOft(opts: {
+  rpcUrl: string;
+  privateKey: string;
+  chainId: number;
+  nativeSymbol: string;
+  name: string;
+  symbol: string;
+  decimals: number;
+  homeChainId: number;
+  homeDomain: number;
+  globalMaxSupplyUnits: bigint;
+  messagingEndpoint: string;
+  homeLockboxPeerBytes32: string;
+}): Promise<{
+  satelliteAddress: string;
+  txHash: string;
+  deployerAddress: string;
+  gasCostNative: string;
+}> {
+  const bundle = loadBundle();
+  const art = bundle.contracts.ArzRailSatelliteOFT;
+  if (!art) {
+    throw new Error('ArzRailSatelliteOFT artifact missing. Run npm run compile:contracts first.');
+  }
+
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
+  const wallet = new ethers.Wallet(opts.privateKey, provider);
+  const startBalance = await provider.getBalance(wallet.address);
+  if (startBalance === 0n) {
+    throw new Error(
+      `Fee Wallet (${wallet.address}) has 0 ${opts.nativeSymbol}. Deposit gas before deploying the Satellite OFT.`
+    );
+  }
+
+  const factory = new ethers.ContractFactory(art.abi, art.bytecode, wallet);
+  const endpoint =
+    opts.messagingEndpoint && /^0x[0-9a-fA-F]{40}$/.test(opts.messagingEndpoint)
+      ? opts.messagingEndpoint
+      : ethers.ZeroAddress;
+  const contract = await factory.deploy(
+    opts.name,
+    opts.symbol,
+    opts.decimals,
+    opts.homeChainId,
+    opts.homeDomain,
+    opts.globalMaxSupplyUnits,
+    wallet.address,
+    endpoint,
+    opts.homeLockboxPeerBytes32
+  );
+  const deployTx = contract.deploymentTransaction();
+  await contract.waitForDeployment();
+  const satelliteAddress = await contract.getAddress();
+
+  const endBalance = await provider.getBalance(wallet.address);
+  const spent = startBalance > endBalance ? startBalance - endBalance : 0n;
+
+  return {
+    satelliteAddress,
+    txHash: deployTx?.hash || '',
+    deployerAddress: wallet.address,
+    gasCostNative: Number(ethers.formatEther(spent)).toFixed(6),
+  };
+}
+
+export async function configureOmnichainPeerOnChain(opts: {
+  rpcUrl: string;
+  privateKey: string;
+  chainId: number;
+  contractAddress: string;
+  remoteDomain: number;
+  peerBytes32: string;
+  dailyCapUnits: bigint;
+}): Promise<{ txHash: string }> {
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
+  const wallet = new ethers.Wallet(opts.privateKey, provider);
+  const abi = [
+    'function setPeer(uint64 remoteDomain, bytes32 peer, uint256 dailyCap) external',
+  ];
+  const contract = new ethers.Contract(opts.contractAddress, abi, wallet);
+  const tx = await contract.setPeer(opts.remoteDomain, opts.peerBytes32, opts.dailyCapUnits);
+  const receipt = await tx.wait();
+  return { txHash: receipt?.hash || tx.hash };
+}
+
+export async function readEvmOmnichainState(opts: {
+  rpcUrl: string;
+  chainId: number;
+  tokenAddress: string;
+  decimals: number;
+  lockboxAddress?: string | null;
+}): Promise<{
+  totalSupply: number;
+  lockedSupply: number | null;
+}> {
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
+  const erc20 = new ethers.Contract(
+    opts.tokenAddress,
+    ['function totalSupply() view returns (uint256)'],
+    provider
+  );
+  const rawSupply = (await erc20.totalSupply()) as bigint;
+  const totalSupply = Number(ethers.formatUnits(rawSupply, opts.decimals));
+
+  let lockedSupply: number | null = null;
+  if (opts.lockboxAddress && /^0x[0-9a-fA-F]{40}$/.test(opts.lockboxAddress)) {
+    const lockbox = new ethers.Contract(
+      opts.lockboxAddress,
+      ['function lockedSupply() view returns (uint256)'],
+      provider
+    );
+    const rawLocked = (await lockbox.lockedSupply()) as bigint;
+    lockedSupply = Number(ethers.formatUnits(rawLocked, opts.decimals));
+  }
+  return { totalSupply, lockedSupply };
+}
+

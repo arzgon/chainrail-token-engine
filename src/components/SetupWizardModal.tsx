@@ -275,7 +275,7 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = ({
                           className="w-4 h-4 rounded border-slate-300 text-blue-600"
                         />
                         <div>
-                          <div className="font-semibold text-slate-900">{chain.shortName}</div>
+                          <div className="font-semibold text-slate-900">{chain.name}</div>
                           <div className="text-slate-500">{chain.nativeSymbol} · {chain.vmType}</div>
                         </div>
                       </div>

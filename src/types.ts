@@ -413,6 +413,138 @@ export interface OnChainEscrowBindResult {
   signerAddress: string;
 }
 
+export type OmnichainFramework = 'LAYERZERO_OFT' | 'CHAINLINK_CCIP' | 'HYBRID_ADAPTER';
+
+export interface OmnichainProtocolProfile {
+  chainId: number;
+  vmType: VMType;
+  isCustomProfile: boolean;
+  lzEid: number;
+  lzEndpoint: string;
+  ccipSelector: string;
+  ccipRouter: string;
+  recommendedBridgeRole: string;
+  notes: string;
+}
+
+export interface OmnichainDeployment {
+  chainId: number;
+  chainName: string;
+  vmType: VMType;
+  role: 'home' | 'satellite';
+  contractStandard: 'ERC-20 Lockbox' | 'TRC-20 Lockbox' | 'ERC-20 OFT Satellite' | 'TRC-20 OFT Satellite';
+  tokenId: string;
+  tokenAddress: string;
+  lockboxAddress: string | null;
+  domainId: number; // LayerZero EID or custom uint64 domain ID
+  ccipSelector?: string; // Exact 64-bit Chainlink CCIP selector string (avoids JS Number precision loss)
+  messagingEndpoint: string;
+  peerBytes32: string;
+  dailyCap: number; // 0 = uncapped
+  dailyUsed: number;
+  dailyMintUsed?: number;
+  dailyWindowStart?: string;
+  peerWiringStatus?: Record<number, 'wired' | 'pending' | 'ledger'>;
+  circulatingOnChain: number;
+  lockedOnChain: number;
+  onChainSupply?: number | null;
+  onChainLocked?: number | null;
+  lastSyncedAt?: string | null;
+  dexPoolReady: boolean;
+  status: 'active' | 'paused';
+  deploymentMode: 'ledger-settlement' | 'on-chain';
+  deployTxHash: string;
+  wiredAt: string;
+}
+
+export interface OmnichainPeerWireResult {
+  srcChainId: number;
+  srcChainName: string;
+  dstChainId: number;
+  dstChainName: string;
+  status: 'wired' | 'skipped' | 'failed';
+  txHash?: string;
+  error?: string;
+}
+
+export interface OmnichainSyncChainResult {
+  chainId: number;
+  chainName: string;
+  role: 'home' | 'satellite';
+  ok: boolean;
+  onChainSupply: number | null;
+  onChainLocked: number | null;
+  error?: string;
+}
+
+export interface OmnichainSyncResult {
+  clusterId: string;
+  checkedAt: string;
+  chains: OmnichainSyncChainResult[];
+  onChainDrift: number | null;
+  onChainInvariantOk: boolean | null;
+}
+
+export interface OmnichainCluster {
+  id: string;
+  tenantId: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  framework: OmnichainFramework;
+  homeChainId: number;
+  homeTokenId: string;
+  canonicalMaxSupply: number; // Immutable source-of-truth cap (e.g. 1,000,000,000)
+  maxSingleTransfer: number; // 0 = uncapped
+  defaultDailyCap: number; // 0 = uncapped
+  deployments: OmnichainDeployment[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OmnichainTransferRecord {
+  id: string;
+  clusterId: string;
+  symbol: string;
+  framework: OmnichainFramework;
+  srcChainId: number;
+  srcChainName: string;
+  dstChainId: number;
+  dstChainName: string;
+  direction: 'lock-and-mint' | 'burn-and-release' | 'burn-and-mint';
+  amount: number;
+  recipient: string;
+  messageId: string;
+  txHash: string;
+  status: 'completed' | 'blocked';
+  executionMode: 'ledger-settlement' | 'on-chain';
+  globalSupplyAfter: number;
+  canonicalMaxSupply: number;
+  createdAt: string;
+}
+
+export interface OmnichainSupplyAudit {
+  clusterId: string;
+  symbol: string;
+  homeChainId: number;
+  canonicalMaxSupply: number;
+  homeTotalSupply: number;
+  homeLockedSupply: number;
+  homeCirculatingSupply: number;
+  satelliteTotalMinted: number;
+  globalCirculatingSupply: number;
+  supplyDrift: number; // Must always be 0
+  invariantOk: boolean;
+  byChain: Array<{
+    chainId: number;
+    chainName: string;
+    role: 'home' | 'satellite';
+    circulating: number;
+    locked: number;
+    sharePct: number;
+  }>;
+}
+
 export interface PlatformSnapshot {
   chains: ChainAdapter[];
   tenants: TenantApp[];
@@ -437,4 +569,7 @@ export interface PlatformSnapshot {
   lastAutoBackupAt?: string | null;
   totalFundedFeeUsd?: number;
   compiledContractsReady?: boolean;
+  omnichainClusters?: OmnichainCluster[];
+  omnichainTransfers?: OmnichainTransferRecord[];
+  omnichainProfiles?: Record<number, OmnichainProtocolProfile>;
 }

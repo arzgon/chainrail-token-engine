@@ -128,7 +128,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({ snapshot, onNavigate
             Cross-Chain Token &amp; Non-Custodial Wallet Infrastructure
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-            Deploy ERC-20 and TRON TRC-20 tokens anchored on Polygon PoS and TRON with pluggable L2
+            Deploy ERC-20 and TRON TRC-20 tokens anchored on Polygon PoS Mainnet and TRON with pluggable L2
             adapters, in-house Meta-Tx Relayer &amp; TRON Energy sponsorship, Uniswap V3 / SunSwap V3
             liquidity routing, and typed-data escrow settlement.
           </p>

@@ -22,6 +22,15 @@ import type {
   OnChainPoolResult,
   OnChainTankFundResult,
   OnChainTokenActionResult,
+  OmnichainCluster,
+  OmnichainDeployment,
+  OmnichainFramework,
+  OmnichainPeerWireResult,
+  OmnichainProtocolProfile,
+  OmnichainSupplyAudit,
+  OmnichainSyncChainResult,
+  OmnichainSyncResult,
+  OmnichainTransferRecord,
   PlatformSnapshot,
   PortfolioAssetItem,
   RpcPingResult,
@@ -34,14 +43,23 @@ import type {
 import { fetchLiveNativePrices, getCachedNativePrices } from './priceOracle.ts';
 import {
   bindEscrowTenantSignerOnChain,
+  configureOmnichainPeerOnChain,
   createAndFundUniswapV3Pool,
+  deployEvmHomeLockbox,
   deployEvmPlatformSuite,
+  deployEvmSatelliteOft,
   deployEvmTokenViaFactory,
   executeEvmTokenAdminOnChain,
   fundRelayerTenantTankOnChain,
   isCompiledBundleReady,
   readEvmErc20Balance,
+  readEvmOmnichainState,
 } from './contractDeployer.ts';
+import {
+  encodePeerBytes32,
+  resolveChainDomainId,
+  resolveOmnichainProfile,
+} from './omnichainRegistry.ts';
 import {
   deployTronContract,
   deployTronTokenDirect,
@@ -64,6 +82,13 @@ import {
   type StoredSmtpConfig,
 } from './mailer.ts';
 
+import {
+  base64UrlEncode,
+  verifyPasskeyAssertion,
+  verifyPasskeyRegistration,
+  type SupportedPasskeyAlg,
+} from './webauthn.ts';
+
 interface StoredApiKey extends ApiKeyRecord {
   keyHash: string;
 }
@@ -77,6 +102,34 @@ interface PendingOtp {
   codeHash: string;
   expiresAt: number;
   attempts: number;
+  lastSentAt: number;
+}
+
+export interface StoredPasskey {
+  id: string;
+  tenantId: string;
+  email: string;
+  credentialId: string;
+  publicKeySpkiPem: string;
+  algorithm: SupportedPasskeyAlg;
+  signCount: number;
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+interface PendingAuthChallenge {
+  id: string;
+  challenge: string;
+  purpose: 'browser-wallet' | 'passkey-auth' | 'passkey-register';
+  tenantId: string;
+  email: string;
+  rpId: string;
+  allowedOrigins: string[];
+  message?: string;
+  expectedAddress?: string;
+  chainId?: number;
+  expiresAt: number;
 }
 
 interface StoredChainFeeWallet {
@@ -122,6 +175,9 @@ interface InternalStore {
   alertLogs: AlertLogRecord[];
   lastAutoCheckAt: string | null;
   lastAutoBackupAt: string | null;
+  passkeys: StoredPasskey[];
+  omnichainClusters: OmnichainCluster[];
+  omnichainTransfers: OmnichainTransferRecord[];
 }
 
 const DEFAULT_AUTOMATION_CONFIG: AutomationConfig = {
@@ -262,16 +318,30 @@ export function isSafeWebhookUrl(input: string): boolean {
   try {
     const parsed = new URL(input);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host) return false;
     if (
       host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === 'metadata.google.internal' ||
       host === '127.0.0.1' ||
       host === '0.0.0.0' ||
+      host === '::' ||
       host === '::1' ||
+      host.startsWith('::ffff:') ||
+      /^f[cd][0-9a-f]{2}:/.test(host) ||
+      /^fe[89ab][0-9a-f]:/.test(host) ||
       host.startsWith('10.') ||
+      host.startsWith('127.') ||
       host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
       host === '169.254.169.254' ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+      /^\d+$/.test(host) ||
+      /^0x[0-9a-f]+$/i.test(host)
     ) {
       return false;
     }
@@ -333,7 +403,7 @@ const DEFAULT_CHAINS: ChainAdapter[] = [
     id: 'polygon-pos',
     chainId: 137,
     vmType: 'EVM',
-    name: 'Polygon PoS',
+    name: 'Polygon PoS Mainnet',
     shortName: 'Polygon',
     role: 'Primary Hub',
     nativeSymbol: 'POL',
@@ -642,12 +712,16 @@ function createEmptyProductionStore(): InternalStore {
     alertLogs: [],
     lastAutoCheckAt: null,
     lastAutoBackupAt: null,
+    passkeys: [],
+    omnichainClusters: [],
+    omnichainTransfers: [],
   };
 }
 
 class ArzRailEngineStore {
   private store: InternalStore;
   private pendingOtps = new Map<string, PendingOtp>();
+  private pendingAuthChallenges = new Map<string, PendingAuthChallenge>();
   private lastAlertSentAt = new Map<string, number>();
 
   constructor() {
@@ -664,8 +738,15 @@ class ArzRailEngineStore {
       const existingChainIds = new Set(parsed.chains.map((c) => c.chainId));
       const oldTronMainnetDex = evmToTronAddress('0x22f1a8c3b4d5e6f708192a3b4c5d6e7f8091a2b3');
       const healedChains = parsed.chains.map((c) => {
-        if (c.chainId === 137 && c.rpcUrl.replace(/\/+$/, '') === 'https://polygon-rpc.com') {
-          return { ...c, rpcUrl: 'https://polygon.drpc.org' };
+        if (c.chainId === 137) {
+          const nextRpc =
+            c.rpcUrl.replace(/\/+$/, '') === 'https://polygon-rpc.com'
+              ? 'https://polygon.drpc.org'
+              : c.rpcUrl;
+          const nextName = c.name === 'Polygon PoS' ? 'Polygon PoS Mainnet' : c.name;
+          if (nextRpc !== c.rpcUrl || nextName !== c.name) {
+            return { ...c, rpcUrl: nextRpc, name: nextName };
+          }
         }
         if (
           c.chainId === 80002 &&
@@ -719,6 +800,9 @@ class ArzRailEngineStore {
         alertLogs: Array.isArray(parsed.alertLogs) ? parsed.alertLogs : [],
         lastAutoCheckAt: typeof parsed.lastAutoCheckAt === 'string' ? parsed.lastAutoCheckAt : null,
         lastAutoBackupAt: typeof parsed.lastAutoBackupAt === 'string' ? parsed.lastAutoBackupAt : null,
+        passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
+        omnichainClusters: Array.isArray(parsed.omnichainClusters) ? parsed.omnichainClusters : [],
+        omnichainTransfers: Array.isArray(parsed.omnichainTransfers) ? parsed.omnichainTransfers : [],
       };
     } catch {
       return null;
@@ -969,15 +1053,172 @@ class ArzRailEngineStore {
     return this.buildChainFeeWalletsPublic()[chainId];
   }
 
-  exportChainFeeWalletPrivateKey(chainId: number): { address: string; privateKey: string; vmType: VMType } {
+  exportChainFeeWalletPrivateKey(chainId: number): {
+    chainId: number;
+    chainName: string;
+    address: string;
+    vmType: VMType;
+    privateKey: string;
+    privateKeyPrefixed: string;
+    privateKeyRawHex: string;
+    importFormatNote: string;
+  } {
+    const chain = this.getChain(chainId);
     const existing = this.store.chainFeeWallets[chainId];
     if (!existing?.encryptedPrivateKey || !existing.address) {
       throw new Error('No admin-managed fee wallet key is stored for this chain.');
     }
+    const rawDecrypted = decryptSecret(existing.encryptedPrivateKey).trim();
+    const rawHex = rawDecrypted.startsWith('0x') || rawDecrypted.startsWith('0X')
+      ? rawDecrypted.slice(2)
+      : rawDecrypted;
+    const prefixed = `0x${rawHex}`;
+    const isTron = existing.vmType === 'TRON';
+    const chainName = chain?.name || `Chain ${chainId}`;
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId,
+      tenantId: 'platform',
+      summary: `Revealed fee wallet key backup for ${chain?.shortName || chainName} (${existing.address.slice(0, 8)}…${existing.address.slice(-6)})`,
+      txHash: deterministicTxHash(`fee-wallet-export:${chainId}:${Date.now()}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
     return {
+      chainId,
+      chainName,
       address: existing.address,
-      privateKey: decryptSecret(existing.encryptedPrivateKey),
       vmType: existing.vmType,
+      privateKey: isTron ? rawHex : prefixed,
+      privateKeyPrefixed: prefixed,
+      privateKeyRawHex: rawHex,
+      importFormatNote: isTron
+        ? 'Formatted without 0x prefix for direct import into TronLink.'
+        : 'Formatted with 0x prefix for direct import into MetaMask, Rabby, Trust Wallet, or ethers.js.',
+    };
+  }
+
+  async exportChainFeeWalletKeystore(
+    chainId: number,
+    keystorePassword: string
+  ): Promise<{
+    filename: string;
+    chainId: number;
+    chainName: string;
+    address: string;
+    vmType: VMType;
+    keystore: string;
+  }> {
+    if (keystorePassword.length < 8) {
+      throw new Error('Backup file password must be at least 8 characters.');
+    }
+    const chain = this.getChain(chainId);
+    const existing = this.store.chainFeeWallets[chainId];
+    if (!existing?.encryptedPrivateKey || !existing.address) {
+      throw new Error('No admin-managed fee wallet key is stored for this chain.');
+    }
+    const pk = this.normalizePrivateKeyHex(decryptSecret(existing.encryptedPrivateKey));
+    const wallet = new ethers.Wallet(pk);
+    const keystore = await wallet.encrypt(keystorePassword);
+    const slug = (chain?.shortName || `chain-${chainId}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const chainName = chain?.name || `Chain ${chainId}`;
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId,
+      tenantId: 'platform',
+      summary: `Downloaded encrypted Web3 keystore for ${chain?.shortName || chainName} (${existing.address.slice(0, 8)}…${existing.address.slice(-6)})`,
+      txHash: deterministicTxHash(`fee-wallet-keystore:${chainId}:${Date.now()}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return {
+      filename: `${slug}-fee-wallet-keystore.json`,
+      chainId,
+      chainName,
+      address: existing.address,
+      vmType: existing.vmType,
+      keystore,
+    };
+  }
+
+  exportAllFeeWalletsVault(vaultPassword: string): {
+    filename: string;
+    walletCount: number;
+    vault: Record<string, unknown>;
+  } {
+    if (vaultPassword.length < 8) {
+      throw new Error('Backup file password must be at least 8 characters.');
+    }
+    const entries = Object.values(this.store.chainFeeWallets).filter(
+      (w) => Boolean(w?.encryptedPrivateKey && w?.address)
+    );
+    if (entries.length === 0) {
+      throw new Error('No admin-managed fee wallets exist to back up yet.');
+    }
+    const wallets = entries.map((w) => {
+      const chain = this.getChain(w.chainId);
+      const raw = decryptSecret(w.encryptedPrivateKey!).trim();
+      const rawHex = raw.startsWith('0x') || raw.startsWith('0X') ? raw.slice(2) : raw;
+      const prefixed = `0x${rawHex}`;
+      return {
+        chainId: w.chainId,
+        chainName: chain?.name || `Chain ${w.chainId}`,
+        shortName: chain?.shortName || `Chain ${w.chainId}`,
+        vmType: w.vmType,
+        address: w.address!,
+        privateKey: w.vmType === 'TRON' ? rawHex : prefixed,
+        privateKeyPrefixed: prefixed,
+        privateKeyRawHex: rawHex,
+        createdAt: w.createdAt,
+      };
+    });
+    const plaintext = JSON.stringify({
+      format: 'arzrail-fee-wallet-vault-payload',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      wallets,
+    });
+    const salt = crypto.randomBytes(16);
+    const iv = crypto.randomBytes(12);
+    const derivedKey = crypto.scryptSync(vaultPassword, salt, 32, { N: 16384, r: 8, p: 1 });
+    const cipher = crypto.createCipheriv('aes-256-gcm', derivedKey, iv);
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const primaryChainId = wallets[0].chainId;
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId: primaryChainId,
+      tenantId: 'platform',
+      summary: `Downloaded encrypted vault backup covering ${wallets.length} fee wallet${wallets.length === 1 ? '' : 's'}`,
+      txHash: deterministicTxHash(`fee-wallet-vault:${wallets.length}:${Date.now()}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+    return {
+      filename: `arzrail-fee-wallets-backup-${dateStamp}.enc.json`,
+      walletCount: wallets.length,
+      vault: {
+        format: 'arzrail-encrypted-fee-wallet-vault',
+        version: 1,
+        createdAt: new Date().toISOString(),
+        cipher: 'aes-256-gcm',
+        kdf: 'scrypt',
+        kdfParams: { N: 16384, r: 8, p: 1, keyLen: 32 },
+        salt: salt.toString('base64'),
+        iv: iv.toString('base64'),
+        authTag: authTag.toString('base64'),
+        ciphertext: encrypted.toString('base64'),
+        wallets: wallets.map((w) => ({
+          chainId: w.chainId,
+          chainName: w.chainName,
+          vmType: w.vmType,
+          addressMasked: `${w.address.slice(0, 8)}…${w.address.slice(-6)}`,
+        })),
+      },
     };
   }
 
@@ -1216,6 +1457,9 @@ class ArzRailEngineStore {
       lastAutoBackupAt: this.store.lastAutoBackupAt,
       totalFundedFeeUsd: Number(totalFundedFeeUsd.toFixed(2)),
       compiledContractsReady: isCompiledBundleReady(),
+      omnichainClusters: this.store.omnichainClusters,
+      omnichainTransfers: this.store.omnichainTransfers,
+      omnichainProfiles: this.getOmnichainProfiles(),
     };
   }
 
@@ -1411,6 +1655,20 @@ class ArzRailEngineStore {
       throw new Error('Backup file is missing required chains, tenants, or tokens arrays.');
     }
 
+    for (const c of snap.chains) {
+      if (c?.rpcUrl && !isSafeWebhookUrl(String(c.rpcUrl))) {
+        throw new Error(`Backup contains unsafe RPC URL on chain ${c.name || c.chainId}.`);
+      }
+      if (c?.explorerUrl && !isSafeWebhookUrl(String(c.explorerUrl))) {
+        throw new Error(`Backup contains unsafe explorer URL on chain ${c.name || c.chainId}.`);
+      }
+    }
+    for (const t of snap.tenants) {
+      if (t?.webhookUrl && !isSafeWebhookUrl(String(t.webhookUrl))) {
+        throw new Error(`Backup contains unsafe webhook URL on tenant ${t.name || t.id}.`);
+      }
+    }
+
     const safety = this.createLocalBackup('pre-restore');
 
     this.store.chains = snap.chains;
@@ -1428,7 +1686,23 @@ class ArzRailEngineStore {
     if (snap.automationConfig && typeof snap.automationConfig === 'object') {
       this.store.automationConfig = { ...DEFAULT_AUTOMATION_CONFIG, ...snap.automationConfig };
     }
-    // Preserve adminCredHash, encrypted vault secrets, and API key hashes intentionally
+    if (Array.isArray(snap.omnichainClusters)) {
+      this.store.omnichainClusters = snap.omnichainClusters.filter((c) => {
+        if (!c || !Array.isArray(c.deployments)) return false;
+        for (const d of c.deployments) {
+          if (d?.messagingEndpoint) {
+            const ep = String(d.messagingEndpoint).trim();
+            if (d.vmType === 'EVM' && ep && !/^0x[0-9a-fA-F]{40}$/.test(ep)) return false;
+            if (d.vmType === 'TRON' && ep && !isValidChainAddress(ep, 'TRON')) return false;
+          }
+        }
+        return true;
+      });
+    }
+    if (Array.isArray(snap.omnichainTransfers)) {
+      this.store.omnichainTransfers = snap.omnichainTransfers;
+    }
+    // Preserve adminCredHash, encrypted vault secrets, passkeys, and API key hashes intentionally
     this.persistStore();
     return { preRestoreFile: safety.filename };
   }
@@ -2139,13 +2413,25 @@ class ArzRailEngineStore {
       ? this.store.tenants.find((t) => t.id === matchedTenantId) || null
       : null;
 
-    const tenants = scopedTenant ? [scopedTenant] : this.store.tenants;
+    const tenants = (scopedTenant ? [scopedTenant] : this.store.tenants).map((t) => ({
+      ...t,
+      webhookUrl: '',
+      webhookSecretHint: '',
+    }));
     const tokens = scopedTenant
       ? this.store.tokens.filter((tok) => tok.tenantId === scopedTenant.id)
       : this.store.tokens;
-    const events = scopedTenant
-      ? this.store.events.filter((ev) => ev.tenantId === scopedTenant.id).slice(0, 20)
-      : this.store.events.slice(0, 20);
+    const rawEvents = scopedTenant
+      ? this.store.events.filter((ev) => ev.tenantId === scopedTenant.id)
+      : this.store.events;
+    const emailPattern = /[^\s@]+@[^\s@]+\.[^\s@]+/g;
+    const events = rawEvents
+      .filter((ev) => ev.type !== 'ADMIN_ACTION' && ev.type !== 'WALLET_CREATED')
+      .slice(0, 20)
+      .map((ev) => ({
+        ...ev,
+        summary: ev.summary.replace(emailPattern, 'account'),
+      }));
 
     return {
       chains: this.store.chains,
@@ -2159,8 +2445,12 @@ class ArzRailEngineStore {
   }
 
   verifyTenantApiKey(rawKey: string, requiredScope?: string): TenantApp | null {
-    const candidateHash = hashApiKey(rawKey);
-    const match = this.store.apiKeys.find((k) => !k.revoked && k.keyHash === candidateHash);
+    const candidateBuf = Buffer.from(hashApiKey(rawKey), 'hex');
+    const match = this.store.apiKeys.find((k) => {
+      if (k.revoked) return false;
+      const storedBuf = Buffer.from(k.keyHash, 'hex');
+      return candidateBuf.length === storedBuf.length && crypto.timingSafeEqual(candidateBuf, storedBuf);
+    });
     if (!match) return null;
     if (requiredScope && !match.scopes.includes(requiredScope)) return null;
     const tenant = this.store.tenants.find((t) => t.id === match.tenantId);
@@ -2267,10 +2557,17 @@ class ArzRailEngineStore {
     const code = String(crypto.randomInt(100000, 1000000));
     const expiresMinutes = 10;
     const key = `${tenant.id}:${cleanEmail}`;
+    const existingOtp = this.pendingOtps.get(key);
+    const now = Date.now();
+    if (existingOtp && now - existingOtp.lastSentAt < 45_000) {
+      const waitSec = Math.max(1, Math.ceil((45_000 - (now - existingOtp.lastSentAt)) / 1000));
+      throw new Error(`Please wait ${waitSec}s before requesting another verification code.`);
+    }
     this.pendingOtps.set(key, {
       codeHash: crypto.createHash('sha256').update(`${key}:${code}`).digest('hex'),
-      expiresAt: Date.now() + expiresMinutes * 60 * 1000,
+      expiresAt: now + expiresMinutes * 60 * 1000,
       attempts: 0,
+      lastSentAt: now,
     });
 
     const content = buildOtpEmailContent({
@@ -2324,6 +2621,7 @@ class ArzRailEngineStore {
         try {
           const res = await fetch(tenant.webhookUrl, {
             method: 'POST',
+            redirect: 'manual',
             headers: {
               'Content-Type': 'application/json',
               'X-ArzRail-Signature': signatureHeader,
@@ -2332,9 +2630,14 @@ class ArzRailEngineStore {
             signal: controller.signal,
           });
           httpStatus = res.status;
-          status = res.ok ? 'delivered' : 'failed';
-          if (!res.ok) {
-            errorMsg = `HTTP ${res.status}`;
+          if (res.status >= 300 && res.status < 400) {
+            status = 'blocked_ssrf';
+            errorMsg = `Blocked redirect (HTTP ${res.status})`;
+          } else {
+            status = res.ok ? 'delivered' : 'failed';
+            if (!res.ok) {
+              errorMsg = `HTTP ${res.status}`;
+            }
           }
         } catch (err) {
           status = 'failed';
@@ -2674,7 +2977,10 @@ class ArzRailEngineStore {
             }
 
             const blockHeight = Number.parseInt(data.result, 16);
-            const checkEvmCode = async (addr: string): Promise<boolean | null> => {
+            const checkEvmCode = async (
+              addr: string,
+              expectedSelector?: string
+            ): Promise<boolean | null> => {
               try {
                 const r = await fetch(candidateUrl, {
                   method: 'POST',
@@ -2684,17 +2990,41 @@ class ArzRailEngineStore {
                 });
                 if (!r.ok) return null;
                 const j = (await r.json()) as { result?: string };
-                return Boolean(j?.result && j.result !== '0x' && j.result.length > 4);
+                const code = typeof j?.result === 'string' ? j.result : '';
+                if (!code || code === '0x' || code.length <= 4) return false;
+                // Ignore EIP-7702 EOA delegation designators (0xef0100 + 20-byte address)
+                if (/^0xef0100[0-9a-f]{40}$/i.test(code)) return false;
+
+                if (expectedSelector) {
+                  const callRes = await fetch(candidateUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      jsonrpc: '2.0',
+                      id: 4,
+                      method: 'eth_call',
+                      params: [{ to: addr, data: expectedSelector }, 'latest'],
+                    }),
+                    signal: attemptController.signal,
+                  });
+                  if (!callRes.ok) return null;
+                  const callJson = (await callRes.json()) as { result?: string; error?: unknown };
+                  if (callJson?.error) return false;
+                  const out = typeof callJson?.result === 'string' ? callJson.result : '';
+                  if (!out || out === '0x' || out.length < 66) return false;
+                }
+
+                return true;
               } catch {
                 return null;
               }
             };
 
             const [factoryDeployed, escrowDeployed, relayerDeployed, usdcDeployed] = await Promise.all([
-              checkEvmCode(chain.factoryAddress),
-              checkEvmCode(chain.escrowRouterAddress),
-              checkEvmCode(chain.relayerVaultAddress),
-              checkEvmCode(chain.usdcAddress),
+              checkEvmCode(chain.factoryAddress, ethers.id('totalTokensDeployed()').slice(0, 10)),
+              checkEvmCode(chain.escrowRouterAddress, ethers.id('SETTLEMENT_TYPEHASH()').slice(0, 10)),
+              checkEvmCode(chain.relayerVaultAddress, ethers.id('eip712Domain()').slice(0, 10)),
+              checkEvmCode(chain.usdcAddress, ethers.id('decimals()').slice(0, 10)),
             ]);
 
             const contracts: ContractVerificationResult = {
@@ -2811,6 +3141,8 @@ class ArzRailEngineStore {
         chain[field] = normalizeChainAddress(raw.trim(), chain.vmType);
       }
     }
+
+    delete this.store.rpcChecks[chainId];
 
     this.pushEvent({
       type: 'ADMIN_ACTION',
@@ -3177,6 +3509,14 @@ class ArzRailEngineStore {
         feeSponsoredUsd: 0,
       });
     } else if (action.type === 'mint') {
+      const satCluster = this.store.omnichainClusters.find((c) =>
+        c.deployments.some((d) => d.role === 'satellite' && d.tokenId === token.id)
+      );
+      if (satCluster) {
+        throw new Error(
+          `${token.symbol} on ${token.chainName} is an Omnichain Satellite OFT. Minting directly is disabled—use Multichain OFT (Lock & Mint) to preserve the canonical global supply cap.`
+        );
+      }
       if (!token.mintable) throw new Error(`${token.symbol} has fixed supply and minting is disabled.`);
       const amt = Number(action.amount);
       if (!Number.isFinite(amt) || amt <= 0) throw new Error('Mint amount must be positive.');
@@ -3184,6 +3524,17 @@ class ArzRailEngineStore {
         throw new Error(`Mint exceeds max supply cap of ${token.maxSupply.toLocaleString()} ${token.symbol}.`);
       }
       token.circulatingSupply += amt;
+      const homeCluster = this.store.omnichainClusters.find((c) => c.homeTokenId === token.id);
+      if (homeCluster) {
+        const homeDep = homeCluster.deployments.find((d) => d.role === 'home');
+        if (homeDep) {
+          homeDep.circulatingOnChain = Math.max(0, token.circulatingSupply - homeDep.lockedOnChain);
+        }
+        if (token.maxSupply === 0) {
+          homeCluster.canonicalMaxSupply = token.circulatingSupply;
+        }
+        homeCluster.updatedAt = new Date().toISOString();
+      }
       this.pushEvent({
         type: 'ADMIN_ACTION',
         chainId: token.chainId,
@@ -3193,11 +3544,37 @@ class ArzRailEngineStore {
         feeSponsoredUsd: 0,
       });
     } else if (action.type === 'burn') {
+      const satCluster = this.store.omnichainClusters.find((c) =>
+        c.deployments.some((d) => d.role === 'satellite' && d.tokenId === token.id)
+      );
+      if (satCluster) {
+        throw new Error(
+          `${token.symbol} on ${token.chainName} is an Omnichain Satellite OFT. Use Multichain OFT (Burn & Release) instead of direct burn so Home Chain backing remains balanced.`
+        );
+      }
       const amt = Number(action.amount);
       if (!Number.isFinite(amt) || amt <= 0 || amt > token.circulatingSupply) {
         throw new Error('Invalid burn amount.');
       }
-      token.circulatingSupply -= amt;
+      const homeCluster = this.store.omnichainClusters.find((c) => c.homeTokenId === token.id);
+      if (homeCluster) {
+        const homeDep = homeCluster.deployments.find((d) => d.role === 'home');
+        if (homeDep && token.circulatingSupply - amt < homeDep.lockedOnChain) {
+          throw new Error(
+            `Cannot burn below locked omnichain backing (${homeDep.lockedOnChain.toLocaleString()} ${token.symbol} currently locked for satellite chains).`
+          );
+        }
+        token.circulatingSupply -= amt;
+        if (homeDep) {
+          homeDep.circulatingOnChain = Math.max(0, token.circulatingSupply - homeDep.lockedOnChain);
+        }
+        if (token.maxSupply === 0) {
+          homeCluster.canonicalMaxSupply = token.circulatingSupply;
+        }
+        homeCluster.updatedAt = new Date().toISOString();
+      } else {
+        token.circulatingSupply -= amt;
+      }
       this.pushEvent({
         type: 'ADMIN_ACTION',
         chainId: token.chainId,
@@ -3541,46 +3918,248 @@ class ArzRailEngineStore {
     return token;
   }
 
-  authenticateWallet(input: {
+  getWalletById(walletId: string): SmartWalletAccount | null {
+    return this.store.wallets.find((w) => w.id === walletId) || null;
+  }
+
+  getPasskeysForAccount(tenantId: string, email: string): Array<{
+    id: string;
+    label: string;
+    algorithm: SupportedPasskeyAlg;
+    createdAt: string;
+    lastUsedAt: string | null;
+  }> {
+    const cleanEmail = email.trim().toLowerCase();
+    return this.store.passkeys
+      .filter((p) => p.tenantId === tenantId && p.email === cleanEmail)
+      .map((p) => ({
+        id: p.id,
+        label: p.label,
+        algorithm: p.algorithm,
+        createdAt: p.createdAt,
+        lastUsedAt: p.lastUsedAt,
+      }));
+  }
+
+  deleteWalletPasskey(tenantId: string, email: string, passkeyId: string): void {
+    const cleanEmail = email.trim().toLowerCase();
+    const before = this.store.passkeys.length;
+    this.store.passkeys = this.store.passkeys.filter(
+      (p) => !(p.id === passkeyId && p.tenantId === tenantId && p.email === cleanEmail)
+    );
+    if (this.store.passkeys.length === before) {
+      throw new Error('Passkey not found for this account.');
+    }
+    this.persistStore();
+  }
+
+  private pruneExpiredChallenges(): void {
+    const now = Date.now();
+    for (const [id, ch] of this.pendingAuthChallenges.entries()) {
+      if (ch.expiresAt < now) this.pendingAuthChallenges.delete(id);
+    }
+  }
+
+  createWalletAuthChallenge(input: {
     tenantId: string;
     email: string;
-    authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
-    otpCode?: string;
-    chainId?: number;
+    purpose: 'browser-wallet' | 'passkey-auth' | 'passkey-register';
+    rpId: string;
+    allowedOrigins: string[];
     ownerEoa?: string;
-    trustedPartnerApiCall?: boolean;
-  }): SmartWalletAccount {
+    chainId?: number;
+  }): {
+    challengeId: string;
+    challenge: string;
+    expiresInSeconds: number;
+    rpId?: string;
+    message?: string;
+    allowCredentials?: Array<{ id: string; type: 'public-key' }>;
+    excludeCredentials?: Array<{ id: string; type: 'public-key' }>;
+    user?: { id: string; name: string; displayName: string };
+  } {
+    this.pruneExpiredChallenges();
     const tenant = this.store.tenants.find((t) => t.id === input.tenantId);
     if (!tenant) throw new Error('Tenant not found.');
 
     const cleanEmail = input.email.trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      throw new Error('Valid email is required for wallet authentication.');
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Please enter a valid email address.');
     }
 
-    // Require real OTP verification when authenticating via email (unless called directly by an authenticated partner backend with a valid API key)
-    if (input.authMethod === 'email' && !input.trustedPartnerApiCall) {
-      const otpKey = `${tenant.id}:${cleanEmail}`;
-      const pending = this.pendingOtps.get(otpKey);
-      const code = (input.otpCode || '').trim();
-      if (!pending || pending.expiresAt < Date.now()) {
-        this.pendingOtps.delete(otpKey);
-        throw new Error('Verification code expired or not requested. Request an OTP code first.');
+    const challengeId = `chl_${crypto.randomBytes(12).toString('hex')}`;
+    const challenge = base64UrlEncode(crypto.randomBytes(32));
+    const expiresInSeconds = 300;
+    const expiresAt = Date.now() + expiresInSeconds * 1000;
+
+    if (input.purpose === 'browser-wallet') {
+      const addr = input.ownerEoa ? input.ownerEoa.trim() : '';
+      if (!ethers.isAddress(addr)) {
+        throw new Error('Connect a valid browser EVM wallet address first.');
       }
-      pending.attempts += 1;
-      if (pending.attempts > 5) {
-        this.pendingOtps.delete(otpKey);
-        throw new Error('Too many invalid OTP attempts. Request a new code.');
-      }
-      const candidateHash = crypto.createHash('sha256').update(`${otpKey}:${code}`).digest('hex');
-      const a = Buffer.from(candidateHash, 'hex');
-      const b = Buffer.from(pending.codeHash, 'hex');
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        throw new Error('Invalid email verification code.');
-      }
-      this.pendingOtps.delete(otpKey);
+      const checksumAddr = checksum(addr);
+      const assignedToken = this.store.tokens.find((t) => t.id === tenant.assignedTokenId);
+      const targetChainId = input.chainId || assignedToken?.chainId || tenant.defaultChainId;
+      const issuedAt = new Date().toISOString();
+      const message = [
+        `${tenant.name} Non-Custodial Wallet Sign-In`,
+        '',
+        `Account: ${cleanEmail}`,
+        `Address: ${checksumAddr}`,
+        `Chain ID: ${targetChainId}`,
+        `Nonce: ${challenge}`,
+        `Issued At: ${issuedAt}`,
+        '',
+        'Sign this message to verify ownership. No transaction or gas fee is required.',
+      ].join('\n');
+
+      this.pendingAuthChallenges.set(challengeId, {
+        id: challengeId,
+        challenge,
+        purpose: 'browser-wallet',
+        tenantId: tenant.id,
+        email: cleanEmail,
+        rpId: input.rpId,
+        allowedOrigins: input.allowedOrigins,
+        message,
+        expectedAddress: checksumAddr,
+        chainId: targetChainId,
+        expiresAt,
+      });
+      return { challengeId, challenge, expiresInSeconds, message };
     }
 
+    const existingPasskeys = this.store.passkeys.filter(
+      (p) => p.tenantId === tenant.id && p.email === cleanEmail
+    );
+
+    if (input.purpose === 'passkey-auth') {
+      if (existingPasskeys.length === 0) {
+        throw new Error(
+          'No passkey is registered for this email yet. Sign in with Email OTP or Browser Wallet first, then add a passkey in Security.'
+        );
+      }
+      this.pendingAuthChallenges.set(challengeId, {
+        id: challengeId,
+        challenge,
+        purpose: 'passkey-auth',
+        tenantId: tenant.id,
+        email: cleanEmail,
+        rpId: input.rpId,
+        allowedOrigins: input.allowedOrigins,
+        expiresAt,
+      });
+      return {
+        challengeId,
+        challenge,
+        expiresInSeconds,
+        rpId: input.rpId,
+        allowCredentials: existingPasskeys.map((p) => ({
+          id: p.credentialId,
+          type: 'public-key' as const,
+        })),
+      };
+    }
+
+    // passkey-register (only callable when authenticated via hasWalletAccess)
+    this.pendingAuthChallenges.set(challengeId, {
+      id: challengeId,
+      challenge,
+      purpose: 'passkey-register',
+      tenantId: tenant.id,
+      email: cleanEmail,
+      rpId: input.rpId,
+      allowedOrigins: input.allowedOrigins,
+      expiresAt,
+    });
+    const userIdHash = crypto.createHash('sha256').update(`${tenant.id}:${cleanEmail}`).digest();
+    return {
+      challengeId,
+      challenge,
+      expiresInSeconds,
+      rpId: input.rpId,
+      excludeCredentials: existingPasskeys.map((p) => ({
+        id: p.credentialId,
+        type: 'public-key' as const,
+      })),
+      user: {
+        id: base64UrlEncode(userIdHash),
+        name: cleanEmail,
+        displayName: cleanEmail,
+      },
+    };
+  }
+
+  registerWalletPasskey(input: {
+    tenantId: string;
+    email: string;
+    challengeId: string;
+    credentialId: string;
+    clientDataJSON: string;
+    attestationObject: string;
+    label?: string;
+  }): { id: string; label: string; algorithm: SupportedPasskeyAlg; createdAt: string } {
+    const cleanEmail = input.email.trim().toLowerCase();
+    const pending = this.pendingAuthChallenges.get(input.challengeId);
+    this.pendingAuthChallenges.delete(input.challengeId);
+
+    if (
+      !pending ||
+      pending.expiresAt < Date.now() ||
+      pending.purpose !== 'passkey-register' ||
+      pending.tenantId !== input.tenantId ||
+      pending.email !== cleanEmail
+    ) {
+      throw new Error('Passkey registration challenge expired or invalid. Please try again.');
+    }
+
+    const verified = verifyPasskeyRegistration({
+      credentialId: input.credentialId,
+      clientDataJSON: input.clientDataJSON,
+      attestationObject: input.attestationObject,
+      expectedChallenge: pending.challenge,
+      expectedRpId: pending.rpId,
+      allowedOrigins: pending.allowedOrigins,
+    });
+
+    if (
+      this.store.passkeys.some(
+        (p) => p.credentialId === verified.credentialId && p.tenantId === input.tenantId
+      )
+    ) {
+      throw new Error('This passkey is already registered.');
+    }
+
+    const record: StoredPasskey = {
+      id: `pk_${crypto.randomBytes(6).toString('hex')}`,
+      tenantId: input.tenantId,
+      email: cleanEmail,
+      credentialId: verified.credentialId,
+      publicKeySpkiPem: verified.publicKeySpkiPem,
+      algorithm: verified.algorithm,
+      signCount: verified.signCount,
+      label: (input.label || '').trim().slice(0, 60) || `Passkey (${new Date().toLocaleDateString()})`,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+    };
+    this.store.passkeys.push(record);
+    this.persistStore();
+    return {
+      id: record.id,
+      label: record.label,
+      algorithm: record.algorithm,
+      createdAt: record.createdAt,
+    };
+  }
+
+  private getOrProvisionWalletRecord(input: {
+    tenant: TenantApp;
+    cleanEmail: string;
+    authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
+    chainId?: number;
+    ownerEoa?: string;
+  }): SmartWalletAccount {
+    const { tenant, cleanEmail } = input;
     const assignedToken = this.store.tokens.find((t) => t.id === tenant.assignedTokenId);
     const targetChainId = input.chainId || assignedToken?.chainId || tenant.defaultChainId;
     const chain = this.getChain(targetChainId) || this.store.chains[0];
@@ -3639,6 +4218,185 @@ class ArzRailEngineStore {
     this.persistStore();
 
     return wallet;
+  }
+
+  adminProvisionWallet(input: {
+    tenantId: string;
+    email: string;
+    authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
+    chainId?: number;
+    ownerEoa?: string;
+  }): SmartWalletAccount {
+    const tenant = this.store.tenants.find((t) => t.id === input.tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Valid email is required.');
+    }
+    return this.getOrProvisionWalletRecord({
+      tenant,
+      cleanEmail,
+      authMethod: input.authMethod || 'email',
+      chainId: input.chainId,
+      ownerEoa: input.ownerEoa,
+    });
+  }
+
+  authenticateWallet(input: {
+    tenantId: string;
+    email: string;
+    authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
+    otpCode?: string;
+    challengeId?: string;
+    signature?: string;
+    passkeyResponse?: {
+      credentialId: string;
+      clientDataJSON: string;
+      authenticatorData: string;
+      signature: string;
+    };
+    chainId?: number;
+    ownerEoa?: string;
+    trustedPartnerApiCall?: boolean;
+  }): SmartWalletAccount {
+    const tenant = this.store.tenants.find((t) => t.id === input.tenantId);
+    if (!tenant) throw new Error('Tenant not found.');
+
+    const cleanEmail = input.email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Valid email is required for wallet authentication.');
+    }
+
+    const assignedToken = this.store.tokens.find((t) => t.id === tenant.assignedTokenId);
+    const targetChainId = input.chainId || assignedToken?.chainId || tenant.defaultChainId;
+    const chain = this.getChain(targetChainId) || this.store.chains[0];
+    const existing = this.store.wallets.find(
+      (w) => w.tenantId === tenant.id && w.email === cleanEmail && w.chainId === chain.chainId
+    );
+
+    if (!input.trustedPartnerApiCall) {
+      if (input.authMethod === 'email') {
+        const otpKey = `${tenant.id}:${cleanEmail}`;
+        const pending = this.pendingOtps.get(otpKey);
+        const code = (input.otpCode || '').trim();
+        if (!/^\d{6}$/.test(code)) {
+          throw new Error('Enter the exact 6-digit numeric verification code from your email.');
+        }
+        if (!pending || pending.expiresAt < Date.now()) {
+          this.pendingOtps.delete(otpKey);
+          throw new Error('Verification code expired or not requested. Request an OTP code first.');
+        }
+        pending.attempts += 1;
+        if (pending.attempts > 5) {
+          this.pendingOtps.delete(otpKey);
+          throw new Error('Too many invalid OTP attempts. Request a new code.');
+        }
+        const candidateHash = crypto.createHash('sha256').update(`${otpKey}:${code}`).digest('hex');
+        const a = Buffer.from(candidateHash, 'hex');
+        const b = Buffer.from(pending.codeHash, 'hex');
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+          throw new Error('Invalid email verification code.');
+        }
+        this.pendingOtps.delete(otpKey);
+      } else if (input.authMethod === 'passkey') {
+        const challengeId = (input.challengeId || '').trim();
+        const pending = this.pendingAuthChallenges.get(challengeId);
+        this.pendingAuthChallenges.delete(challengeId);
+        if (
+          !pending ||
+          pending.expiresAt < Date.now() ||
+          pending.purpose !== 'passkey-auth' ||
+          pending.tenantId !== tenant.id ||
+          pending.email !== cleanEmail
+        ) {
+          throw new Error('Passkey sign-in challenge expired or missing. Please try again.');
+        }
+        const resp = input.passkeyResponse;
+        if (
+          !resp ||
+          !resp.credentialId ||
+          !resp.clientDataJSON ||
+          !resp.authenticatorData ||
+          !resp.signature
+        ) {
+          throw new Error('Missing passkey cryptographic assertion.');
+        }
+        const stored = this.store.passkeys.find(
+          (p) =>
+            p.tenantId === tenant.id &&
+            p.email === cleanEmail &&
+            p.credentialId === resp.credentialId
+        );
+        if (!stored) {
+          throw new Error('Passkey is not registered for this email account.');
+        }
+        const { newSignCount } = verifyPasskeyAssertion({
+          clientDataJSON: resp.clientDataJSON,
+          authenticatorData: resp.authenticatorData,
+          signature: resp.signature,
+          expectedChallenge: pending.challenge,
+          expectedRpId: pending.rpId,
+          allowedOrigins: pending.allowedOrigins,
+          storedPublicKeyPem: stored.publicKeySpkiPem,
+          storedAlgorithm: stored.algorithm,
+          storedSignCount: stored.signCount,
+        });
+        stored.signCount = newSignCount;
+        stored.lastUsedAt = new Date().toISOString();
+        this.persistStore();
+      } else if (input.authMethod === 'browser-wallet') {
+        const challengeId = (input.challengeId || '').trim();
+        const pending = this.pendingAuthChallenges.get(challengeId);
+        this.pendingAuthChallenges.delete(challengeId);
+        if (
+          !pending ||
+          pending.expiresAt < Date.now() ||
+          pending.purpose !== 'browser-wallet' ||
+          !pending.message ||
+          !pending.expectedAddress ||
+          pending.tenantId !== tenant.id ||
+          pending.email !== cleanEmail
+        ) {
+          throw new Error('Wallet signature challenge expired or missing. Please try again.');
+        }
+        const signature = (input.signature || '').trim();
+        if (!signature) {
+          throw new Error('A wallet signature is required to sign in.');
+        }
+        let recovered: string;
+        try {
+          recovered = checksum(ethers.verifyMessage(pending.message, signature));
+        } catch {
+          throw new Error('Invalid wallet signature.');
+        }
+        if (recovered.toLowerCase() !== pending.expectedAddress.toLowerCase()) {
+          throw new Error('Signature does not match the connected wallet address.');
+        }
+        if (existing) {
+          const storedOwnerHex =
+            existing.vmType === 'TRON' ? tronToEvmHex(existing.ownerEoa) : existing.ownerEoa;
+          if (storedOwnerHex && storedOwnerHex.toLowerCase() !== recovered.toLowerCase()) {
+            throw new Error(
+              'This browser wallet address does not match the wallet registered for this email.'
+            );
+          }
+        }
+      } else if (input.authMethod === 'google') {
+        throw new Error(
+          'Google sign-in is not configured for end-user wallets. Use Email OTP, Passkey, or Browser Wallet.'
+        );
+      } else {
+        throw new Error('Unsupported sign-in method.');
+      }
+    }
+
+    return this.getOrProvisionWalletRecord({
+      tenant,
+      cleanEmail,
+      authMethod: input.authMethod || 'email',
+      chainId: targetChainId,
+      ownerEoa: input.ownerEoa,
+    });
   }
 
   async syncWalletBalances(walletId: string): Promise<{
@@ -3792,8 +4550,11 @@ class ArzRailEngineStore {
     if (!tenant) throw new Error('Tenant not found.');
     const token = this.store.tokens.find((t) => t.id === input.tokenId);
     if (!token) throw new Error('Target token not found.');
+    if (token.chainId !== wallet.chainId) {
+      throw new Error(`Wallet network (ID ${wallet.chainId}) does not match ${token.symbol} network (ID ${token.chainId}).`);
+    }
     if (token.paused) throw new Error(`${token.symbol} transfers are currently paused by admin.`);
-    if (!token.liquidityPool.initialized || token.liquidityPool.usdcReserve <= 0) {
+    if (!token.liquidityPool.initialized || token.liquidityPool.usdcReserve <= 0 || token.liquidityPool.tokenReserve <= 0) {
       throw new Error(`No active ${token.liquidityPool.dex} USDC liquidity pool for ${token.symbol}.`);
     }
 
@@ -3809,13 +4570,21 @@ class ArzRailEngineStore {
     const x = token.liquidityPool.usdcReserve;
     const y = token.liquidityPool.tokenReserve;
     const tokenOut = Number(((y * effectiveUsdc) / (x + effectiveUsdc)).toFixed(4));
+    if (!Number.isFinite(tokenOut) || tokenOut <= 0 || tokenOut >= y) {
+      throw new Error(`Swap amount exceeds safe ${token.symbol} liquidity reserve.`);
+    }
 
     wallet.usdcBalance = Number((wallet.usdcBalance - usdcIn).toFixed(4));
     wallet.tokenBalances[token.id] = Number(((wallet.tokenBalances[token.id] || 0) + tokenOut).toFixed(4));
 
-    token.liquidityPool.usdcReserve = Number((x + usdcIn).toFixed(2));
-    token.liquidityPool.tokenReserve = Number((y - tokenOut).toFixed(2));
-    token.liquidityPool.priceUsdc = Number((token.liquidityPool.usdcReserve / token.liquidityPool.tokenReserve).toFixed(6));
+    const nextUsdcReserve = Number((x + usdcIn).toFixed(2));
+    const nextTokenReserve = Number((y - tokenOut).toFixed(2));
+    if (nextTokenReserve <= 0) {
+      throw new Error(`Swap amount exceeds available ${token.symbol} pool depth.`);
+    }
+    token.liquidityPool.usdcReserve = nextUsdcReserve;
+    token.liquidityPool.tokenReserve = nextTokenReserve;
+    token.liquidityPool.priceUsdc = Number((nextUsdcReserve / nextTokenReserve).toFixed(6));
 
     if (feeSponsoredUsd > 0) {
       wallet.feesSponsoredUsd = Number((wallet.feesSponsoredUsd + feeSponsoredUsd).toFixed(4));
@@ -3864,6 +4633,9 @@ class ArzRailEngineStore {
     if (!tenant) throw new Error('Tenant not found.');
     const token = this.store.tokens.find((t) => t.id === input.tokenId);
     if (!token) throw new Error('Token not found.');
+    if (token.chainId !== wallet.chainId) {
+      throw new Error(`Wallet network (ID ${wallet.chainId}) does not match ${token.symbol} network (ID ${token.chainId}).`);
+    }
     if (token.paused) throw new Error(`${token.symbol} is currently paused.`);
     if (!isValidChainAddress(input.toAddress, token.vmType)) {
       throw new Error(
@@ -3883,7 +4655,7 @@ class ArzRailEngineStore {
 
     wallet.tokenBalances[token.id] = Number((currentBal - amount).toFixed(4));
     const recipientWallet = this.store.wallets.find(
-      (w) => w.smartAccountAddress.toLowerCase() === input.toAddress.toLowerCase()
+      (w) => w.chainId === token.chainId && w.smartAccountAddress.toLowerCase() === input.toAddress.toLowerCase()
     );
     if (recipientWallet) {
       recipientWallet.tokenBalances[token.id] = Number(((recipientWallet.tokenBalances[token.id] || 0) + amount).toFixed(4));
@@ -4016,6 +4788,9 @@ class ArzRailEngineStore {
     const escrow = this.store.escrows.find((e) => e.id === input.escrowId || e.escrowIdBytes32 === input.escrowId);
     if (!escrow) throw new Error('Escrow position not found.');
     if (escrow.status !== 'LOCKED') throw new Error(`Escrow is already ${escrow.status}.`);
+    if (Math.floor(Date.now() / 1000) > escrow.deadline) {
+      throw new Error('Escrow settlement authorization deadline has expired.');
+    }
     if (!isValidChainAddress(input.recipientAddress, escrow.vmType)) {
       throw new Error(
         escrow.vmType === 'TRON'
@@ -4514,6 +5289,1038 @@ class ArzRailEngineStore {
     });
     this.persistStore();
     return wallet;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Universal Omnichain Hub & Satellite Architecture (Chain-Agnostic)
+  // Any chain (existing EVM, TRON TVM, or future Custom Plugin) can serve as the
+  // canonical Home Chain or as an expansion Satellite using Lock & Mint / Burn & Mint.
+  // ---------------------------------------------------------------------------
+
+  getOmnichainProfiles(): Record<number, OmnichainProtocolProfile> {
+    const out: Record<number, OmnichainProtocolProfile> = {};
+    for (const chain of this.store.chains) {
+      out[chain.chainId] = resolveOmnichainProfile(chain);
+    }
+    return out;
+  }
+
+  private frameworkCode(framework: OmnichainFramework): 0 | 1 | 2 {
+    if (framework === 'CHAINLINK_CCIP') return 1;
+    if (framework === 'HYBRID_ADAPTER') return 2;
+    return 0;
+  }
+
+  private frameworkEndpointForChain(chain: ChainAdapter, framework: OmnichainFramework, override?: string): string {
+    const cleanOverride = (override || '').trim();
+    if (cleanOverride) {
+      if (chain.vmType === 'EVM' && !/^0x[0-9a-fA-F]{40}$/.test(cleanOverride)) {
+        throw new Error(`Invalid EVM messaging endpoint address for ${chain.name}.`);
+      }
+      if (chain.vmType === 'TRON' && !isValidChainAddress(cleanOverride, 'TRON')) {
+        throw new Error(`Invalid TRON messaging endpoint address for ${chain.name}.`);
+      }
+      return cleanOverride;
+    }
+    const profile = resolveOmnichainProfile(chain);
+    if (framework === 'CHAINLINK_CCIP') return profile.ccipRouter || profile.lzEndpoint || '';
+    if (framework === 'LAYERZERO_OFT') return profile.lzEndpoint || profile.ccipRouter || '';
+    return profile.lzEndpoint || profile.ccipRouter || '';
+  }
+
+  auditOmnichainSupply(clusterId: string): OmnichainSupplyAudit {
+    const cluster = this.store.omnichainClusters.find((c) => c.id === clusterId);
+    if (!cluster) throw new Error('Omnichain cluster not found.');
+
+    const homeDep = cluster.deployments.find((d) => d.role === 'home');
+    const homeToken = this.store.tokens.find((t) => t.id === cluster.homeTokenId);
+    const homeLockedSupply = homeDep ? homeDep.lockedOnChain : 0;
+    const homeCirculatingSupply = homeDep ? homeDep.circulatingOnChain : 0;
+    const homeTotalSupply = homeToken?.circulatingSupply ?? (homeLockedSupply + homeCirculatingSupply);
+
+    let satelliteTotalMinted = 0;
+    for (const dep of cluster.deployments) {
+      if (dep.role === 'satellite') {
+        satelliteTotalMinted += dep.circulatingOnChain;
+      }
+    }
+
+    const globalCirculatingSupply = homeCirculatingSupply + satelliteTotalMinted;
+    // Strict conservation check: every minted satellite unit must be backed 1:1 by locked Home supply
+    const supplyDrift = Number((satelliteTotalMinted - homeLockedSupply).toFixed(8));
+    const invariantOk =
+      Math.abs(supplyDrift) < 0.000001 &&
+      Math.abs(homeCirculatingSupply + homeLockedSupply - homeTotalSupply) < 0.000001 &&
+      (cluster.canonicalMaxSupply === 0 || globalCirculatingSupply <= cluster.canonicalMaxSupply + 0.000001);
+
+    const denom = globalCirculatingSupply > 0 ? globalCirculatingSupply : 1;
+    const byChain = cluster.deployments.map((dep) => {
+      const tokenRef = this.store.tokens.find((t) => t.id === dep.tokenId);
+      if (tokenRef) dep.dexPoolReady = Boolean(tokenRef.liquidityPool?.initialized);
+      return {
+        chainId: dep.chainId,
+        chainName: dep.chainName,
+        role: dep.role,
+        circulating: dep.circulatingOnChain,
+        locked: dep.lockedOnChain,
+        sharePct: Number(((dep.circulatingOnChain / denom) * 100).toFixed(2)),
+      };
+    });
+
+    return {
+      clusterId: cluster.id,
+      symbol: cluster.symbol,
+      homeChainId: cluster.homeChainId,
+      canonicalMaxSupply: cluster.canonicalMaxSupply,
+      homeTotalSupply,
+      homeLockedSupply,
+      homeCirculatingSupply,
+      satelliteTotalMinted,
+      globalCirculatingSupply,
+      supplyDrift,
+      invariantOk,
+      byChain,
+    };
+  }
+
+  async createOmnichainCluster(input: {
+    homeTokenId: string;
+    framework: OmnichainFramework;
+    maxSingleTransfer?: number;
+    defaultDailyCap?: number;
+    domainId?: number;
+    ccipSelector?: string;
+    messagingEndpoint?: string;
+    deployOnChain?: boolean;
+  }): Promise<{ cluster: OmnichainCluster; audit: OmnichainSupplyAudit }> {
+    const homeToken = this.store.tokens.find((t) => t.id === input.homeTokenId);
+    if (!homeToken) throw new Error('Canonical home token not found.');
+
+    const existing = this.store.omnichainClusters.find((c) => c.homeTokenId === homeToken.id);
+    if (existing) {
+      throw new Error(`${homeToken.symbol} on ${homeToken.chainName} already has an omnichain hub configured.`);
+    }
+
+    const chain = this.getChain(homeToken.chainId);
+    if (!chain) throw new Error('Home chain adapter not found.');
+    if (chain.status === 'paused') throw new Error(`Home chain ${chain.name} is paused.`);
+
+    const framework: OmnichainFramework =
+      input.framework === 'CHAINLINK_CCIP' || input.framework === 'HYBRID_ADAPTER'
+        ? input.framework
+        : 'LAYERZERO_OFT';
+
+    const maxSingleTransfer = Math.max(0, Number(input.maxSingleTransfer || 0));
+    const defaultDailyCap = Math.max(0, Number(input.defaultDailyCap || 0));
+    if (!Number.isFinite(maxSingleTransfer) || !Number.isFinite(defaultDailyCap)) {
+      throw new Error('Transfer caps must be valid non-negative numbers.');
+    }
+
+    const canonicalMaxSupply =
+      homeToken.maxSupply > 0 ? homeToken.maxSupply : homeToken.circulatingSupply;
+    const domainId = resolveChainDomainId(chain, input.domainId);
+    const messagingEndpoint = this.frameworkEndpointForChain(chain, framework, input.messagingEndpoint);
+
+    let lockboxAddress: string;
+    let deployTxHash: string;
+    let deploymentMode: OmnichainDeployment['deploymentMode'] = 'ledger-settlement';
+
+    if (input.deployOnChain && chain.vmType === 'EVM') {
+      const pk = this.getEffectiveRelayerKey(chain.chainId);
+      if (!pk) {
+        throw new Error(
+          `Create and fund a ${chain.shortName} Fee Wallet in Chains & Adapters first to deploy the Home Lockbox on-chain.`
+        );
+      }
+      if (!isSafeWebhookUrl(chain.rpcUrl)) {
+        throw new Error('Blocked unsafe or private RPC URL.');
+      }
+      const capUnits =
+        canonicalMaxSupply > 0
+          ? ethers.parseUnits(String(canonicalMaxSupply), homeToken.decimals)
+          : 0n;
+      const deployed = await deployEvmHomeLockbox({
+        rpcUrl: chain.rpcUrl,
+        privateKey: pk,
+        chainId: chain.chainId,
+        nativeSymbol: chain.nativeSymbol,
+        canonicalTokenAddress: homeToken.contractAddress,
+        canonicalMaxSupplyUnits: capUnits,
+        messagingEndpoint,
+        frameworkCode: this.frameworkCode(framework),
+      });
+      lockboxAddress = deployed.lockboxAddress;
+      deployTxHash = deployed.txHash;
+      deploymentMode = 'on-chain';
+    } else {
+      const factoryHex =
+        chain.vmType === 'TRON'
+          ? tronToEvmHex(chain.factoryAddress) || '0x000000000000000000000000000000000000dEaD'
+          : chain.factoryAddress;
+      lockboxAddress = deterministicCreate2Address(
+        factoryHex,
+        `lockbox:${homeToken.id}:${chain.chainId}`,
+        `ArzRailHomeLockbox:${homeToken.symbol}`,
+        chain.vmType
+      );
+      deployTxHash = deterministicTxHash(`lockbox-init:${homeToken.id}:${chain.chainId}`);
+    }
+
+    const now = new Date().toISOString();
+    const profile = resolveOmnichainProfile(chain);
+    const homeDep: OmnichainDeployment = {
+      chainId: chain.chainId,
+      chainName: chain.name,
+      vmType: chain.vmType,
+      role: 'home',
+      contractStandard: chain.vmType === 'TRON' ? 'TRC-20 Lockbox' : 'ERC-20 Lockbox',
+      tokenId: homeToken.id,
+      tokenAddress: homeToken.contractAddress,
+      lockboxAddress,
+      domainId,
+      ccipSelector: input.ccipSelector?.trim() || profile.ccipSelector || String(chain.chainId),
+      messagingEndpoint,
+      peerBytes32: encodePeerBytes32(lockboxAddress, chain.vmType, tronToEvmHex),
+      dailyCap: defaultDailyCap,
+      dailyUsed: 0,
+      dailyMintUsed: 0,
+      dailyWindowStart: now,
+      peerWiringStatus: {},
+      circulatingOnChain: homeToken.circulatingSupply,
+      lockedOnChain: 0,
+      onChainSupply: null,
+      onChainLocked: null,
+      lastSyncedAt: null,
+      dexPoolReady: Boolean(homeToken.liquidityPool?.initialized),
+      status: 'active',
+      deploymentMode,
+      deployTxHash,
+      wiredAt: now,
+    };
+
+    const cluster: OmnichainCluster = {
+      id: `omni_${homeToken.symbol.toLowerCase().replace(/[^a-z0-9]/g, '')}_${crypto.randomBytes(3).toString('hex')}`,
+      tenantId: homeToken.tenantId,
+      symbol: homeToken.symbol,
+      name: homeToken.name,
+      decimals: homeToken.decimals,
+      framework,
+      homeChainId: chain.chainId,
+      homeTokenId: homeToken.id,
+      canonicalMaxSupply,
+      maxSingleTransfer,
+      defaultDailyCap,
+      deployments: [homeDep],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.store.omnichainClusters.unshift(cluster);
+    this.pushEvent({
+      type: 'TOKEN_DEPLOYED',
+      chainId: chain.chainId,
+      tenantId: homeToken.tenantId,
+      summary: `Configured ${homeToken.symbol} Home Chain Lockbox on ${chain.name} (${framework}) · canonical cap ${canonicalMaxSupply.toLocaleString()}`,
+      txHash: deployTxHash,
+      feeSponsoredUsd: 0,
+      executionMode: deploymentMode,
+    });
+    this.persistStore();
+
+    return { cluster, audit: this.auditOmnichainSupply(cluster.id) };
+  }
+
+  async expandOmnichainToChain(input: {
+    clusterId: string;
+    chainId: number;
+    dailyCap?: number;
+    domainId?: number;
+    ccipSelector?: string;
+    messagingEndpoint?: string;
+    deployOnChain?: boolean;
+  }): Promise<{ cluster: OmnichainCluster; audit: OmnichainSupplyAudit }> {
+    const cluster = this.store.omnichainClusters.find((c) => c.id === input.clusterId);
+    if (!cluster) throw new Error('Omnichain cluster not found.');
+
+    const targetChain = this.getChain(input.chainId);
+    if (!targetChain) throw new Error('Target expansion chain not found.');
+    if (targetChain.status === 'paused') {
+      throw new Error(`Target chain ${targetChain.name} is paused. Activate it in Chains & Adapters first.`);
+    }
+    if (cluster.deployments.some((d) => d.chainId === targetChain.chainId)) {
+      throw new Error(`${cluster.symbol} is already wired to ${targetChain.name}.`);
+    }
+
+    const homeDep = cluster.deployments.find((d) => d.role === 'home');
+    if (!homeDep) throw new Error('Cluster is missing its canonical Home Chain deployment.');
+
+    const dailyCap = Math.max(
+      0,
+      input.dailyCap !== undefined ? Number(input.dailyCap) : cluster.defaultDailyCap
+    );
+    if (!Number.isFinite(dailyCap)) throw new Error('Daily cap must be a valid non-negative number.');
+
+    const domainId = resolveChainDomainId(targetChain, input.domainId);
+    const messagingEndpoint = this.frameworkEndpointForChain(
+      targetChain,
+      cluster.framework,
+      input.messagingEndpoint
+    );
+
+    let satelliteAddress: string;
+    let deployTxHash: string;
+    let deploymentMode: OmnichainDeployment['deploymentMode'] = 'ledger-settlement';
+    let deployerAddress = targetChain.factoryAddress;
+
+    if (input.deployOnChain) {
+      const pk = this.getEffectiveRelayerKey(targetChain.chainId);
+      if (!pk) {
+        throw new Error(
+          `Create and fund a ${targetChain.shortName} Fee Wallet in Chains & Adapters first to deploy on-chain.`
+        );
+      }
+      if (!isSafeWebhookUrl(targetChain.rpcUrl)) {
+        throw new Error('Blocked unsafe or private RPC URL.');
+      }
+
+      if (targetChain.vmType === 'EVM') {
+        const capUnits =
+          cluster.canonicalMaxSupply > 0
+            ? ethers.parseUnits(String(cluster.canonicalMaxSupply), cluster.decimals)
+            : 0n;
+        const deployed = await deployEvmSatelliteOft({
+          rpcUrl: targetChain.rpcUrl,
+          privateKey: pk,
+          chainId: targetChain.chainId,
+          nativeSymbol: targetChain.nativeSymbol,
+          name: cluster.name,
+          symbol: cluster.symbol,
+          decimals: cluster.decimals,
+          homeChainId: cluster.homeChainId,
+          homeDomain: homeDep.domainId,
+          globalMaxSupplyUnits: capUnits,
+          messagingEndpoint,
+          homeLockboxPeerBytes32: homeDep.peerBytes32,
+        });
+        satelliteAddress = deployed.satelliteAddress;
+        deployTxHash = deployed.txHash;
+        deployerAddress = deployed.deployerAddress;
+        deploymentMode = 'on-chain';
+
+        // If Home Lockbox is also live on-chain and has a funded wallet, attempt automatic reverse peer registration
+        const homeChain = this.getChain(cluster.homeChainId);
+        const homePk = homeChain ? this.getEffectiveRelayerKey(homeChain.chainId) : null;
+        if (
+          homeChain &&
+          homeChain.vmType === 'EVM' &&
+          homeDep.deploymentMode === 'on-chain' &&
+          homeDep.lockboxAddress &&
+          homePk &&
+          isSafeWebhookUrl(homeChain.rpcUrl)
+        ) {
+          try {
+            await configureOmnichainPeerOnChain({
+              rpcUrl: homeChain.rpcUrl,
+              privateKey: homePk,
+              chainId: homeChain.chainId,
+              contractAddress: homeDep.lockboxAddress,
+              remoteDomain: domainId,
+              peerBytes32: encodePeerBytes32(satelliteAddress, targetChain.vmType, tronToEvmHex),
+              dailyCapUnits:
+                dailyCap > 0 ? ethers.parseUnits(String(dailyCap), cluster.decimals) : 0n,
+            });
+          } catch {
+            // Peer command still exported in the Wiring Manifest if Home gas is temporarily low
+          }
+        }
+      } else {
+        throw new Error(
+          `On-chain TRON deployment of TronSatelliteOFT uses TronBox / Fee Wallet direct flow. Switch off "Deploy On-Chain" to register the TRON expansion blueprint & wiring manifest first.`
+        );
+      }
+    } else {
+      const factoryHex =
+        targetChain.vmType === 'TRON'
+          ? tronToEvmHex(targetChain.factoryAddress) || '0x000000000000000000000000000000000000dEaD'
+          : targetChain.factoryAddress;
+      satelliteAddress = deterministicCreate2Address(
+        factoryHex,
+        `satellite:${cluster.id}:${targetChain.chainId}`,
+        `${targetChain.vmType === 'TRON' ? 'TronSatelliteOFT' : 'ArzRailSatelliteOFT'}:${cluster.symbol}`,
+        targetChain.vmType
+      );
+      deployTxHash = deterministicTxHash(`satellite-expand:${cluster.id}:${targetChain.chainId}`);
+    }
+
+    // Create linked DeployedToken entry starting strictly at 0 circulating supply
+    const satelliteToken: DeployedToken = {
+      id: `tok_${cluster.symbol.toLowerCase().replace(/[^a-z0-9]/g, '')}_s${targetChain.chainId}_${crypto.randomBytes(2).toString('hex')}`,
+      tenantId: cluster.tenantId,
+      chainId: targetChain.chainId,
+      vmType: targetChain.vmType,
+      tokenStandard: targetChain.vmType === 'TRON' ? 'TRC-20' : 'ERC-20',
+      chainName: targetChain.name,
+      name: cluster.name,
+      symbol: cluster.symbol,
+      decimals: cluster.decimals,
+      initialSupply: 0,
+      maxSupply: cluster.canonicalMaxSupply,
+      circulatingSupply: 0,
+      contractAddress: satelliteAddress,
+      deployerAddress,
+      txHash: deployTxHash,
+      paused: false,
+      mintable: false, // Controlled exclusively by bridge peer lock/burn messages
+      liquidityPool: {
+        initialized: false,
+        dex: targetChain.dexName,
+        poolAddress: null,
+        feeTierBps: 3000,
+        usdcReserve: 0,
+        tokenReserve: 0,
+        priceUsdc: 0,
+      },
+      deploymentMode:
+        deploymentMode === 'on-chain'
+          ? targetChain.role === 'Testnet'
+            ? 'live-testnet'
+            : 'live-mainnet'
+          : 'ledger-settlement',
+      createdAt: new Date().toISOString(),
+    };
+    this.store.tokens.unshift(satelliteToken);
+
+    const now = new Date().toISOString();
+    const satProfile = resolveOmnichainProfile(targetChain);
+    const satPeerStatus: Record<number, 'wired' | 'pending' | 'ledger'> = {};
+    for (const existingDep of cluster.deployments) {
+      if (deploymentMode === 'on-chain' && existingDep.deploymentMode === 'on-chain' && targetChain.vmType === 'EVM' && existingDep.vmType === 'EVM') {
+        satPeerStatus[existingDep.chainId] = existingDep.chainId === homeDep.chainId ? 'wired' : 'pending';
+        if (!existingDep.peerWiringStatus) existingDep.peerWiringStatus = {};
+        existingDep.peerWiringStatus[targetChain.chainId] = 'pending';
+      } else {
+        satPeerStatus[existingDep.chainId] = 'ledger';
+        if (!existingDep.peerWiringStatus) existingDep.peerWiringStatus = {};
+        existingDep.peerWiringStatus[targetChain.chainId] = 'ledger';
+      }
+    }
+    const satDep: OmnichainDeployment = {
+      chainId: targetChain.chainId,
+      chainName: targetChain.name,
+      vmType: targetChain.vmType,
+      role: 'satellite',
+      contractStandard:
+        targetChain.vmType === 'TRON' ? 'TRC-20 OFT Satellite' : 'ERC-20 OFT Satellite',
+      tokenId: satelliteToken.id,
+      tokenAddress: satelliteAddress,
+      lockboxAddress: null,
+      domainId,
+      ccipSelector: input.ccipSelector?.trim() || satProfile.ccipSelector || String(targetChain.chainId),
+      messagingEndpoint,
+      peerBytes32: encodePeerBytes32(satelliteAddress, targetChain.vmType, tronToEvmHex),
+      dailyCap,
+      dailyUsed: 0,
+      dailyMintUsed: 0,
+      dailyWindowStart: now,
+      peerWiringStatus: satPeerStatus,
+      circulatingOnChain: 0,
+      lockedOnChain: 0,
+      onChainSupply: null,
+      onChainLocked: null,
+      lastSyncedAt: null,
+      dexPoolReady: false,
+      status: 'active',
+      deploymentMode,
+      deployTxHash,
+      wiredAt: now,
+    };
+
+    cluster.deployments.push(satDep);
+    cluster.updatedAt = now;
+
+    this.pushEvent({
+      type: 'TOKEN_DEPLOYED',
+      chainId: targetChain.chainId,
+      tenantId: cluster.tenantId,
+      summary: `Expanded ${cluster.symbol} to ${targetChain.name} (${satDep.contractStandard}, 0 initial supply, domain ${domainId})`,
+      txHash: deployTxHash,
+      feeSponsoredUsd: 0,
+      executionMode: deploymentMode,
+    });
+    this.persistStore();
+
+    return { cluster, audit: this.auditOmnichainSupply(cluster.id) };
+  }
+
+  updateOmnichainDeployment(input: {
+    clusterId: string;
+    chainId: number;
+    dailyCap?: number;
+    domainId?: number;
+    ccipSelector?: string;
+    messagingEndpoint?: string;
+    status?: 'active' | 'paused';
+    maxSingleTransfer?: number;
+    defaultDailyCap?: number;
+    framework?: OmnichainFramework;
+  }): { cluster: OmnichainCluster; audit: OmnichainSupplyAudit } {
+    const cluster = this.store.omnichainClusters.find((c) => c.id === input.clusterId);
+    if (!cluster) throw new Error('Omnichain cluster not found.');
+
+    const dep = cluster.deployments.find((d) => d.chainId === input.chainId);
+    if (!dep) throw new Error('Chain deployment not found in this cluster.');
+    const chain = this.getChain(input.chainId);
+
+    if (input.framework) {
+      if (
+        input.framework === 'LAYERZERO_OFT' ||
+        input.framework === 'CHAINLINK_CCIP' ||
+        input.framework === 'HYBRID_ADAPTER'
+      ) {
+        cluster.framework = input.framework;
+      }
+    }
+    if (input.maxSingleTransfer !== undefined) {
+      const v = Math.max(0, Number(input.maxSingleTransfer));
+      if (!Number.isFinite(v)) throw new Error('Invalid max single transfer value.');
+      cluster.maxSingleTransfer = v;
+    }
+    if (input.defaultDailyCap !== undefined) {
+      const v = Math.max(0, Number(input.defaultDailyCap));
+      if (!Number.isFinite(v)) throw new Error('Invalid default daily cap value.');
+      cluster.defaultDailyCap = v;
+    }
+    if (input.dailyCap !== undefined) {
+      const v = Math.max(0, Number(input.dailyCap));
+      if (!Number.isFinite(v)) throw new Error('Invalid chain daily cap value.');
+      dep.dailyCap = v;
+    }
+    if (input.domainId !== undefined) {
+      const dId = Math.floor(Number(input.domainId));
+      if (!Number.isInteger(dId) || dId <= 0) throw new Error('Domain ID must be a positive integer.');
+      dep.domainId = dId;
+    }
+    if (input.ccipSelector !== undefined) {
+      const cleanSel = input.ccipSelector.trim();
+      if (cleanSel && !/^\d{1,20}$/.test(cleanSel)) {
+        throw new Error('CCIP Chain Selector must be digits only (uint64).');
+      }
+      dep.ccipSelector = cleanSel || undefined;
+    }
+    if (input.messagingEndpoint !== undefined && chain) {
+      const clean = input.messagingEndpoint.trim();
+      if (clean) {
+        dep.messagingEndpoint = this.frameworkEndpointForChain(chain, cluster.framework, clean);
+      } else {
+        dep.messagingEndpoint = '';
+      }
+    }
+    if (input.status === 'active' || input.status === 'paused') {
+      dep.status = input.status;
+    }
+
+    cluster.updatedAt = new Date().toISOString();
+    this.pushEvent({
+      type: 'ADMIN_ACTION',
+      chainId: dep.chainId,
+      tenantId: cluster.tenantId,
+      summary: `Updated ${cluster.symbol} omnichain route on ${dep.chainName} (${dep.status}, domain ${dep.domainId})`,
+      txHash: deterministicTxHash(`omni-cfg:${cluster.id}:${dep.chainId}`),
+      feeSponsoredUsd: 0,
+    });
+    this.persistStore();
+
+    return { cluster, audit: this.auditOmnichainSupply(cluster.id) };
+  }
+
+  executeOmnichainTransfer(input: {
+    clusterId: string;
+    srcChainId: number;
+    dstChainId: number;
+    amount: number;
+    recipient: string;
+  }): { transfer: OmnichainTransferRecord; cluster: OmnichainCluster; audit: OmnichainSupplyAudit } {
+    const cluster = this.store.omnichainClusters.find((c) => c.id === input.clusterId);
+    if (!cluster) throw new Error('Omnichain cluster not found.');
+
+    const srcChainId = Number(input.srcChainId);
+    const dstChainId = Number(input.dstChainId);
+    if (srcChainId === dstChainId) {
+      throw new Error('Source and destination chains must be different.');
+    }
+
+    const srcDep = cluster.deployments.find((d) => d.chainId === srcChainId);
+    const dstDep = cluster.deployments.find((d) => d.chainId === dstChainId);
+    if (!srcDep || !dstDep) {
+      throw new Error('Both source and destination chains must be wired in this omnichain cluster.');
+    }
+    if (srcDep.status === 'paused' || dstDep.status === 'paused') {
+      throw new Error('Cannot bridge while either the source or destination route is paused.');
+    }
+
+    const dstChain = this.getChain(dstChainId);
+    if (!dstChain) throw new Error('Destination chain adapter not found.');
+
+    const ensureDailyWindow = (dep: OmnichainDeployment) => {
+      const startMs = dep.dailyWindowStart ? Date.parse(dep.dailyWindowStart) : 0;
+      if (!startMs || Date.now() - startMs >= 86_400_000) {
+        dep.dailyWindowStart = new Date().toISOString();
+        dep.dailyUsed = 0;
+        dep.dailyMintUsed = 0;
+      }
+    };
+    const quantize = (value: number, dec: number): number => {
+      const factorPow = Math.min(8, Math.max(0, dec));
+      const factor = 10 ** factorPow;
+      return Math.round(value * factor) / factor;
+    };
+
+    ensureDailyWindow(srcDep);
+    ensureDailyWindow(dstDep);
+
+    const rawAmount = Number(input.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+      throw new Error('Bridge amount must be greater than 0.');
+    }
+    const precisionPow = Math.min(8, cluster.decimals);
+    const amount = quantize(rawAmount, precisionPow);
+    if (Math.abs(rawAmount - amount) > 1e-10 || amount <= 0) {
+      throw new Error(`Bridge amount exceeds token precision (${precisionPow} decimal places max).`);
+    }
+
+    if (cluster.maxSingleTransfer > 0 && amount > cluster.maxSingleTransfer) {
+      throw new Error(
+        `Amount exceeds max single cross-chain transfer cap of ${cluster.maxSingleTransfer.toLocaleString()} ${cluster.symbol}.`
+      );
+    }
+
+    // Separate Source Outbound Cap vs Destination Inbound Mint Cap (both rolling 24h windows)
+    const srcOutboundCap = srcDep.dailyCap > 0 ? srcDep.dailyCap : cluster.defaultDailyCap;
+    if (srcOutboundCap > 0 && quantize(srcDep.dailyUsed + amount, precisionPow) > srcOutboundCap) {
+      throw new Error(
+        `Transfer exceeds ${srcDep.chainName} 24h outbound cap (${srcOutboundCap.toLocaleString()} ${cluster.symbol}).`
+      );
+    }
+    if (dstDep.role === 'satellite') {
+      const dstMintCap = dstDep.dailyCap > 0 ? dstDep.dailyCap : cluster.defaultDailyCap;
+      const dstMintedSoFar = dstDep.dailyMintUsed || 0;
+      if (dstMintCap > 0 && quantize(dstMintedSoFar + amount, precisionPow) > dstMintCap) {
+        throw new Error(
+          `Transfer exceeds ${dstDep.chainName} 24h satellite mint cap (${dstMintCap.toLocaleString()} ${cluster.symbol}).`
+        );
+      }
+    }
+
+    const recipient = String(input.recipient || '').trim();
+    if (!isValidChainAddress(recipient, dstChain.vmType)) {
+      throw new Error(
+        `Invalid destination recipient address for ${dstChain.name} (${dstChain.vmType === 'TRON' ? 'T...' : '0x...'}).`
+      );
+    }
+    const normalizedRecipient = normalizeChainAddress(recipient, dstChain.vmType);
+
+    if (amount > srcDep.circulatingOnChain) {
+      throw new Error(
+        `Insufficient circulating ${cluster.symbol} on ${srcDep.chainName} (${srcDep.circulatingOnChain.toLocaleString()} available).`
+      );
+    }
+
+    const prevSrcCirc = srcDep.circulatingOnChain;
+    const prevSrcLocked = srcDep.lockedOnChain;
+    const prevDstCirc = dstDep.circulatingOnChain;
+    const prevDstLocked = dstDep.lockedOnChain;
+    const prevDailyUsed = srcDep.dailyUsed;
+    const prevDstMintUsed = dstDep.dailyMintUsed || 0;
+    const srcTokRef = srcDep.role === 'satellite' ? this.store.tokens.find((t) => t.id === srcDep.tokenId) : undefined;
+    const dstTokRef = dstDep.role === 'satellite' ? this.store.tokens.find((t) => t.id === dstDep.tokenId) : undefined;
+    const prevSrcTokSupply = srcTokRef?.circulatingSupply;
+    const prevDstTokSupply = dstTokRef?.circulatingSupply;
+
+    let direction: OmnichainTransferRecord['direction'];
+    if (srcDep.role === 'home' && dstDep.role === 'satellite') {
+      direction = 'lock-and-mint';
+      srcDep.circulatingOnChain = quantize(srcDep.circulatingOnChain - amount, precisionPow);
+      srcDep.lockedOnChain = quantize(srcDep.lockedOnChain + amount, precisionPow);
+      dstDep.circulatingOnChain = quantize(dstDep.circulatingOnChain + amount, precisionPow);
+    } else if (srcDep.role === 'satellite' && dstDep.role === 'home') {
+      direction = 'burn-and-release';
+      if (amount > dstDep.lockedOnChain) {
+        throw new Error('Invariant guard: release amount exceeds Home Lockbox balance.');
+      }
+      srcDep.circulatingOnChain = quantize(srcDep.circulatingOnChain - amount, precisionPow);
+      dstDep.lockedOnChain = quantize(dstDep.lockedOnChain - amount, precisionPow);
+      dstDep.circulatingOnChain = quantize(dstDep.circulatingOnChain + amount, precisionPow);
+    } else {
+      direction = 'burn-and-mint';
+      srcDep.circulatingOnChain = quantize(srcDep.circulatingOnChain - amount, precisionPow);
+      dstDep.circulatingOnChain = quantize(dstDep.circulatingOnChain + amount, precisionPow);
+    }
+
+    if (srcTokRef) srcTokRef.circulatingSupply = srcDep.circulatingOnChain;
+    if (dstTokRef) dstTokRef.circulatingSupply = dstDep.circulatingOnChain;
+
+    srcDep.dailyUsed = quantize(srcDep.dailyUsed + amount, precisionPow);
+    if (dstDep.role === 'satellite') {
+      dstDep.dailyMintUsed = quantize((dstDep.dailyMintUsed || 0) + amount, precisionPow);
+    }
+
+    const messageId = deterministicTxHash(`omni-msg:${cluster.id}:${srcChainId}:${dstChainId}:${amount}`);
+    const txHash = deterministicTxHash(`omni-tx:${cluster.id}:${srcChainId}:${dstChainId}:${amount}`);
+
+    const audit = this.auditOmnichainSupply(cluster.id);
+    if (!audit.invariantOk) {
+      srcDep.circulatingOnChain = prevSrcCirc;
+      srcDep.lockedOnChain = prevSrcLocked;
+      dstDep.circulatingOnChain = prevDstCirc;
+      dstDep.lockedOnChain = prevDstLocked;
+      srcDep.dailyUsed = prevDailyUsed;
+      dstDep.dailyMintUsed = prevDstMintUsed;
+      if (srcTokRef && prevSrcTokSupply !== undefined) srcTokRef.circulatingSupply = prevSrcTokSupply;
+      if (dstTokRef && prevDstTokSupply !== undefined) dstTokRef.circulatingSupply = prevDstTokSupply;
+      throw new Error('Supply conservation invariant check failed; bridge aborted.');
+    }
+
+    const transfer: OmnichainTransferRecord = {
+      id: `brg_${crypto.randomBytes(4).toString('hex')}`,
+      clusterId: cluster.id,
+      symbol: cluster.symbol,
+      framework: cluster.framework,
+      srcChainId,
+      srcChainName: srcDep.chainName,
+      dstChainId,
+      dstChainName: dstDep.chainName,
+      direction,
+      amount,
+      recipient: normalizedRecipient,
+      messageId,
+      txHash,
+      status: 'completed',
+      executionMode:
+        srcDep.deploymentMode === 'on-chain' && dstDep.deploymentMode === 'on-chain'
+          ? 'on-chain'
+          : 'ledger-settlement',
+      globalSupplyAfter: audit.globalCirculatingSupply,
+      canonicalMaxSupply: cluster.canonicalMaxSupply,
+      createdAt: new Date().toISOString(),
+    };
+
+    this.store.omnichainTransfers = [transfer, ...this.store.omnichainTransfers].slice(0, 200);
+    cluster.updatedAt = new Date().toISOString();
+
+    this.pushEvent({
+      type: 'GASLESS_TRANSFER',
+      chainId: dstChainId,
+      tenantId: cluster.tenantId,
+      summary: `Bridged ${amount.toLocaleString()} ${cluster.symbol} (${direction}): ${srcDep.chainName} -> ${dstDep.chainName} (global supply locked at ${audit.globalCirculatingSupply.toLocaleString()})`,
+      txHash,
+      feeSponsoredUsd: 0,
+      executionMode: transfer.executionMode,
+    });
+    this.persistStore();
+
+    return { transfer, cluster, audit };
+  }
+
+  async wireOmnichainPeersOnChain(clusterId: string): Promise<{
+    cluster: OmnichainCluster;
+    results: OmnichainPeerWireResult[];
+    audit: OmnichainSupplyAudit;
+  }> {
+    const cluster = this.store.omnichainClusters.find((c) => c.id === clusterId);
+    if (!cluster) throw new Error('Omnichain cluster not found.');
+
+    const results: OmnichainPeerWireResult[] = [];
+    for (const a of cluster.deployments) {
+      if (!a.peerWiringStatus) a.peerWiringStatus = {};
+      const chainA = this.getChain(a.chainId);
+      const pkA = chainA ? this.getEffectiveRelayerKey(chainA.chainId) : null;
+      const contractAddr = a.role === 'home' ? a.lockboxAddress || a.tokenAddress : a.tokenAddress;
+
+      for (const b of cluster.deployments) {
+        if (a.chainId === b.chainId) continue;
+
+        if (a.deploymentMode !== 'on-chain' || b.deploymentMode !== 'on-chain' || a.vmType !== 'EVM' || b.vmType !== 'EVM') {
+          a.peerWiringStatus[b.chainId] = 'ledger';
+          results.push({
+            srcChainId: a.chainId,
+            srcChainName: a.chainName,
+            dstChainId: b.chainId,
+            dstChainName: b.chainName,
+            status: 'skipped',
+            error: 'One or both routes are in ledger/TVM mode; use exported manifest.',
+          });
+          continue;
+        }
+
+        if (!chainA || !pkA || !isSafeWebhookUrl(chainA.rpcUrl)) {
+          a.peerWiringStatus[b.chainId] = 'pending';
+          results.push({
+            srcChainId: a.chainId,
+            srcChainName: a.chainName,
+            dstChainId: b.chainId,
+            dstChainName: b.chainName,
+            status: 'failed',
+            error: `Fund the ${a.chainName} Fee Wallet in Chains & Adapters to broadcast setPeer.`,
+          });
+          continue;
+        }
+
+        try {
+          const capUnits =
+            b.dailyCap > 0 ? ethers.parseUnits(String(b.dailyCap), cluster.decimals) : 0n;
+          const wired = await configureOmnichainPeerOnChain({
+            rpcUrl: chainA.rpcUrl,
+            privateKey: pkA,
+            chainId: chainA.chainId,
+            contractAddress: contractAddr,
+            remoteDomain: b.domainId,
+            peerBytes32: b.peerBytes32,
+            dailyCapUnits: capUnits,
+          });
+          a.peerWiringStatus[b.chainId] = 'wired';
+          results.push({
+            srcChainId: a.chainId,
+            srcChainName: a.chainName,
+            dstChainId: b.chainId,
+            dstChainName: b.chainName,
+            status: 'wired',
+            txHash: wired.txHash,
+          });
+        } catch (err) {
+          a.peerWiringStatus[b.chainId] = 'pending';
+          results.push({
+            srcChainId: a.chainId,
+            srcChainName: a.chainName,
+            dstChainId: b.chainId,
+            dstChainName: b.chainName,
+            status: 'failed',
+            error: err instanceof Error ? err.message : 'setPeer transaction failed.',
+          });
+        }
+      }
+    }
+
+    cluster.updatedAt = new Date().toISOString();
+    this.persistStore();
+    return { cluster, results, audit: this.auditOmnichainSupply(cluster.id) };
+  }
+
+  async syncOmnichainOnChain(clusterId: string): Promise<{
+    cluster: OmnichainCluster;
+    sync: OmnichainSyncResult;
+    audit: OmnichainSupplyAudit;
+  }> {
+    const cluster = this.store.omnichainClusters.find((c) => c.id === clusterId);
+    if (!cluster) throw new Error('Omnichain cluster not found.');
+
+    const checkedAt = new Date().toISOString();
+    const chainsOut: OmnichainSyncChainResult[] = [];
+    let homeOnChainLocked: number | null = null;
+    let satOnChainSum = 0;
+    let satLiveCount = 0;
+    let satTotalCount = 0;
+
+    for (const dep of cluster.deployments) {
+      if (dep.role === 'satellite') satTotalCount += 1;
+      const ch = this.getChain(dep.chainId);
+      if (!ch || dep.deploymentMode !== 'on-chain' || ch.vmType !== 'EVM' || !isSafeWebhookUrl(ch.rpcUrl)) {
+        chainsOut.push({
+          chainId: dep.chainId,
+          chainName: dep.chainName,
+          role: dep.role,
+          ok: false,
+          onChainSupply: null,
+          onChainLocked: null,
+          error: dep.deploymentMode !== 'on-chain' ? 'Ledger blueprint mode (not deployed on-chain yet)' : 'RPC unavailable',
+        });
+        continue;
+      }
+
+      try {
+        const res = await readEvmOmnichainState({
+          rpcUrl: ch.rpcUrl,
+          chainId: ch.chainId,
+          tokenAddress: dep.tokenAddress,
+          decimals: cluster.decimals,
+          lockboxAddress: dep.role === 'home' ? dep.lockboxAddress : null,
+        });
+        dep.onChainSupply = res.totalSupply;
+        dep.onChainLocked = res.lockedSupply;
+        dep.lastSyncedAt = checkedAt;
+
+        if (dep.role === 'home') {
+          homeOnChainLocked = res.lockedSupply ?? 0;
+        } else {
+          satOnChainSum += res.totalSupply;
+          satLiveCount += 1;
+        }
+
+        chainsOut.push({
+          chainId: dep.chainId,
+          chainName: dep.chainName,
+          role: dep.role,
+          ok: true,
+          onChainSupply: res.totalSupply,
+          onChainLocked: res.lockedSupply,
+        });
+      } catch (err) {
+        chainsOut.push({
+          chainId: dep.chainId,
+          chainName: dep.chainName,
+          role: dep.role,
+          ok: false,
+          onChainSupply: null,
+          onChainLocked: null,
+          error: err instanceof Error ? err.message : 'RPC read failed',
+        });
+      }
+    }
+
+    const canCompare = homeOnChainLocked !== null && satLiveCount === satTotalCount;
+    const onChainDrift = canCompare ? Number((satOnChainSum - homeOnChainLocked!).toFixed(8)) : null;
+    const onChainInvariantOk = onChainDrift !== null ? Math.abs(onChainDrift) < 0.000001 : null;
+
+    this.persistStore();
+    return {
+      cluster,
+      sync: {
+        clusterId: cluster.id,
+        checkedAt,
+        chains: chainsOut,
+        onChainDrift,
+        onChainInvariantOk,
+      },
+      audit: this.auditOmnichainSupply(cluster.id),
+    };
+  }
+
+  buildOmnichainWiringManifest(clusterId: string): {
+    clusterId: string;
+    symbol: string;
+    framework: OmnichainFramework;
+    homeChainId: number;
+    canonicalMaxSupply: number;
+    manifest: Record<string, unknown>;
+    castCommands: string[];
+    layerZeroConfig: string;
+    ccipUpdatesJson: Record<string, unknown>;
+    audit: OmnichainSupplyAudit;
+  } {
+    const cluster = this.store.omnichainClusters.find((c) => c.id === clusterId);
+    if (!cluster) throw new Error('Omnichain cluster not found.');
+    const audit = this.auditOmnichainSupply(clusterId);
+
+    const castCommands: string[] = [];
+    for (const a of cluster.deployments) {
+      const chainA = this.getChain(a.chainId);
+      const contractAddr = a.role === 'home' ? a.lockboxAddress || a.tokenAddress : a.tokenAddress;
+      for (const b of cluster.deployments) {
+        if (a.chainId === b.chainId) continue;
+        const capUnits =
+          b.dailyCap > 0
+            ? ethers.parseUnits(String(b.dailyCap), cluster.decimals).toString()
+            : '0';
+        if (a.vmType === 'EVM') {
+          castCommands.push(
+            `# ${a.chainName} -> ${b.chainName} (domain ${b.domainId})\ncast send ${contractAddr} "setPeer(uint64,bytes32,uint256)" ${b.domainId} ${b.peerBytes32} ${capUnits} --rpc-url ${chainA?.rpcUrl || '<RPC_URL>'} --private-key $ADMIN_KEY`
+          );
+        } else {
+          castCommands.push(
+            `# TRON ${a.chainName} -> ${b.chainName} (domain ${b.domainId})\n# Call setPeer(${b.domainId}, ${b.peerBytes32}, ${capUnits}) on ${contractAddr} via TronBox / TronLink`
+          );
+        }
+      }
+    }
+
+    const lzContracts = cluster.deployments
+      .filter((d) => d.vmType === 'EVM')
+      .map(
+        (d) =>
+          `  { contract: { eid: ${d.domainId}, address: '${d.role === 'home' ? d.lockboxAddress || d.tokenAddress : d.tokenAddress}' /* ${d.chainName} (${d.role}) */ } },`
+      );
+    const lzConns: string[] = [];
+    const evmDeps = cluster.deployments.filter((d) => d.vmType === 'EVM');
+    for (const a of evmDeps) {
+      for (const b of evmDeps) {
+        if (a.chainId === b.chainId) continue;
+        lzConns.push(
+          `  { from: { eid: ${a.domainId} }, to: { eid: ${b.domainId} } }, // ${a.chainName} -> ${b.chainName}`
+        );
+      }
+    }
+    const layerZeroConfig = `// Generated by ArzRail for ${cluster.name} (${cluster.symbol})\n// Paste into layerzero.config.ts for LayerZero V2 OApp/OFT CLI wiring\nexport default {\n  contracts: [\n${lzContracts.join('\n')}\n  ],\n  connections: [\n${lzConns.join('\n')}\n  ],\n};\n`;
+
+    const ccipUpdatesJson = {
+      token: cluster.symbol,
+      framework: 'CHAINLINK_CCIP',
+      homeChainId: cluster.homeChainId,
+      canonicalMaxSupply: cluster.canonicalMaxSupply,
+      pools: cluster.deployments.map((d) => {
+        const prof = this.getChain(d.chainId) ? resolveOmnichainProfile(this.getChain(d.chainId)!) : null;
+        return {
+          chainId: d.chainId,
+          chainName: d.chainName,
+          role: d.role,
+          ccipSelector: d.ccipSelector || prof?.ccipSelector || String(d.chainId),
+          router: d.messagingEndpoint || prof?.ccipRouter || '',
+          localPoolOrLockbox: d.role === 'home' ? d.lockboxAddress || d.tokenAddress : d.tokenAddress,
+          remoteChainsToAdd: cluster.deployments
+            .filter((x) => x.chainId !== d.chainId)
+            .map((x) => ({
+              remoteChainSelector: x.ccipSelector || String(x.domainId),
+              remotePoolAddress: x.peerBytes32,
+              remoteTokenAddress: x.tokenAddress,
+              outboundRateLimit: x.dailyCap,
+            })),
+        };
+      }),
+    };
+
+    const manifest = {
+      schemaVersion: 2,
+      framework: cluster.framework,
+      token: {
+        name: cluster.name,
+        symbol: cluster.symbol,
+        decimals: cluster.decimals,
+        canonicalMaxSupply: cluster.canonicalMaxSupply,
+        homeChainId: cluster.homeChainId,
+      },
+      guardrails: {
+        maxSingleTransfer: cluster.maxSingleTransfer,
+        defaultDailyCap: cluster.defaultDailyCap,
+      },
+      deployments: cluster.deployments.map((d) => ({
+        chainId: d.chainId,
+        chainName: d.chainName,
+        vmType: d.vmType,
+        role: d.role,
+        standard: d.contractStandard,
+        domainId: d.domainId,
+        ccipSelector: d.ccipSelector || String(d.domainId),
+        tokenAddress: d.tokenAddress,
+        lockboxAddress: d.lockboxAddress,
+        messagingEndpoint: d.messagingEndpoint,
+        peerBytes32: d.peerBytes32,
+        dailyCap: d.dailyCap,
+        deploymentMode: d.deploymentMode,
+        peerWiringStatus: d.peerWiringStatus || {},
+      })),
+      generatedAt: new Date().toISOString(),
+    };
+
+    return {
+      clusterId: cluster.id,
+      symbol: cluster.symbol,
+      framework: cluster.framework,
+      homeChainId: cluster.homeChainId,
+      canonicalMaxSupply: cluster.canonicalMaxSupply,
+      manifest,
+      castCommands,
+      layerZeroConfig,
+      ccipUpdatesJson,
+      audit,
+    };
   }
 }
 

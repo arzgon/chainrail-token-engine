@@ -19,6 +19,7 @@ import {
   SlidersHorizontal,
   Wand2,
   BookOpen,
+  GitBranch,
 } from 'lucide-react';
 import { api, setAdminBearerToken, type AdminAuthStatus } from './api';
 import type { PlatformSnapshot } from './types';
@@ -36,6 +37,7 @@ import { ChecklistView } from './components/ChecklistView';
 import { AutomationView } from './components/AutomationView';
 import { SetupWizardModal } from './components/SetupWizardModal';
 import { TokenPlaybookView } from './components/TokenPlaybookView';
+import { MultichainView } from './components/MultichainView';
 import { UserWalletPortal } from './components/UserWalletPortal';
 
 type NavTab =
@@ -43,6 +45,7 @@ type NavTab =
   | 'checklist'
   | 'chains'
   | 'factory'
+  | 'multichain'
   | 'playbook'
   | 'tenants'
   | 'wallet'
@@ -57,6 +60,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'checklist', label: 'Go-Live Checklist', icon: ListChecks },
   { id: 'chains', label: 'Chains & Adapters', icon: Network },
   { id: 'factory', label: 'Token Factory', icon: Coins },
+  { id: 'multichain', label: 'Multichain OFT', icon: GitBranch },
   { id: 'playbook', label: 'Token Playbook', icon: BookOpen },
   { id: 'tenants', label: 'Tenants & Relayer', icon: Building2 },
   { id: 'wallet', label: 'Wallet & Swap', icon: Wallet },
@@ -623,6 +627,14 @@ export default function App() {
                   connectedSigner={connectedSigner}
                   onSnapshot={setSnapshot}
                   onOpenPlaybook={() => setActiveTab('playbook')}
+                  onOpenMultichain={() => setActiveTab('multichain')}
+                />
+              )}
+              {activeTab === 'multichain' && (
+                <MultichainView
+                  snapshot={snapshot}
+                  onSnapshot={setSnapshot}
+                  onOpenTab={(tab) => setActiveTab(tab)}
                 />
               )}
               {activeTab === 'playbook' && (

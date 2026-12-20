@@ -124,14 +124,14 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
       const clientSigner = ethers.Wallet.createRandom();
       setLocalPrivateKeyHint(`${clientSigner.address} (non-custodial key held client-side)`);
 
-      const res = await api.authWallet({
+      const res = await api.adminProvisionWallet({
         tenantId: tenant.id,
         email: loginEmail,
         authMethod,
         chainId: assignedToken?.chainId || tenant.defaultChainId,
         ownerEoa: clientSigner.address,
       });
-      onSnapshot(res.snapshot || (await api.getState()));
+      onSnapshot(res.snapshot);
       setSelectedWalletId(res.wallet.id);
       if (res.portfolio) setPortfolio(res.portfolio);
       setLoginEmail('');
@@ -558,7 +558,7 @@ export function PlayerWalletModal() {
                       {tenant?.name || 'ArzRail Wallet'}
                     </div>
                     <div className="text-xs text-white/80 flex items-center gap-1.5 truncate">
-                      <span>{activeChain?.name || 'Polygon PoS'}</span>
+                      <span>{activeChain?.name || 'Polygon PoS Mainnet'}</span>
                       <span aria-hidden="true">·</span>
                       <span>Non-Custodial</span>
                     </div>

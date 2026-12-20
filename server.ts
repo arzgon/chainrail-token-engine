@@ -18,6 +18,8 @@ const ALLOWED_CONTRACTS = new Set([
   'SponsorRelayerVault.sol',
   'TronTRC20AndSponsor.sol',
   'IChainAdapter.sol',
+  'ArzRailOmnichain.sol',
+  'TronOmnichainVault.sol',
 ]);
 
 // Server-side Admin Bootstrap & Session Store (claimed scrypt hash persists via chainEngine; env ADMIN_PASSCODE overrides)
@@ -125,6 +127,45 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    next();
+  });
+
+  const adminPasscodeFailures = new Map<string, { count: number; resetAt: number }>();
+  const ADMIN_PASSCODE_MAX_FAILURES = 5;
+  const ADMIN_PASSCODE_WINDOW_MS = 15 * 60 * 1000;
+
+  const verifyPasscodeWithLimit = (
+    req: Request,
+    res: Response,
+    candidate: string,
+    errMsg = 'Current admin passcode is incorrect.'
+  ): boolean => {
+    const key = req.ip || 'unknown';
+    const now = Date.now();
+    const record = adminPasscodeFailures.get(key);
+    if (record && record.resetAt > now && record.count >= ADMIN_PASSCODE_MAX_FAILURES) {
+      const waitMin = Math.max(1, Math.ceil((record.resetAt - now) / 60000));
+      res.status(429).json({
+        error: `Too many incorrect passcode attempts. Try again in ${waitMin} minute${waitMin === 1 ? '' : 's'}.`,
+      });
+      return false;
+    }
+    if (!candidate || !verifyAdminPassword(candidate)) {
+      const nextCount = record && record.resetAt > now ? record.count + 1 : 1;
+      adminPasscodeFailures.set(key, {
+        count: nextCount,
+        resetAt: record && record.resetAt > now ? record.resetAt : now + ADMIN_PASSCODE_WINDOW_MS,
+      });
+      res.status(401).json({ error: errMsg });
+      return false;
+    }
+    adminPasscodeFailures.delete(key);
+    return true;
+  };
 
   // Health
   app.get('/api/v1/health', (_req: Request, res: Response) => {
@@ -181,11 +222,11 @@ async function startServer() {
       res.status(400).json({ error: 'No admin passcode configured yet. Claim admin access first.' });
       return;
     }
-    if (!password || !verifyAdminPassword(password)) {
-      res.status(401).json({ error: 'Invalid admin passcode.' });
+    if (!verifyPasscodeWithLimit(req, res, password, 'Invalid admin passcode.')) {
       return;
     }
     const token = issueAdminSessionToken();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       token,
       envConfigured: hasEnvAdminPasscode(),
@@ -277,8 +318,7 @@ async function startServer() {
     }
     const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
-    if (!currentPassword || !verifyAdminPassword(currentPassword)) {
-      res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+    if (!verifyPasscodeWithLimit(req, res, currentPassword)) {
       return;
     }
     if (newPassword.length < 8) {
@@ -288,12 +328,14 @@ async function startServer() {
     chainEngine.setClaimedAdminHash(hashAdminPassword(newPassword));
     activeAdminSessions.clear();
     const token = issueAdminSessionToken();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, token });
   });
 
   app.get('/api/v1/admin/backup', requireAdminAuth, (_req: Request, res: Response) => {
     const backup = chainEngine.getSanitizedBackup();
     const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="arzrail-backup-${stamp}.json"`);
     res.send(JSON.stringify(backup, null, 2));
@@ -313,10 +355,11 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/v1/chains/:chainId', requireAdminAuth, (req: Request, res: Response) => {
+  app.patch('/api/v1/chains/:chainId', requireAdminAuth, async (req: Request, res: Response) => {
     try {
       const chainId = Number(req.params.chainId);
       const adapter = chainEngine.updateChainAdapter(chainId, req.body || {});
+      await chainEngine.pingChainRpc(chainId).catch(() => undefined);
       res.json({ adapter, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update chain adapter.' });
@@ -431,21 +474,62 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/chains/:chainId/fee-wallet/export', requireAdminAuth, (req: Request, res: Response) => {
+  const verifyExportPasscodeWithLimit = (req: Request, res: Response): boolean => {
+    const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
+    return verifyPasscodeWithLimit(req, res, adminPassword);
+  };
+
+  app.post('/api/v1/chains/fee-wallets/export-vault', requireAdminAuth, (req: Request, res: Response) => {
     try {
-      const chainId = Number(req.params.chainId);
-      const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
-      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
-        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      if (!verifyExportPasscodeWithLimit(req, res)) return;
+      const vaultPassword = typeof req.body?.vaultPassword === 'string' ? req.body.vaultPassword : '';
+      if (vaultPassword.length < 8) {
+        res.status(400).json({ error: 'Backup file password must be at least 8 characters.' });
         return;
       }
+      const result = chainEngine.exportAllFeeWalletsVault(vaultPassword);
+      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to export encrypted vault.' });
+    }
+  });
+
+  app.post('/api/v1/chains/:chainId/fee-wallet/export-keystore', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      if (!verifyExportPasscodeWithLimit(req, res)) return;
+      const chainId = Number(req.params.chainId);
+      if (!Number.isInteger(chainId) || chainId <= 0) {
+        res.status(400).json({ error: 'Invalid chain ID.' });
+        return;
+      }
+      const keystorePassword = typeof req.body?.keystorePassword === 'string' ? req.body.keystorePassword : '';
+      if (keystorePassword.length < 8) {
+        res.status(400).json({ error: 'Backup file password must be at least 8 characters.' });
+        return;
+      }
+      const result = await chainEngine.exportChainFeeWalletKeystore(chainId, keystorePassword);
+      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to export encrypted keystore.' });
+    }
+  });
+
+  app.post('/api/v1/chains/:chainId/fee-wallet/export', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Pragma', 'no-cache');
+      if (!verifyExportPasscodeWithLimit(req, res)) return;
+      const chainId = Number(req.params.chainId);
       if (!Number.isInteger(chainId) || chainId <= 0) {
         res.status(400).json({ error: 'Invalid chain ID.' });
         return;
       }
       const exported = chainEngine.exportChainFeeWalletPrivateKey(chainId);
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(exported);
+      res.json({ ...exported, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to export private key.' });
     }
@@ -549,8 +633,10 @@ async function startServer() {
     try {
       const filename = String(req.params.filename || '');
       const content = chainEngine.readBackupFile(filename);
+      const safeName = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '') || 'backup.json';
+      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${path.basename(filename)}"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
       res.send(content);
     } catch (err) {
       res.status(404).json({ error: err instanceof Error ? err.message : 'Backup not found.' });
@@ -569,8 +655,7 @@ async function startServer() {
   app.post('/api/v1/admin/backups/restore', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
-      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
-        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+      if (!verifyPasscodeWithLimit(req, res, adminPassword)) {
         return;
       }
       let payload: unknown = req.body?.backupData;
@@ -664,8 +749,7 @@ async function startServer() {
   app.post('/api/v1/tenants/:tenantId/webhook-secret/reveal', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
-      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
-        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+      if (!verifyPasscodeWithLimit(req, res, adminPassword)) {
         return;
       }
       const result = chainEngine.revealTenantWebhookSecret(String(req.params.tenantId));
@@ -679,8 +763,7 @@ async function startServer() {
   app.post('/api/v1/tenants/:tenantId/webhook-secret/rotate', requireAdminAuth, (req: Request, res: Response) => {
     try {
       const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword.trim() : '';
-      if (!adminPassword || !verifyAdminPassword(adminPassword)) {
-        res.status(401).json({ error: 'Current admin passcode is incorrect.' });
+      if (!verifyPasscodeWithLimit(req, res, adminPassword)) {
         return;
       }
       const result = chainEngine.rotateTenantWebhookSecret(String(req.params.tenantId));
@@ -699,6 +782,7 @@ async function startServer() {
         String(req.body?.label || ''),
         Array.isArray(req.body?.scopes) ? req.body.scopes : []
       );
+      res.setHeader('Cache-Control', 'no-store');
       res.status(201).json({ apiKey: record, rawSecret, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate API key.' });
@@ -804,16 +888,267 @@ async function startServer() {
     }
   });
 
-  // Non-Custodial Wallet Auth (Email OTP via SMTP, Passkey, or Authenticated Partner API Key)
+  // Universal Chain-Agnostic Omnichain Hub & Satellite Routes (LayerZero OFT / Chainlink CCIP / Hybrid)
+  app.get('/api/v1/omnichain/profiles', (_req: Request, res: Response) => {
+    res.json({ profiles: chainEngine.getOmnichainProfiles() });
+  });
+
+  app.post('/api/v1/omnichain/clusters', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { cluster, audit } = await chainEngine.createOmnichainCluster({
+        homeTokenId: String(req.body?.homeTokenId || ''),
+        framework: req.body?.framework,
+        maxSingleTransfer: req.body?.maxSingleTransfer !== undefined ? Number(req.body.maxSingleTransfer) : undefined,
+        defaultDailyCap: req.body?.defaultDailyCap !== undefined ? Number(req.body.defaultDailyCap) : undefined,
+        domainId: req.body?.domainId !== undefined ? Number(req.body.domainId) : undefined,
+        ccipSelector: typeof req.body?.ccipSelector === 'string' ? req.body.ccipSelector : undefined,
+        messagingEndpoint: typeof req.body?.messagingEndpoint === 'string' ? req.body.messagingEndpoint : undefined,
+        deployOnChain: Boolean(req.body?.deployOnChain),
+      });
+      res.status(201).json({ cluster, audit, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to initialize Home Chain Lockbox.' });
+    }
+  });
+
+  app.post('/api/v1/omnichain/clusters/:clusterId/expand', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { cluster, audit } = await chainEngine.expandOmnichainToChain({
+        clusterId: String(req.params.clusterId),
+        chainId: Number(req.body?.chainId || 0),
+        dailyCap: req.body?.dailyCap !== undefined ? Number(req.body.dailyCap) : undefined,
+        domainId: req.body?.domainId !== undefined ? Number(req.body.domainId) : undefined,
+        ccipSelector: typeof req.body?.ccipSelector === 'string' ? req.body.ccipSelector : undefined,
+        messagingEndpoint: typeof req.body?.messagingEndpoint === 'string' ? req.body.messagingEndpoint : undefined,
+        deployOnChain: Boolean(req.body?.deployOnChain),
+      });
+      res.status(201).json({ cluster, audit, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Chain expansion failed.' });
+    }
+  });
+
+  app.patch('/api/v1/omnichain/clusters/:clusterId/chains/:chainId', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const { cluster, audit } = chainEngine.updateOmnichainDeployment({
+        clusterId: String(req.params.clusterId),
+        chainId: Number(req.params.chainId),
+        dailyCap: req.body?.dailyCap !== undefined ? Number(req.body.dailyCap) : undefined,
+        domainId: req.body?.domainId !== undefined ? Number(req.body.domainId) : undefined,
+        ccipSelector: typeof req.body?.ccipSelector === 'string' ? req.body.ccipSelector : undefined,
+        messagingEndpoint: typeof req.body?.messagingEndpoint === 'string' ? req.body.messagingEndpoint : undefined,
+        status: req.body?.status,
+        maxSingleTransfer: req.body?.maxSingleTransfer !== undefined ? Number(req.body.maxSingleTransfer) : undefined,
+        defaultDailyCap: req.body?.defaultDailyCap !== undefined ? Number(req.body.defaultDailyCap) : undefined,
+        framework: req.body?.framework,
+      });
+      res.json({ cluster, audit, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update omnichain route.' });
+    }
+  });
+
+  app.post('/api/v1/omnichain/clusters/:clusterId/bridge', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      const { transfer, cluster, audit } = chainEngine.executeOmnichainTransfer({
+        clusterId: String(req.params.clusterId),
+        srcChainId: Number(req.body?.srcChainId || 0),
+        dstChainId: Number(req.body?.dstChainId || 0),
+        amount: Number(req.body?.amount || 0),
+        recipient: String(req.body?.recipient || ''),
+      });
+      res.status(201).json({ transfer, cluster, audit, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Cross-chain transfer blocked.' });
+    }
+  });
+
+  app.post('/api/v1/omnichain/clusters/:clusterId/wire-peers', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { cluster, results, audit } = await chainEngine.wireOmnichainPeersOnChain(
+        String(req.params.clusterId)
+      );
+      res.json({ cluster, results, audit, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Peer wiring failed.' });
+    }
+  });
+
+  app.post('/api/v1/omnichain/clusters/:clusterId/sync-onchain', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const { cluster, sync, audit } = await chainEngine.syncOmnichainOnChain(
+        String(req.params.clusterId)
+      );
+      res.json({ cluster, sync, audit, snapshot: chainEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'On-chain supply sync failed.' });
+    }
+  });
+
+  app.get('/api/v1/omnichain/clusters/:clusterId/audit', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      res.json(chainEngine.auditOmnichainSupply(String(req.params.clusterId)));
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Omnichain cluster not found.' });
+    }
+  });
+
+  app.get('/api/v1/omnichain/clusters/:clusterId/wiring-manifest', requireAdminAuth, (req: Request, res: Response) => {
+    try {
+      res.json(chainEngine.buildOmnichainWiringManifest(String(req.params.clusterId)));
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Omnichain cluster not found.' });
+    }
+  });
+
+  const otpRequestTracker = new Map<string, { count: number; resetAt: number }>();
+  const resolveWebAuthnContext = (req: Request): { rpId: string; allowedOrigins: string[] } => {
+    const rawHost = String(
+      (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || 'localhost'
+    )
+      .split(',')[0]
+      .trim();
+    const rpId = rawHost.split(':')[0].toLowerCase() || 'localhost';
+    const proto = String(
+      (req.headers['x-forwarded-proto'] as string | undefined) || req.protocol || 'https'
+    )
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const origins = new Set<string>([`${proto}://${rawHost}`, `https://${rawHost}`, `http://${rawHost}`]);
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHeader) {
+      try {
+        const parsed = new URL(originHeader);
+        if (parsed.hostname.toLowerCase() === rpId) {
+          origins.add(parsed.origin);
+        }
+      } catch {
+        // Ignore malformed Origin header
+      }
+    }
+    return { rpId, allowedOrigins: Array.from(origins) };
+  };
+
+  // Non-Custodial Wallet Auth (Email OTP via SMTP, WebAuthn Passkey, EIP-191 Browser Wallet, or Partner API Key)
   app.post('/api/v1/wallet/request-otp', async (req: Request, res: Response) => {
     try {
-      const result = await chainEngine.requestWalletOtp(
-        String(req.body?.tenantId || ''),
-        String(req.body?.email || '')
-      );
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const rateKey = `${req.ip || 'unknown'}:${email}`;
+      const now = Date.now();
+      const entry = otpRequestTracker.get(rateKey);
+      if (entry && entry.resetAt > now && entry.count >= 5) {
+        res.status(429).json({
+          error: 'Too many OTP requests. Please wait a few minutes before trying again.',
+        });
+        return;
+      }
+      const result = await chainEngine.requestWalletOtp(String(req.body?.tenantId || ''), email);
+      otpRequestTracker.set(rateKey, {
+        count: entry && entry.resetAt > now ? entry.count + 1 : 1,
+        resetAt: entry && entry.resetAt > now ? entry.resetAt : now + 15 * 60 * 1000,
+      });
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send verification code.' });
+    }
+  });
+
+  app.post('/api/v1/wallet/challenge', (req: Request, res: Response) => {
+    try {
+      const purposeRaw = String(req.body?.purpose || '');
+      if (purposeRaw !== 'browser-wallet' && purposeRaw !== 'passkey-auth') {
+        res.status(400).json({ error: 'Invalid authentication challenge purpose.' });
+        return;
+      }
+      const { rpId, allowedOrigins } = resolveWebAuthnContext(req);
+      const challenge = chainEngine.createWalletAuthChallenge({
+        tenantId: String(req.body?.tenantId || ''),
+        email: String(req.body?.email || ''),
+        purpose: purposeRaw,
+        rpId,
+        allowedOrigins,
+        ownerEoa: typeof req.body?.ownerEoa === 'string' ? req.body.ownerEoa : undefined,
+        chainId: req.body?.chainId ? Number(req.body.chainId) : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(challenge);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to issue challenge.' });
+    }
+  });
+
+  app.get('/api/v1/wallet/passkeys', (req: Request, res: Response) => {
+    const tenantId = String(req.query.tenantId || '');
+    const email = String(req.query.email || '');
+    if (!hasWalletAccess(req, tenantId, email)) {
+      res.status(401).json({ error: 'Wallet session or admin authorization required.' });
+      return;
+    }
+    res.json({ passkeys: chainEngine.getPasskeysForAccount(tenantId, email) });
+  });
+
+  app.post('/api/v1/wallet/passkey/register-options', (req: Request, res: Response) => {
+    try {
+      const tenantId = String(req.body?.tenantId || '');
+      const email = String(req.body?.email || '');
+      if (!hasWalletAccess(req, tenantId, email)) {
+        res.status(401).json({ error: 'Sign in to your wallet before adding a passkey.' });
+        return;
+      }
+      const { rpId, allowedOrigins } = resolveWebAuthnContext(req);
+      const options = chainEngine.createWalletAuthChallenge({
+        tenantId,
+        email,
+        purpose: 'passkey-register',
+        rpId,
+        allowedOrigins,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(options);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to prepare passkey registration.' });
+    }
+  });
+
+  app.post('/api/v1/wallet/passkey/register', (req: Request, res: Response) => {
+    try {
+      const tenantId = String(req.body?.tenantId || '');
+      const email = String(req.body?.email || '');
+      if (!hasWalletAccess(req, tenantId, email)) {
+        res.status(401).json({ error: 'Sign in to your wallet before adding a passkey.' });
+        return;
+      }
+      const passkey = chainEngine.registerWalletPasskey({
+        tenantId,
+        email,
+        challengeId: String(req.body?.challengeId || ''),
+        credentialId: String(req.body?.credentialId || ''),
+        clientDataJSON: String(req.body?.clientDataJSON || ''),
+        attestationObject: String(req.body?.attestationObject || ''),
+        label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+      });
+      res.status(201).json({
+        passkey,
+        passkeys: chainEngine.getPasskeysForAccount(tenantId, email),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Passkey registration failed.' });
+    }
+  });
+
+  app.delete('/api/v1/wallet/passkeys/:id', (req: Request, res: Response) => {
+    try {
+      const tenantId = String(req.query.tenantId || req.body?.tenantId || '');
+      const email = String(req.query.email || req.body?.email || '');
+      if (!hasWalletAccess(req, tenantId, email)) {
+        res.status(401).json({ error: 'Wallet session or admin authorization required.' });
+        return;
+      }
+      chainEngine.deleteWalletPasskey(tenantId, email, String(req.params.id || ''));
+      res.json({ passkeys: chainEngine.getPasskeysForAccount(tenantId, email) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to remove passkey.' });
     }
   });
 
@@ -821,8 +1156,9 @@ async function startServer() {
     try {
       const authHeader = req.headers.authorization || '';
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const trustedPartnerApiCall =
-        isValidAdminToken(token) || Boolean(token && chainEngine.verifyTenantApiKey(token, 'wallet:auth'));
+      // Only a real server-to-server Partner API Key (wallet:auth scope) may bypass end-user proof.
+      // Browser Admin session tokens must NEVER silently bypass OTP / Passkey / Wallet signature checks.
+      const trustedPartnerApiCall = Boolean(token && chainEngine.verifyTenantApiKey(token, 'wallet:auth'));
 
       const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
       const matched = chainEngine.resolveTenantByHost(hostHeader);
@@ -837,15 +1173,39 @@ async function startServer() {
         email: wallet.email,
         syncOnChain: false,
       });
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         wallet,
         walletToken,
         portfolio,
         portal: chainEngine.getPublicPortalSnapshot(matched?.id || null),
-        ...(isValidAdminToken(token) ? { snapshot: chainEngine.getSnapshot() } : {}),
       });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Wallet authentication failed.' });
+      res.status(401).json({ error: err instanceof Error ? err.message : 'Wallet authentication failed.' });
+    }
+  });
+
+  app.post('/api/v1/admin/wallets/provision', requireAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const wallet = chainEngine.adminProvisionWallet({
+        tenantId: String(req.body?.tenantId || ''),
+        email: String(req.body?.email || ''),
+        authMethod: req.body?.authMethod || 'email',
+        chainId: req.body?.chainId ? Number(req.body.chainId) : undefined,
+        ownerEoa: typeof req.body?.ownerEoa === 'string' ? req.body.ownerEoa : undefined,
+      });
+      const portfolio = await chainEngine.syncUserPortfolio({
+        tenantId: wallet.tenantId,
+        email: wallet.email,
+        syncOnChain: false,
+      });
+      res.status(201).json({
+        wallet,
+        portfolio,
+        snapshot: chainEngine.getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Wallet provisioning failed.' });
     }
   });
 
@@ -920,9 +1280,19 @@ async function startServer() {
 
   app.post('/api/v1/wallet/sync-balance', async (req: Request, res: Response) => {
     try {
+      const walletId = String(req.body?.walletId || '');
+      const targetWallet = chainEngine.getWalletById(walletId);
+      if (!targetWallet) {
+        res.status(404).json({ error: 'Wallet not found.' });
+        return;
+      }
+      if (!hasWalletAccess(req, targetWallet.tenantId, targetWallet.email)) {
+        res.status(401).json({ error: 'Wallet session or admin authorization required.' });
+        return;
+      }
       const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
       const matched = chainEngine.resolveTenantByHost(hostHeader);
-      const result = await chainEngine.syncWalletBalances(String(req.body?.walletId || ''));
+      const result = await chainEngine.syncWalletBalances(walletId);
       const portfolio = await chainEngine.syncUserPortfolio({
         tenantId: result.wallet.tenantId,
         email: result.wallet.email,
@@ -950,6 +1320,16 @@ async function startServer() {
 
   app.post('/api/v1/wallet/gasless-swap', (req: Request, res: Response) => {
     try {
+      const walletId = String(req.body?.walletId || '');
+      const targetWallet = chainEngine.getWalletById(walletId);
+      if (!targetWallet) {
+        res.status(404).json({ error: 'Wallet not found.' });
+        return;
+      }
+      if (!hasWalletAccess(req, targetWallet.tenantId, targetWallet.email)) {
+        res.status(401).json({ error: 'Wallet session or admin authorization required.' });
+        return;
+      }
       const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
       const matched = chainEngine.resolveTenantByHost(hostHeader);
       const result = chainEngine.gaslessSwap(req.body || {});
@@ -969,6 +1349,16 @@ async function startServer() {
 
   app.post('/api/v1/wallet/gasless-transfer', (req: Request, res: Response) => {
     try {
+      const walletId = String(req.body?.walletId || '');
+      const targetWallet = chainEngine.getWalletById(walletId);
+      if (!targetWallet) {
+        res.status(404).json({ error: 'Wallet not found.' });
+        return;
+      }
+      if (!hasWalletAccess(req, targetWallet.tenantId, targetWallet.email)) {
+        res.status(401).json({ error: 'Wallet session or admin authorization required.' });
+        return;
+      }
       const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
       const matched = chainEngine.resolveTenantByHost(hostHeader);
       const result = chainEngine.gaslessTransfer(req.body || {});
@@ -987,7 +1377,7 @@ async function startServer() {
   });
 
   // Modular Escrow & EIP-712 / TIP-712 Settlement Router (Admin or Scoped API Key)
-  app.get('/api/v1/escrows', (_req: Request, res: Response) => {
+  app.get('/api/v1/escrows', requireAdminOrPartnerScope('escrow:settle'), (_req: Request, res: Response) => {
     res.json({ escrows: chainEngine.getSnapshot().escrows });
   });
 

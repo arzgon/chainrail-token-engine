@@ -13,6 +13,7 @@ import {
   RefreshCw,
   DownloadCloud,
   BookOpen,
+  GitBranch,
 } from 'lucide-react';
 import { api } from '../api';
 import type { DeployedToken, PlatformSnapshot } from '../types';
@@ -25,6 +26,7 @@ interface TokenFactoryViewProps {
   connectedSigner: string | null;
   onSnapshot: (s: PlatformSnapshot) => void;
   onOpenPlaybook?: () => void;
+  onOpenMultichain?: () => void;
 }
 
 const inputClass =
@@ -39,6 +41,7 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
   connectedSigner,
   onSnapshot,
   onOpenPlaybook,
+  onOpenMultichain,
 }) => {
   const [tenantId, setTenantId] = useState(snapshot.tenants[0]?.id || '');
   const [chainId, setChainId] = useState(selectedChainId || snapshot.tenants[0]?.defaultChainId || 137);
@@ -731,8 +734,23 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
                           <div className="font-medium text-slate-900">
                             {tok.name} <span className="font-mono text-xs text-slate-500">({tok.symbol})</span>
                           </div>
-                          <div className="text-xs font-mono text-slate-500 mt-0.5">
-                            {shortHex(tok.contractAddress)}
+                          <div className="text-xs font-mono text-slate-500 mt-0.5 flex flex-wrap items-center gap-2">
+                            <span>{shortHex(tok.contractAddress)}</span>
+                            {(() => {
+                              const omniRole = (snapshot.omnichainClusters || [])
+                                .flatMap((c) => c.deployments)
+                                .find((d) => d.tokenId === tok.id)?.role;
+                              if (!omniRole) return null;
+                              return (
+                                <span
+                                  className={`font-sans text-[10px] font-semibold ${
+                                    omniRole === 'home' ? 'text-blue-700' : 'text-indigo-700'
+                                  }`}
+                                >
+                                  {omniRole === 'home' ? 'Home Hub' : 'OFT Satellite'}
+                                </span>
+                              );
+                            })()}
                           </div>
                         </td>
                         <td className="py-3 px-4">
@@ -850,43 +868,69 @@ export const TokenFactoryView: React.FC<TokenFactoryViewProps> = ({
               </div>
             )}
 
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-slate-700">Supply Governance</span>
-                <span className="font-mono tabular-nums text-slate-500">
-                  Circulating: {activeToken.circulatingSupply.toLocaleString()} /{' '}
-                  {activeToken.maxSupply === 0 ? 'Uncapped' : activeToken.maxSupply.toLocaleString()}
-                </span>
-              </div>
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  min="1"
-                  value={mintBurnAmount}
-                  onChange={(e) => setMintBurnAmount(e.target.value)}
-                  className={`${monoInputClass} sm:flex-1`}
-                />
-                <div className="grid grid-cols-2 sm:flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={busy || !activeToken.mintable}
-                    onClick={() => handleTokenAdmin({ type: 'mint', amount: Number(mintBurnAmount) })}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-45 cursor-pointer"
-                  >
-                    <Coins className="w-3.5 h-3.5" /> Mint
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => handleTokenAdmin({ type: 'burn', amount: Number(mintBurnAmount) })}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3.5 py-2 text-xs font-medium text-rose-700 bg-rose-50 rounded-lg hover:bg-rose-100 disabled:opacity-45 cursor-pointer"
-                  >
-                    <Flame className="w-3.5 h-3.5" /> Burn
-                  </button>
+            {(() => {
+              const activeOmniDep = (snapshot.omnichainClusters || [])
+                .flatMap((c) => c.deployments)
+                .find((d) => d.tokenId === activeToken.id);
+              const isSatellite = activeOmniDep?.role === 'satellite';
+              return (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-slate-700">Supply Governance</span>
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-mono tabular-nums text-slate-500">
+                        Circulating: {activeToken.circulatingSupply.toLocaleString()} /{' '}
+                        {activeToken.maxSupply === 0 ? 'Uncapped' : activeToken.maxSupply.toLocaleString()}
+                      </span>
+                      {onOpenMultichain && (
+                        <button
+                          type="button"
+                          onClick={onOpenMultichain}
+                          className="inline-flex items-center gap-1 font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                        >
+                          <GitBranch className="w-3.5 h-3.5" />
+                          {activeOmniDep ? 'Multichain OFT' : 'Go Multichain'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {isSatellite && (
+                    <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-900">
+                      This is a bridged <strong>OFT Satellite</strong>. Direct minting and burning are locked so total supply stays backed 1:1 by the Home Chain—use <strong>Multichain OFT</strong> to move supply.
+                    </div>
+                  )}
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="1"
+                      disabled={isSatellite}
+                      value={mintBurnAmount}
+                      onChange={(e) => setMintBurnAmount(e.target.value)}
+                      className={`${monoInputClass} sm:flex-1 disabled:opacity-50`}
+                    />
+                    <div className="grid grid-cols-2 sm:flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busy || !activeToken.mintable || isSatellite}
+                        onClick={() => handleTokenAdmin({ type: 'mint', amount: Number(mintBurnAmount) })}
+                        className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Coins className="w-3.5 h-3.5" /> Mint
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || isSatellite}
+                        onClick={() => handleTokenAdmin({ type: 'burn', amount: Number(mintBurnAmount) })}
+                        className="min-h-[44px] inline-flex items-center justify-center gap-1 px-3.5 py-2 text-xs font-medium text-rose-700 bg-rose-50 rounded-lg hover:bg-rose-100 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Flame className="w-3.5 h-3.5" /> Burn
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
+              );
+            })()}
 
             <div className="pt-4 border-t border-slate-200 space-y-3">
               <div className="flex items-center justify-between gap-2">

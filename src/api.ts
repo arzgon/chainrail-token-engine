@@ -15,6 +15,12 @@ import type {
   OnChainPoolResult,
   OnChainTankFundResult,
   OnChainTokenActionResult,
+  OmnichainCluster,
+  OmnichainFramework,
+  OmnichainPeerWireResult,
+  OmnichainSupplyAudit,
+  OmnichainSyncResult,
+  OmnichainTransferRecord,
   PlatformSnapshot,
   RpcPingResult,
   SmartWalletAccount,
@@ -40,21 +46,25 @@ export function setWalletSessionToken(token: string | null): void {
   walletSessionToken = token;
 }
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
+async function request<T>(
+  url: string,
+  options?: RequestInit & { omitAdminAuth?: boolean }
+): Promise<T> {
+  const { omitAdminAuth, ...fetchOpts } = options || {};
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (adminBearerToken) {
+  if (adminBearerToken && !omitAdminAuth) {
     headers.Authorization = `Bearer ${adminBearerToken}`;
   }
   if (walletSessionToken) {
     headers['X-Wallet-Token'] = walletSessionToken;
   }
   const res = await fetch(url, {
-    ...options,
+    ...fetchOpts,
     headers: {
       ...headers,
-      ...(options?.headers as Record<string, string> | undefined),
+      ...(fetchOpts?.headers as Record<string, string> | undefined),
     },
   });
   const data = await res.json();
@@ -258,13 +268,49 @@ export const api = {
     ),
 
   exportChainFeeWalletPrivateKey: (chainId: number, adminPassword: string) =>
-    request<{ address: string; privateKey: string; vmType: VMType }>(
-      `/api/v1/chains/${chainId}/fee-wallet/export`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ adminPassword }),
-      }
-    ),
+    request<{
+      chainId: number;
+      chainName: string;
+      address: string;
+      privateKey: string;
+      privateKeyPrefixed: string;
+      privateKeyRawHex: string;
+      importFormatNote: string;
+      vmType: VMType;
+      snapshot?: PlatformSnapshot;
+    }>(`/api/v1/chains/${chainId}/fee-wallet/export`, {
+      method: 'POST',
+      body: JSON.stringify({ adminPassword }),
+    }),
+
+  exportChainFeeWalletKeystore: (
+    chainId: number,
+    adminPassword: string,
+    keystorePassword: string
+  ) =>
+    request<{
+      filename: string;
+      chainId: number;
+      chainName: string;
+      address: string;
+      vmType: VMType;
+      keystore: string;
+      snapshot?: PlatformSnapshot;
+    }>(`/api/v1/chains/${chainId}/fee-wallet/export-keystore`, {
+      method: 'POST',
+      body: JSON.stringify({ adminPassword, keystorePassword }),
+    }),
+
+  exportAllFeeWalletsVault: (adminPassword: string, vaultPassword: string) =>
+    request<{
+      filename: string;
+      walletCount: number;
+      vault: Record<string, unknown>;
+      snapshot?: PlatformSnapshot;
+    }>('/api/v1/chains/fee-wallets/export-vault', {
+      method: 'POST',
+      body: JSON.stringify({ adminPassword, vaultPassword }),
+    }),
 
   generateEscrowSigner: () =>
     request<{ address: string; source: 'admin-generated' | 'admin-imported'; snapshot: PlatformSnapshot }>(
@@ -543,8 +589,95 @@ export const api = {
   requestWalletOtp: (payload: { tenantId: string; email: string }) =>
     request<{ sent: boolean; expiresInMinutes: number }>('/api/v1/wallet/request-otp', {
       method: 'POST',
+      omitAdminAuth: true,
       body: JSON.stringify(payload),
     }),
+
+  requestWalletChallenge: (payload: {
+    tenantId: string;
+    email: string;
+    purpose: 'browser-wallet' | 'passkey-auth';
+    ownerEoa?: string;
+    chainId?: number;
+  }) =>
+    request<{
+      challengeId: string;
+      challenge: string;
+      expiresInSeconds: number;
+      rpId?: string;
+      message?: string;
+      allowCredentials?: Array<{ id: string; type: 'public-key' }>;
+    }>('/api/v1/wallet/challenge', {
+      method: 'POST',
+      omitAdminAuth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  getWalletPasskeys: (tenantId: string, email: string) =>
+    request<{
+      passkeys: Array<{
+        id: string;
+        label: string;
+        algorithm: 'ES256' | 'RS256' | 'EdDSA';
+        createdAt: string;
+        lastUsedAt: string | null;
+      }>;
+    }>(
+      `/api/v1/wallet/passkeys?tenantId=${encodeURIComponent(tenantId)}&email=${encodeURIComponent(email)}`,
+      { omitAdminAuth: true }
+    ),
+
+  requestPasskeyRegisterOptions: (payload: { tenantId: string; email: string }) =>
+    request<{
+      challengeId: string;
+      challenge: string;
+      expiresInSeconds: number;
+      rpId: string;
+      excludeCredentials?: Array<{ id: string; type: 'public-key' }>;
+      user: { id: string; name: string; displayName: string };
+    }>('/api/v1/wallet/passkey/register-options', {
+      method: 'POST',
+      omitAdminAuth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  registerWalletPasskey: (payload: {
+    tenantId: string;
+    email: string;
+    challengeId: string;
+    credentialId: string;
+    clientDataJSON: string;
+    attestationObject: string;
+    label?: string;
+  }) =>
+    request<{
+      passkey: { id: string; label: string; algorithm: 'ES256' | 'RS256' | 'EdDSA'; createdAt: string };
+      passkeys: Array<{
+        id: string;
+        label: string;
+        algorithm: 'ES256' | 'RS256' | 'EdDSA';
+        createdAt: string;
+        lastUsedAt: string | null;
+      }>;
+    }>('/api/v1/wallet/passkey/register', {
+      method: 'POST',
+      omitAdminAuth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  deleteWalletPasskey: (tenantId: string, email: string, passkeyId: string) =>
+    request<{
+      passkeys: Array<{
+        id: string;
+        label: string;
+        algorithm: 'ES256' | 'RS256' | 'EdDSA';
+        createdAt: string;
+        lastUsedAt: string | null;
+      }>;
+    }>(
+      `/api/v1/wallet/passkeys/${encodeURIComponent(passkeyId)}?tenantId=${encodeURIComponent(tenantId)}&email=${encodeURIComponent(email)}`,
+      { method: 'DELETE', omitAdminAuth: true }
+    ),
 
   refreshMarketPrices: () =>
     request<{
@@ -560,6 +693,14 @@ export const api = {
     email: string;
     authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
     otpCode?: string;
+    challengeId?: string;
+    signature?: string;
+    passkeyResponse?: {
+      credentialId: string;
+      clientDataJSON: string;
+      authenticatorData: string;
+      signature: string;
+    };
     chainId?: number;
     ownerEoa?: string;
   }) =>
@@ -570,6 +711,23 @@ export const api = {
       portal: PublicPortalSnapshot;
       snapshot?: PlatformSnapshot;
     }>('/api/v1/wallet/auth', {
+      method: 'POST',
+      omitAdminAuth: true,
+      body: JSON.stringify(payload),
+    }),
+
+  adminProvisionWallet: (payload: {
+    tenantId: string;
+    email: string;
+    authMethod: 'email' | 'passkey' | 'browser-wallet' | 'google';
+    chainId?: number;
+    ownerEoa?: string;
+  }) =>
+    request<{
+      wallet: SmartWalletAccount;
+      portfolio: UserPortfolioSummary;
+      snapshot: PlatformSnapshot;
+    }>('/api/v1/admin/wallets/provision', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -674,4 +832,116 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  createOmnichainCluster: (payload: {
+    homeTokenId: string;
+    framework: OmnichainFramework;
+    maxSingleTransfer?: number;
+    defaultDailyCap?: number;
+    domainId?: number;
+    ccipSelector?: string;
+    messagingEndpoint?: string;
+    deployOnChain?: boolean;
+  }) =>
+    request<{ cluster: OmnichainCluster; audit: OmnichainSupplyAudit; snapshot: PlatformSnapshot }>(
+      '/api/v1/omnichain/clusters',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  expandOmnichainToChain: (
+    clusterId: string,
+    payload: {
+      chainId: number;
+      dailyCap?: number;
+      domainId?: number;
+      ccipSelector?: string;
+      messagingEndpoint?: string;
+      deployOnChain?: boolean;
+    }
+  ) =>
+    request<{ cluster: OmnichainCluster; audit: OmnichainSupplyAudit; snapshot: PlatformSnapshot }>(
+      `/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/expand`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  updateOmnichainDeployment: (
+    clusterId: string,
+    chainId: number,
+    payload: {
+      dailyCap?: number;
+      domainId?: number;
+      ccipSelector?: string;
+      messagingEndpoint?: string;
+      status?: 'active' | 'paused';
+      maxSingleTransfer?: number;
+      defaultDailyCap?: number;
+      framework?: OmnichainFramework;
+    }
+  ) =>
+    request<{ cluster: OmnichainCluster; audit: OmnichainSupplyAudit; snapshot: PlatformSnapshot }>(
+      `/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/chains/${chainId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  executeOmnichainTransfer: (
+    clusterId: string,
+    payload: {
+      srcChainId: number;
+      dstChainId: number;
+      amount: number;
+      recipient: string;
+    }
+  ) =>
+    request<{
+      transfer: OmnichainTransferRecord;
+      cluster: OmnichainCluster;
+      audit: OmnichainSupplyAudit;
+      snapshot: PlatformSnapshot;
+    }>(`/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/bridge`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  wireOmnichainPeers: (clusterId: string) =>
+    request<{
+      cluster: OmnichainCluster;
+      results: OmnichainPeerWireResult[];
+      audit: OmnichainSupplyAudit;
+      snapshot: PlatformSnapshot;
+    }>(`/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/wire-peers`, {
+      method: 'POST',
+    }),
+
+  syncOmnichainOnChain: (clusterId: string) =>
+    request<{
+      cluster: OmnichainCluster;
+      sync: OmnichainSyncResult;
+      audit: OmnichainSupplyAudit;
+      snapshot: PlatformSnapshot;
+    }>(`/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/sync-onchain`, {
+      method: 'POST',
+    }),
+
+  getOmnichainWiringManifest: (clusterId: string) =>
+    request<{
+      clusterId: string;
+      symbol: string;
+      framework: OmnichainFramework;
+      homeChainId: number;
+      canonicalMaxSupply: number;
+      manifest: Record<string, unknown>;
+      castCommands: string[];
+      layerZeroConfig: string;
+      ccipUpdatesJson: Record<string, unknown>;
+      audit: OmnichainSupplyAudit;
+    }>(`/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/wiring-manifest`),
 };

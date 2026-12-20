@@ -18,6 +18,7 @@ import {
   ExternalLink,
   Plus,
   Search,
+  Trash2,
 } from 'lucide-react';
 import { api, setWalletSessionToken, type PublicPortalSnapshot } from '../api';
 import type { PortfolioAssetItem, SmartWalletAccount, UserPortfolioSummary } from '../types';
@@ -56,6 +57,22 @@ function formatUnitPrice(val: number): string {
   })}`;
 }
 
+function bufToBase64Url(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBuf(b64u: string): ArrayBuffer {
+  const clean = b64u.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = clean + '='.repeat((4 - (clean.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
 export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenantId }) => {
   const [portal, setPortal] = useState<PublicPortalSnapshot | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
@@ -89,6 +106,28 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const [passkeys, setPasskeys] = useState<
+    Array<{
+      id: string;
+      label: string;
+      algorithm: 'ES256' | 'RS256' | 'EdDSA';
+      createdAt: string;
+      lastUsedAt: string | null;
+    }>
+  >([]);
+  const [passkeyLabel, setPasskeyLabel] = useState('');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+
+  useEffect(() => {
+    if (!activeWallet) {
+      setPasskeys([]);
+      return;
+    }
+    api
+      .getWalletPasskeys(activeWallet.tenantId, activeWallet.email)
+      .then((res) => setPasskeys(res.passkeys))
+      .catch(() => setPasskeys([]));
+  }, [activeWallet?.tenantId, activeWallet?.email]);
 
   useEffect(() => {
     api
@@ -182,18 +221,77 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     setError(null);
     setNotice(null);
     try {
-      let ownerAddress: string;
+      let ownerAddress: string | undefined;
       let secretKey: string | null = null;
+      let challengeId: string | undefined;
+      let signature: string | undefined;
+      let passkeyResponse:
+        | {
+            credentialId: string;
+            clientDataJSON: string;
+            authenticatorData: string;
+            signature: string;
+          }
+        | undefined;
+
+      const targetChainId = activeToken?.chainId || tenant.defaultChainId;
 
       if (authMethod === 'browser-wallet') {
         const eth = (window as unknown as { ethereum?: ethers.Eip1193Provider }).ethereum;
         if (!eth) {
-          throw new Error('No browser EVM wallet detected. Choose Email OTP or Passkey instead.');
+          throw new Error('No browser EVM wallet detected. Install MetaMask/Rabby or choose Email OTP.');
         }
         const provider = new ethers.BrowserProvider(eth);
         const signer = await provider.getSigner();
         ownerAddress = await signer.getAddress();
+        const ch = await api.requestWalletChallenge({
+          tenantId: tenant.id,
+          email,
+          purpose: 'browser-wallet',
+          ownerEoa: ownerAddress,
+          chainId: targetChainId,
+        });
+        if (!ch.message) throw new Error('Could not generate wallet sign-in message.');
+        challengeId = ch.challengeId;
+        signature = await signer.signMessage(ch.message);
+      } else if (authMethod === 'passkey') {
+        if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+          throw new Error('This browser does not support WebAuthn passkeys.');
+        }
+        const ch = await api.requestWalletChallenge({
+          tenantId: tenant.id,
+          email,
+          purpose: 'passkey-auth',
+          chainId: targetChainId,
+        });
+        challengeId = ch.challengeId;
+        const credential = (await navigator.credentials.get({
+          publicKey: {
+            challenge: base64UrlToBuf(ch.challenge),
+            rpId: ch.rpId,
+            allowCredentials: (ch.allowCredentials || []).map((c) => ({
+              id: base64UrlToBuf(c.id),
+              type: 'public-key' as const,
+            })),
+            userVerification: 'preferred',
+            timeout: 60_000,
+          },
+        })) as PublicKeyCredential | null;
+        if (!credential) {
+          throw new Error('Passkey verification was cancelled.');
+        }
+        const assertion = credential.response as AuthenticatorAssertionResponse;
+        passkeyResponse = {
+          credentialId: bufToBase64Url(credential.rawId),
+          clientDataJSON: bufToBase64Url(assertion.clientDataJSON),
+          authenticatorData: bufToBase64Url(assertion.authenticatorData),
+          signature: bufToBase64Url(assertion.signature),
+        };
       } else {
+        const cleanOtp = otpCode.trim();
+        if (!/^\d{6}$/.test(cleanOtp)) {
+          throw new Error('Enter the exact 6-digit numeric verification code from your email.');
+        }
         const clientWallet = ethers.Wallet.createRandom();
         ownerAddress = clientWallet.address;
         secretKey = clientWallet.privateKey;
@@ -203,8 +301,11 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
         tenantId: tenant.id,
         email,
         authMethod,
-        otpCode: authMethod === 'email' ? otpCode : undefined,
-        chainId: activeToken?.chainId || tenant.defaultChainId,
+        otpCode: authMethod === 'email' ? otpCode.trim() : undefined,
+        challengeId,
+        signature,
+        passkeyResponse,
+        chainId: targetChainId,
         ownerEoa: ownerAddress,
       });
 
@@ -241,6 +342,87 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleAddPasskey = async () => {
+    if (!activeWallet) return;
+    if (!window.PublicKeyCredential || !navigator.credentials?.create) {
+      setError('This browser does not support registering WebAuthn passkeys.');
+      return;
+    }
+    setPasskeyBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const opts = await api.requestPasskeyRegisterOptions({
+        tenantId: activeWallet.tenantId,
+        email: activeWallet.email,
+      });
+      const credential = (await navigator.credentials.create({
+        publicKey: {
+          challenge: base64UrlToBuf(opts.challenge),
+          rp: { name: tenant?.name || 'ArzRail Wallet', id: opts.rpId },
+          user: {
+            id: base64UrlToBuf(opts.user.id),
+            name: opts.user.name,
+            displayName: opts.user.displayName,
+          },
+          pubKeyCredParams: [
+            { type: 'public-key', alg: -7 },
+            { type: 'public-key', alg: -257 },
+            { type: 'public-key', alg: -8 },
+          ],
+          excludeCredentials: (opts.excludeCredentials || []).map((c) => ({
+            id: base64UrlToBuf(c.id),
+            type: 'public-key' as const,
+          })),
+          authenticatorSelection: {
+            residentKey: 'preferred',
+            userVerification: 'preferred',
+          },
+          attestation: 'none',
+          timeout: 60_000,
+        },
+      })) as PublicKeyCredential | null;
+      if (!credential) throw new Error('Passkey setup cancelled.');
+      const attResp = credential.response as AuthenticatorAttestationResponse;
+      const res = await api.registerWalletPasskey({
+        tenantId: activeWallet.tenantId,
+        email: activeWallet.email,
+        challengeId: opts.challengeId,
+        credentialId: bufToBase64Url(credential.rawId),
+        clientDataJSON: bufToBase64Url(attResp.clientDataJSON),
+        attestationObject: bufToBase64Url(attResp.attestationObject),
+        label: passkeyLabel.trim() || undefined,
+      });
+      setPasskeys(res.passkeys);
+      setPasskeyLabel('');
+      setNotice(`Passkey "${res.passkey.label}" registered. You can now use it to sign in.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register passkey.');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleRemovePasskey = async (passkeyId: string) => {
+    if (!activeWallet) return;
+    setPasskeyBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.deleteWalletPasskey(
+        activeWallet.tenantId,
+        activeWallet.email,
+        passkeyId
+      );
+      setPasskeys(res.passkeys);
+      setNotice('Passkey removed from this account.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove passkey.');
+    } finally {
+      setPasskeyBusy(false);
     }
   };
 
@@ -601,7 +783,19 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
                 {authMethod === 'email' && !portal.mailEnabled && (
                   <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                    SMTP mail delivery is not configured yet. Configure your Docker Mailserver in admin settings or sign in with Passkey / Browser Wallet.
+                    SMTP mail delivery is not configured yet. Configure your Docker Mailserver in admin settings, or sign in with a verified Browser Wallet signature.
+                  </div>
+                )}
+
+                {authMethod === 'passkey' && (
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                    Uses your device&apos;s cryptographic passkey (Touch ID, Face ID, Windows Hello, or YubiKey). First time? Sign in with Email OTP or Browser Wallet, then add a passkey under <strong>Security</strong>.
+                  </div>
+                )}
+
+                {authMethod === 'browser-wallet' && (
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                    Prompts your MetaMask or Rabby wallet to sign a one-time verification message (no gas fee, proves ownership before unlocking).
                   </div>
                 )}
 
@@ -1366,35 +1560,91 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
             )}
 
             {tab === 'security' && (
-              <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 max-w-lg space-y-4">
-                <h2 className="text-base font-semibold text-slate-900">Non-Custodial Key Backup</h2>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Your private key is generated and held strictly in your browser. Back up your
-                  signing key to retain direct control across all activated networks.
-                </p>
-                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
-                  <div className="flex flex-col sm:flex-row sm:justify-between gap-1">
-                    <span className="text-slate-500">Owner Address</span>
-                    <span className="font-mono text-slate-900 break-all">{activeWallet.ownerEoa}</span>
+              <div className="space-y-4 max-w-lg">
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-base font-semibold text-slate-900">Passkeys (Biometric / Hardware)</h2>
+                    <span className="text-xs font-mono text-slate-500">{passkeys.length} active</span>
                   </div>
-                  {clientSecretKey && (
-                    <div className="pt-2 border-t border-slate-200">
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-slate-500">Browser-Held Private Key</span>
-                        <button
-                          type="button"
-                          onClick={() => setShowKey((v) => !v)}
-                          className="inline-flex items-center gap-1 min-h-[36px] text-blue-600 cursor-pointer"
-                        >
-                          {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          {showKey ? 'Hide' : 'Reveal'}
-                        </button>
-                      </div>
-                      <div className="font-mono text-[11px] break-all text-slate-800">
-                        {showKey ? clientSecretKey : '••••••••••••••••••••••••••••••••••••••••••••'}
-                      </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Add a cryptographic WebAuthn passkey on this device so future sign-ins use Touch ID,
+                    Face ID, Windows Hello, or a hardware security key.
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={passkeyLabel}
+                      onChange={(e) => setPasskeyLabel(e.target.value)}
+                      maxLength={60}
+                      placeholder="Label (e.g. MacBook Touch ID)"
+                      className={INPUT_CLASS}
+                    />
+                    <button
+                      type="button"
+                      disabled={passkeyBusy}
+                      onClick={handleAddPasskey}
+                      className="min-h-[44px] px-4 py-2 text-xs font-semibold text-white rounded-lg cursor-pointer shrink-0 disabled:opacity-60"
+                      style={{ backgroundColor: tenant.primaryColor }}
+                    >
+                      {passkeyBusy ? 'Saving...' : 'Add Passkey'}
+                    </button>
+                  </div>
+                  {passkeys.length > 0 && (
+                    <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg">
+                      {passkeys.map((pk) => (
+                        <div key={pk.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                          <div className="min-w-0">
+                            <div className="font-medium text-slate-900 truncate">{pk.label}</div>
+                            <div className="text-[11px] text-slate-500 font-mono">
+                              {pk.algorithm} · Added {new Date(pk.createdAt).toLocaleDateString()}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={passkeyBusy}
+                            onClick={() => handleRemovePasskey(pk.id)}
+                            aria-label={`Remove passkey ${pk.label}`}
+                            className="min-h-[36px] inline-flex items-center gap-1 px-2.5 text-rose-700 hover:bg-rose-50 rounded-md cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Remove
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   )}
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+                  <h2 className="text-base font-semibold text-slate-900">Non-Custodial Key Backup</h2>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Your private key is generated and held strictly in your browser. Back up your
+                    signing key to retain direct control across all activated networks.
+                  </p>
+                  <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                    <div className="flex flex-col sm:flex-row sm:justify-between gap-1">
+                      <span className="text-slate-500">Owner Address</span>
+                      <span className="font-mono text-slate-900 break-all">{activeWallet.ownerEoa}</span>
+                    </div>
+                    {clientSecretKey && (
+                      <div className="pt-2 border-t border-slate-200">
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-slate-500">Browser-Held Private Key</span>
+                          <button
+                            type="button"
+                            onClick={() => setShowKey((v) => !v)}
+                            className="inline-flex items-center gap-1 min-h-[36px] text-blue-600 cursor-pointer"
+                          >
+                            {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            {showKey ? 'Hide' : 'Reveal'}
+                          </button>
+                        </div>
+                        <div className="font-mono text-[11px] break-all text-slate-800">
+                          {showKey ? clientSecretKey : '••••••••••••••••••••••••••••••••••••••••••••'}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             )}

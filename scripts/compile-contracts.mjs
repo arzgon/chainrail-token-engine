@@ -11,6 +11,7 @@ const TARGET_FILES = [
   'MultiTokenFactory.sol',
   'EscrowSettlementRouter.sol',
   'SponsorRelayerVault.sol',
+  'ArzRailOmnichain.sol',
 ];
 
 const sources = {};
@@ -73,6 +74,8 @@ const wanted = [
   ['MultiTokenFactory.sol', 'MultiTokenFactory'],
   ['EscrowSettlementRouter.sol', 'EscrowSettlementRouter'],
   ['SponsorRelayerVault.sol', 'SponsorRelayerVault'],
+  ['ArzRailOmnichain.sol', 'ArzRailHomeLockbox'],
+  ['ArzRailOmnichain.sol', 'ArzRailSatelliteOFT'],
 ];
 
 for (const [file, name] of wanted) {
@@ -86,7 +89,7 @@ for (const [file, name] of wanted) {
   };
 }
 
-const TRON_FILES = ['TronTRC20AndSponsor.sol'];
+const TRON_FILES = ['TronTRC20AndSponsor.sol', 'TronOmnichainVault.sol'];
 
 const tronSources = {};
 for (const file of TRON_FILES) {
@@ -124,6 +127,7 @@ if (tronOutput.errors) {
 const tronWanted = [
   ['TronTRC20AndSponsor.sol', 'ChainRailTRC20'],
   ['TronTRC20AndSponsor.sol', 'TronTokenFactory'],
+  ['TronOmnichainVault.sol', 'TronSatelliteOFT'],
 ];
 
 for (const [file, name] of tronWanted) {

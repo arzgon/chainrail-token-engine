@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Plus,
   Copy,
@@ -18,6 +18,7 @@ import {
   EyeOff,
   ShieldCheck,
   Rocket,
+  Download,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -123,13 +124,72 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [apiKeyBusyId, setApiKeyBusyId] = useState<number | null>(null);
   const [exportOpenId, setExportOpenId] = useState<number | null>(null);
+  const [exportMode, setExportMode] = useState<'keystore' | 'raw'>('keystore');
   const [exportPassword, setExportPassword] = useState('');
+  const [exportFilePassword, setExportFilePassword] = useState('');
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
-  const [revealedKeys, setRevealedKeys] = useState<Record<number, string>>({});
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [revealedKeys, setRevealedKeys] = useState<
+    Record<
+      number,
+      {
+        privateKey: string;
+        privateKeyPrefixed: string;
+        privateKeyRawHex: string;
+        importFormatNote: string;
+        expiresAt: number;
+      }
+    >
+  >({});
+  const [showPrefixedFor, setShowPrefixedFor] = useState<Record<number, boolean>>({});
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultAdminPass, setVaultAdminPass] = useState('');
+  const [vaultFilePass, setVaultFilePass] = useState('');
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<number | null>(null);
   const [deployingChainId, setDeployingChainId] = useState<number | null>(null);
   const [deployResults, setDeployResults] = useState<Record<number, DeployContractsResult>>({});
+
+  const storedFeeWalletCount = snapshot.chains.filter((c) => {
+    const w = snapshot.chainWallets?.[c.chainId];
+    return Boolean(w?.hasPrivateKey && (w.source === 'admin-generated' || w.source === 'admin-imported'));
+  }).length;
+
+  useEffect(() => {
+    const activeIds = Object.keys(revealedKeys);
+    if (activeIds.length === 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      setRevealedKeys((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [idStr, entry] of Object.entries(prev)) {
+          if (entry.expiresAt <= now) {
+            delete next[Number(idStr)];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [revealedKeys]);
+
+  const triggerJsonDownload = (filename: string, content: string) => {
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const handleCopy = (key: string, val: string) => {
     navigator.clipboard.writeText(val);
@@ -262,9 +322,22 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
     e.preventDefault();
     setExportBusy(true);
     setExportError(null);
+    setExportNotice(null);
     try {
       const res = await api.exportChainFeeWalletPrivateKey(chain.chainId, exportPassword);
-      setRevealedKeys((prev) => ({ ...prev, [chain.chainId]: res.privateKey }));
+      if (res.snapshot) onSnapshot(res.snapshot);
+      const now = Date.now();
+      setNowTick(now);
+      setRevealedKeys((prev) => ({
+        ...prev,
+        [chain.chainId]: {
+          privateKey: res.privateKey,
+          privateKeyPrefixed: res.privateKeyPrefixed,
+          privateKeyRawHex: res.privateKeyRawHex,
+          importFormatNote: res.importFormatNote,
+          expiresAt: now + 60_000,
+        },
+      }));
       setExportPassword('');
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Incorrect admin passcode.');
@@ -273,11 +346,74 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
     }
   };
 
+  const handleExportKeystore = async (e: React.FormEvent, chain: ChainAdapter) => {
+    e.preventDefault();
+    if (exportFilePassword.length < 8) {
+      setExportError('Backup file password must be at least 8 characters.');
+      return;
+    }
+    setExportBusy(true);
+    setExportError(null);
+    setExportNotice(null);
+    try {
+      const res = await api.exportChainFeeWalletKeystore(
+        chain.chainId,
+        exportPassword,
+        exportFilePassword
+      );
+      if (res.snapshot) onSnapshot(res.snapshot);
+      triggerJsonDownload(res.filename, res.keystore);
+      setExportPassword('');
+      setExportFilePassword('');
+      setExportNotice(
+        `Downloaded ${res.filename}. Keep it and your file password safe—MetaMask and Rabby accept it under Import Account → JSON File.`
+      );
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Could not export encrypted keystore.');
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleExportAllVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (vaultFilePass.length < 8) {
+      setVaultError('Backup file password must be at least 8 characters.');
+      return;
+    }
+    setVaultBusy(true);
+    setVaultError(null);
+    setError(null);
+    setChainSuccess(null);
+    try {
+      const res = await api.exportAllFeeWalletsVault(vaultAdminPass, vaultFilePass);
+      if (res.snapshot) onSnapshot(res.snapshot);
+      triggerJsonDownload(res.filename, JSON.stringify(res.vault, null, 2));
+      setVaultAdminPass('');
+      setVaultFilePass('');
+      setVaultOpen(false);
+      setChainSuccess(
+        `Downloaded encrypted backup (${res.filename}) covering ${res.walletCount} fee wallet${res.walletCount === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      setVaultError(err instanceof Error ? err.message : 'Could not export encrypted vault.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
   const closeExportPanel = (targetChainId: number) => {
     setExportOpenId(null);
     setExportPassword('');
+    setExportFilePassword('');
     setExportError(null);
+    setExportNotice(null);
     setRevealedKeys((prev) => {
+      const next = { ...prev };
+      delete next[targetChainId];
+      return next;
+    });
+    setShowPrefixedFor((prev) => {
       const next = { ...prev };
       delete next[targetChainId];
       return next;
@@ -467,8 +603,17 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
     try {
       const res = await api.updateChainAdapter(targetChainId, editForm);
       onSnapshot(res.snapshot);
+      if (res.snapshot.rpcChecks) {
+        setPingResults(res.snapshot.rpcChecks);
+      } else {
+        setPingResults((prev) => {
+          const next = { ...prev };
+          delete next[targetChainId];
+          return next;
+        });
+      }
       setEditingChainId(null);
-      setChainSuccess(`Updated contract bindings and RPC endpoint for chain ${targetChainId}.`);
+      setChainSuccess(`Updated contract bindings and re-verified on-chain status for chain ${targetChainId}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save chain configuration.');
     } finally {
@@ -486,11 +631,26 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
             Pluggable Chain Adapters (EVM &amp; TRON TVM)
           </h1>
           <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Polygon PoS and TRON Mainnet operate out-of-the-box alongside Base and Arbitrum.
+            Polygon PoS Mainnet and TRON Mainnet operate out-of-the-box alongside Base and Arbitrum.
             Plug in additional EVM or TRON-compatible networks and verify deployed on-chain bytecode via RPC.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {storedFeeWalletCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setVaultOpen((v) => !v);
+                setVaultError(null);
+                setVaultAdminPass('');
+                setVaultFilePass('');
+              }}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[44px] text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              Export Vault ({storedFeeWalletCount})
+            </button>
+          )}
           <button
             type="button"
             disabled={pingingAll}
@@ -509,6 +669,63 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
           </button>
         </div>
       </div>
+
+      {vaultOpen && storedFeeWalletCount > 0 && (
+        <form
+          onSubmit={handleExportAllVault}
+          className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Download Encrypted Backup of All Fee Wallets ({storedFeeWalletCount})
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Bundles every created or imported chain fee wallet into one AES-256-GCM encrypted{' '}
+                <code className="font-mono">.enc.json</code> file. No plaintext keys leave the server
+                or sit in your Downloads folder.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVaultOpen(false)}
+              className="text-xs font-medium text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <input
+              type="password"
+              required
+              autoComplete="current-password"
+              value={vaultAdminPass}
+              onChange={(e) => setVaultAdminPass(e.target.value)}
+              placeholder="Current admin passcode"
+              className={inputClass}
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={vaultFilePass}
+              onChange={(e) => setVaultFilePass(e.target.value)}
+              placeholder="Backup file password (8+ chars)"
+              className={inputClass}
+            />
+            <button
+              type="submit"
+              disabled={vaultBusy}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-60"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {vaultBusy ? 'Encrypting...' : 'Download Encrypted Vault'}
+            </button>
+          </div>
+          {vaultError && <p className="text-xs text-rose-700">{vaultError}</p>}
+        </form>
+      )}
 
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
         <span className="font-medium text-slate-700">Quick-Plug Presets:</span>
@@ -1030,8 +1247,9 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                           (ping.contracts.escrowDeployed === false ||
                             ping.contracts.relayerDeployed === false))) && (
                         <div className="text-[11px] font-sans text-emerald-900/80 leading-relaxed">
-                          RPC is healthy. Platform contracts show &ldquo;Not deployed&rdquo; until you fund this chain&apos;s Fee Wallet and click{' '}
-                          <strong>{chain.vmType === 'TRON' ? 'Deploy TRON Factory' : 'Deploy Platform Contracts'}</strong>.
+                          RPC is healthy. Platform contracts show &ldquo;Not deployed&rdquo; until the bound address holds a verified platform contract—either fund this chain&apos;s Fee Wallet and click{' '}
+                          <strong>{chain.vmType === 'TRON' ? 'Deploy TRON Factory' : 'Deploy Platform Contracts'}</strong>, or paste your already-deployed contract address under{' '}
+                          <strong>Edit Chain Bindings</strong> and save.
                         </div>
                       )}
                     </div>
@@ -1226,14 +1444,17 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                                 closeExportPanel(chain.chainId);
                               } else {
                                 setExportOpenId(chain.chainId);
+                                setExportMode(chain.vmType === 'TRON' ? 'raw' : 'keystore');
                                 setExportPassword('');
+                                setExportFilePassword('');
                                 setExportError(null);
+                                setExportNotice(null);
                               }
                             }}
                             className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
                           >
-                            {exportOpenId === chain.chainId ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                            Backup Key
+                            {exportOpenId === chain.chainId ? <EyeOff className="w-3.5 h-3.5" /> : <KeyRound className="w-3.5 h-3.5" />}
+                            Export Key
                           </button>
 
                           {confirmRemoveId === chain.chainId ? (
@@ -1283,71 +1504,214 @@ export const ChainsView: React.FC<ChainsViewProps> = ({ snapshot, onSnapshot }) 
                       </div>
                     )}
 
-                    {exportOpenId === chain.chainId && hasStoredVaultKey && (
-                      <div className="pt-3 border-t border-slate-200 space-y-2.5">
-                        {!revealedKeys[chain.chainId] ? (
-                          <form
-                            onSubmit={(e) => handleExportPrivateKey(e, chain)}
-                            className="space-y-2"
-                          >
-                            <p className="text-[11px] text-slate-600">
-                              Enter your current admin passcode to reveal this private key once for offline backup.
-                            </p>
-                            <div className="flex flex-col sm:flex-row gap-2">
-                              <input
-                                type="password"
-                                required
-                                autoComplete="current-password"
-                                value={exportPassword}
-                                onChange={(e) => setExportPassword(e.target.value)}
-                                placeholder="Current admin passcode"
-                                className={`${inputClass} flex-1`}
-                              />
-                              <button
-                                type="submit"
-                                disabled={exportBusy}
-                                className="min-h-[44px] px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0 disabled:opacity-60"
-                              >
-                                {exportBusy ? 'Verifying...' : 'Reveal Key'}
-                              </button>
-                            </div>
-                            {exportError && (
-                              <p className="text-[11px] text-rose-700">{exportError}</p>
-                            )}
-                          </form>
-                        ) : (
-                          <div className="space-y-2 p-3 rounded-lg bg-amber-50 border border-amber-200">
-                            <p className="text-[11px] font-medium text-amber-900">
-                              Store this key safely in a password manager. Anyone with this key can spend funds in this fee wallet.
-                            </p>
-                            <div className="font-mono text-xs break-all bg-white border border-amber-200 rounded px-2.5 py-2 text-slate-900 select-all">
-                              {revealedKeys[chain.chainId]}
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                              <button
-                                type="button"
-                                onClick={() => handleCopy(`pk:${chain.chainId}`, revealedKeys[chain.chainId])}
-                                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
-                              >
-                                {copiedKey === `pk:${chain.chainId}` ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                                {copiedKey === `pk:${chain.chainId}` ? 'Copied' : 'Copy Key'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => closeExportPanel(chain.chainId)}
-                                className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
-                              >
-                                Hide Key
-                              </button>
-                            </div>
+                    {exportOpenId === chain.chainId && hasStoredVaultKey && (() => {
+                      const revealed = revealedKeys[chain.chainId];
+                      const secsLeft = revealed
+                        ? Math.max(0, Math.ceil((revealed.expiresAt - nowTick) / 1000))
+                        : 0;
+                      const displayKey = revealed
+                        ? chain.vmType === 'TRON' && showPrefixedFor[chain.chainId]
+                          ? revealed.privateKeyPrefixed
+                          : revealed.privateKey
+                        : '';
+                      return (
+                        <div className="pt-3 border-t border-slate-200 space-y-3">
+                          <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-medium">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExportMode('keystore');
+                                setExportError(null);
+                                setExportNotice(null);
+                              }}
+                              className={`px-3 py-1.5 rounded-md cursor-pointer transition-colors ${
+                                exportMode === 'keystore'
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Encrypted Keystore (.json)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExportMode('raw');
+                                setExportError(null);
+                                setExportNotice(null);
+                              }}
+                              className={`px-3 py-1.5 rounded-md cursor-pointer transition-colors ${
+                                exportMode === 'raw'
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Reveal Private Key
+                            </button>
                           </div>
-                        )}
-                      </div>
-                    )}
+
+                          {exportMode === 'keystore' ? (
+                            <form
+                              onSubmit={(e) => handleExportKeystore(e, chain)}
+                              className="space-y-2"
+                            >
+                              <p className="text-[11px] text-slate-600">
+                                Downloads a password-encrypted Web3 V3 keystore file—no plaintext key
+                                shown on screen or saved to disk. Works directly with{' '}
+                                <strong>MetaMask, Rabby, Foundry, and ethers.js</strong>.
+                              </p>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <input
+                                  type="password"
+                                  required
+                                  autoComplete="current-password"
+                                  value={exportPassword}
+                                  onChange={(e) => setExportPassword(e.target.value)}
+                                  placeholder="Current admin passcode"
+                                  className={inputClass}
+                                />
+                                <input
+                                  type="password"
+                                  required
+                                  minLength={8}
+                                  autoComplete="new-password"
+                                  value={exportFilePassword}
+                                  onChange={(e) => setExportFilePassword(e.target.value)}
+                                  placeholder="Backup file password (8+ chars)"
+                                  className={inputClass}
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={exportBusy}
+                                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0 disabled:opacity-60"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  {exportBusy ? 'Encrypting...' : 'Download Keystore'}
+                                </button>
+                              </div>
+                            </form>
+                          ) : !revealed ? (
+                            <form
+                              onSubmit={(e) => handleExportPrivateKey(e, chain)}
+                              className="space-y-2"
+                            >
+                              <p className="text-[11px] text-slate-600">
+                                Re-enter your admin passcode to reveal the{' '}
+                                {chain.vmType === 'TRON'
+                                  ? 'TronLink-ready 64-character private key (no 0x prefix)'
+                                  : 'MetaMask-ready 0x private key'}
+                                . It auto-clears from memory after 60 seconds.
+                              </p>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <input
+                                  type="password"
+                                  required
+                                  autoComplete="current-password"
+                                  value={exportPassword}
+                                  onChange={(e) => setExportPassword(e.target.value)}
+                                  placeholder="Current admin passcode"
+                                  className={`${inputClass} flex-1`}
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={exportBusy}
+                                  className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0 disabled:opacity-60"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  {exportBusy ? 'Verifying...' : 'Reveal Key'}
+                                </button>
+                              </div>
+                            </form>
+                          ) : (
+                            <div className="space-y-2 p-3 rounded-lg bg-amber-50 border border-amber-200">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-[11px] font-medium text-amber-900">
+                                  Anyone with this key can sign and spend funds in this wallet.
+                                </p>
+                                <span className="text-[11px] font-mono text-amber-800 tabular-nums">
+                                  Auto-hides in {secsLeft}s
+                                </span>
+                              </div>
+                              <div className="font-mono text-xs break-all bg-white border border-amber-200 rounded px-2.5 py-2 text-slate-900 select-all">
+                                {displayKey}
+                              </div>
+                              <p className="text-[11px] text-amber-900/90">
+                                {chain.vmType === 'TRON' && showPrefixedFor[chain.chainId]
+                                  ? 'Showing 0x-prefixed hex (for developer scripts).'
+                                  : revealed.importFormatNote}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopy(`pk:${chain.chainId}`, displayKey)}
+                                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                                >
+                                  {copiedKey === `pk:${chain.chainId}` ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                  {copiedKey === `pk:${chain.chainId}` ? 'Copied' : 'Copy Key'}
+                                </button>
+                                {chain.vmType === 'TRON' && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setShowPrefixedFor((prev) => ({
+                                        ...prev,
+                                        [chain.chainId]: !prev[chain.chainId],
+                                      }))
+                                    }
+                                    className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                                  >
+                                    {showPrefixedFor[chain.chainId] ? 'Show TronLink Format' : 'Show 0x Format'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => closeExportPanel(chain.chainId)}
+                                  className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                                >
+                                  Hide &amp; Clear
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {exportError && (
+                            <p className="text-[11px] text-rose-700">{exportError}</p>
+                          )}
+                          {exportNotice && (
+                            <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                              {exportNotice}
+                            </p>
+                          )}
+
+                          <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-[11px] text-slate-600 space-y-1">
+                            <div className="font-semibold text-slate-800">
+                              How to use this wallet elsewhere ({chain.vmType === 'TRON' ? 'TronLink' : 'MetaMask / Rabby'})
+                            </div>
+                            {chain.vmType === 'TRON' ? (
+                              <ol className="list-decimal list-inside space-y-0.5">
+                                <li>Open <strong>TronLink</strong> → <strong>Add Wallet</strong> → <strong>Import Wallet</strong> → <strong>Private Key</strong>.</li>
+                                <li>Paste the 64-character key (without <code className="font-mono">0x</code>) and set a wallet password.</li>
+                                <li>Verify the imported address matches <code className="font-mono">{shortHex(feeWallet.address || '', 8, 6)}</code>.</li>
+                              </ol>
+                            ) : (
+                              <ol className="list-decimal list-inside space-y-0.5">
+                                <li>Open <strong>MetaMask</strong> or <strong>Rabby</strong> → <strong>Add account</strong> → <strong>Import account</strong>.</li>
+                                <li>Select <strong>JSON File</strong> (encrypted keystore) or <strong>Private Key</strong> (<code className="font-mono">0x...</code>).</li>
+                                <li>Switch to <strong>{chain.name}</strong> (ID {chain.chainId}) to sign transactions directly.</li>
+                              </ol>
+                            )}
+                            {chain.vmType === 'EVM' && (
+                              <p className="text-slate-500 pt-0.5">
+                                Tip: One EVM private key controls the same <code className="font-mono">0x...</code> address across all EVM chains (Polygon, Base, Arbitrum, Ethereum, Optimism, BNB, Avalanche).
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 
