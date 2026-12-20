@@ -34,6 +34,13 @@ function loadBundle(): CompiledBundle {
   return cachedBundle;
 }
 
+function makeProvider(rpcUrl: string, chainId: number): ethers.JsonRpcProvider {
+  return new ethers.JsonRpcProvider(rpcUrl, chainId, {
+    staticNetwork: true,
+    batchMaxCount: 1,
+  });
+}
+
 export interface EvmDeploySuiteOutput {
   factoryAddress: string;
   escrowRouterAddress: string;
@@ -61,7 +68,7 @@ export async function deployEvmPlatformSuite(opts: {
     throw new Error('Compiled contract bundle is incomplete.');
   }
 
-  const provider = new ethers.JsonRpcProvider(opts.rpcUrl, opts.chainId);
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
   const wallet = new ethers.Wallet(opts.privateKey, provider);
   const deployerAddress = wallet.address;
 
@@ -132,7 +139,7 @@ export async function deployEvmTokenViaFactory(opts: {
     throw new Error('MultiTokenFactory bytecode missing from compiled bundle.');
   }
 
-  const provider = new ethers.JsonRpcProvider(opts.rpcUrl, opts.chainId);
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
   const wallet = new ethers.Wallet(opts.privateKey, provider);
   const balance = await provider.getBalance(wallet.address);
   if (balance === 0n) {
@@ -253,7 +260,7 @@ export async function readEvmErc20Balance(opts: {
   ownerAddress: string;
 }): Promise<number | null> {
   if (!ethers.isAddress(opts.tokenAddress) || !ethers.isAddress(opts.ownerAddress)) return null;
-  const provider = new ethers.JsonRpcProvider(opts.rpcUrl, opts.chainId);
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
   const code = await provider.getCode(opts.tokenAddress);
   if (!code || code === '0x') return null;
   const token = new ethers.Contract(opts.tokenAddress, ERC20_MIN_ABI, provider);
@@ -276,7 +283,7 @@ export async function bindEscrowTenantSignerOnChain(opts: {
   const escrowArt = bundle.contracts.EscrowSettlementRouter;
   if (!escrowArt) throw new Error('EscrowSettlementRouter ABI missing.');
 
-  const provider = new ethers.JsonRpcProvider(opts.rpcUrl, opts.chainId);
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
   const wallet = new ethers.Wallet(opts.privateKey, provider);
   const code = await provider.getCode(opts.escrowRouterAddress);
   if (!code || code === '0x') {
@@ -302,7 +309,7 @@ export async function fundRelayerTenantTankOnChain(opts: {
   const relayerArt = bundle.contracts.SponsorRelayerVault;
   if (!relayerArt) throw new Error('SponsorRelayerVault ABI missing.');
 
-  const provider = new ethers.JsonRpcProvider(opts.rpcUrl, opts.chainId);
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
   const wallet = new ethers.Wallet(opts.privateKey, provider);
   const code = await provider.getCode(opts.relayerVaultAddress);
   if (!code || code === '0x') {
@@ -342,7 +349,7 @@ export async function executeEvmTokenAdminOnChain(opts: {
     | { type: 'mint'; amount: number }
     | { type: 'burn'; amount: number };
 }): Promise<{ txHash: string }> {
-  const provider = new ethers.JsonRpcProvider(opts.rpcUrl, opts.chainId);
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
   const wallet = new ethers.Wallet(opts.privateKey, provider);
   const bal = await provider.getBalance(wallet.address);
   if (bal === 0n) {
@@ -389,7 +396,7 @@ export async function createAndFundUniswapV3Pool(opts: {
     );
   }
 
-  const provider = new ethers.JsonRpcProvider(opts.rpcUrl, opts.chainId);
+  const provider = makeProvider(opts.rpcUrl, opts.chainId);
   const wallet = new ethers.Wallet(opts.privateKey, provider);
   const startBalance = await provider.getBalance(wallet.address);
   if (startBalance === 0n) {

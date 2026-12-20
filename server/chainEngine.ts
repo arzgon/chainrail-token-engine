@@ -312,6 +312,21 @@ function extractHostname(hostHeader?: string): string {
   return first.split(':')[0];
 }
 
+// Verified keyless public RPC fallbacks (used only on 401/429/5xx/network failure, with chainId check)
+const EVM_RPC_FALLBACKS: Record<number, string[]> = {
+  1: ['https://eth.drpc.org', 'https://1rpc.io/eth'],
+  10: ['https://optimism.drpc.org', 'https://1rpc.io/op'],
+  56: ['https://bsc.drpc.org', 'https://1rpc.io/bnb'],
+  137: ['https://polygon.drpc.org', 'https://1rpc.io/matic'],
+  8453: ['https://base.drpc.org', 'https://1rpc.io/base'],
+  42161: ['https://arbitrum.drpc.org', 'https://1rpc.io/arb'],
+  43114: ['https://avalanche.drpc.org', 'https://1rpc.io/avax/c'],
+  80002: ['https://polygon-amoy-bor-rpc.publicnode.com', 'https://polygon-amoy.gateway.tenderly.co', 'https://polygon-amoy.drpc.org'],
+  84532: ['https://base-sepolia.drpc.org'],
+  421614: ['https://arbitrum-sepolia.drpc.org'],
+  11155111: ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.drpc.org'],
+};
+
 // Canonical EVM & TRON network infrastructure adapters (no mock tenants/tokens/wallets)
 const DEFAULT_CHAINS: ChainAdapter[] = [
   {
@@ -1005,26 +1020,66 @@ class ArzRailEngineStore {
           apiKey: tronKey || null,
         }).catch(() => null);
       } else {
-        const res = await fetch(chain.rpcUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'eth_getBalance',
-            params: [pub.address, 'latest'],
-          }),
-          signal: controller.signal,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { result?: string; error?: { message?: string } };
-        if (data?.result) {
-          balance = Number(Number(ethers.formatEther(BigInt(data.result))).toFixed(6));
-        } else {
-          throw new Error(data?.error?.message || 'Unexpected RPC response');
+        const candidates = [
+          chain.rpcUrl,
+          ...(EVM_RPC_FALLBACKS[chainId] || []).filter((u) => u !== chain.rpcUrl),
+        ];
+        let workingRpc = chain.rpcUrl;
+        let lastErr = 'Unexpected RPC response';
+        let gotBal = false;
+
+        for (let i = 0; i < candidates.length; i++) {
+          const candidateUrl = candidates[i];
+          const attemptController = new AbortController();
+          const attemptTimer = setTimeout(() => attemptController.abort(), 4500);
+          try {
+            const res = await fetch(candidateUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'eth_getBalance',
+                params: [pub.address, 'latest'],
+              }),
+              signal: attemptController.signal,
+            });
+            if (!res.ok) {
+              lastErr = `HTTP ${res.status}`;
+              continue;
+            }
+            const data = (await res.json()) as { result?: string; error?: { message?: string } };
+            if (!data?.result) {
+              lastErr = data?.error?.message || 'Unexpected RPC response';
+              continue;
+            }
+            if (i > 0) {
+              const cidRes = await fetch(candidateUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'eth_chainId', params: [] }),
+                signal: attemptController.signal,
+              });
+              const cidJson = cidRes.ok ? ((await cidRes.json()) as { result?: string }) : null;
+              if (!cidJson?.result || Number.parseInt(cidJson.result, 16) !== chainId) {
+                lastErr = 'Backup RPC chainId mismatch';
+                continue;
+              }
+            }
+            balance = Number(Number(ethers.formatEther(BigInt(data.result))).toFixed(6));
+            workingRpc = candidateUrl;
+            gotBal = true;
+            break;
+          } catch (attemptErr) {
+            lastErr = attemptErr instanceof Error ? attemptErr.message : 'Balance check failed';
+          } finally {
+            clearTimeout(attemptTimer);
+          }
         }
+        if (!gotBal) throw new Error(lastErr);
+
         usdcBalance = await readEvmErc20Balance({
-          rpcUrl: chain.rpcUrl,
+          rpcUrl: workingRpc,
           chainId,
           tokenAddress: chain.usdcAddress,
           ownerAddress: pub.address,
@@ -2571,20 +2626,6 @@ class ArzRailEngineStore {
           contracts: { factoryDeployed, escrowDeployed, relayerDeployed, usdcDeployed },
         });
       } else {
-        const EVM_RPC_FALLBACKS: Record<number, string[]> = {
-          1: ['https://eth.drpc.org', 'https://1rpc.io/eth'],
-          10: ['https://optimism.drpc.org', 'https://1rpc.io/op'],
-          56: ['https://bsc.drpc.org', 'https://1rpc.io/bnb'],
-          137: ['https://polygon.drpc.org', 'https://1rpc.io/matic'],
-          8453: ['https://base.drpc.org', 'https://1rpc.io/base'],
-          42161: ['https://arbitrum.drpc.org', 'https://1rpc.io/arb'],
-          43114: ['https://avalanche.drpc.org', 'https://1rpc.io/avax/c'],
-          80002: ['https://polygon-amoy-bor-rpc.publicnode.com', 'https://polygon-amoy.drpc.org'],
-          84532: ['https://base-sepolia.drpc.org'],
-          421614: ['https://arbitrum-sepolia.drpc.org'],
-          11155111: ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.drpc.org'],
-        };
-
         const candidates = [chain.rpcUrl, ...(EVM_RPC_FALLBACKS[chainId] || []).filter((u) => u !== chain.rpcUrl)];
         let lastErr = 'RPC unreachable';
         let lastLatency = 0;
@@ -3222,7 +3263,7 @@ class ArzRailEngineStore {
     }
 
     if (chain.vmType === 'EVM') {
-      const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true });
+      const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true, batchMaxCount: 1 });
       const code = await provider.getCode(contractAddress);
       if (!code || code === '0x') {
         throw new Error(`No smart contract bytecode found at ${contractAddress} on ${chain.name}.`);
@@ -3428,7 +3469,7 @@ class ArzRailEngineStore {
 
   private async trySyncEvmUniswapPool(chain: ChainAdapter, token: DeployedToken): Promise<void> {
     try {
-      const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true });
+      const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true, batchMaxCount: 1 });
       const dexCode = await provider.getCode(chain.dexFactoryAddress);
       if (!dexCode || dexCode === '0x') return;
 
@@ -3619,7 +3660,7 @@ class ArzRailEngineStore {
     const syncedAt = new Date().toISOString();
 
     if (chain.vmType === 'EVM') {
-      const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true });
+      const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true, batchMaxCount: 1 });
       const usdcContract = new ethers.Contract(
         chain.usdcAddress,
         ['function balanceOf(address owner) view returns (uint256)'],
@@ -4065,7 +4106,7 @@ class ArzRailEngineStore {
       isSafeWebhookUrl(chain.rpcUrl)
     ) {
       try {
-        const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true });
+        const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true, batchMaxCount: 1 });
         const routerCode = await provider.getCode(chain.escrowRouterAddress);
         if (routerCode && routerCode !== '0x') {
           const signerWallet = new ethers.Wallet(rawRelayerKey, provider);
