@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ethers } from 'ethers';
 import {
   ArrowDownUp,
@@ -20,7 +20,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import { api, setWalletSessionToken, type PublicPortalSnapshot } from '../api';
+import { api, ApiError, setWalletSessionToken, type PublicPortalSnapshot } from '../api';
 import type { PortfolioAssetItem, SmartWalletAccount, UserPortfolioSummary } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
 import {
@@ -73,6 +73,58 @@ function base64UrlToBuf(b64u: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+interface OtpTimingEntry {
+  resendUntil: number;
+  expiresAt: number | null;
+}
+
+const OTP_TIMERS_STORAGE_KEY = 'arzrail_wallet_otp_timers_v1';
+
+function loadStoredOtpTimers(): Record<string, OtpTimingEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(OTP_TIMERS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, OtpTimingEntry>;
+    const now = Date.now();
+    const out: Record<string, OtpTimingEntry> = {};
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (v && typeof v.resendUntil === 'number' && ((v.resendUntil > now) || (v.expiresAt && v.expiresAt > now))) {
+        out[k] = {
+          resendUntil: v.resendUntil,
+          expiresAt: typeof v.expiresAt === 'number' ? v.expiresAt : null,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveStoredOtpTimers(map: Record<string, OtpTimingEntry>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const now = Date.now();
+    const pruned: Record<string, OtpTimingEntry> = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v.resendUntil > now || (v.expiresAt && v.expiresAt > now)) {
+        pruned[k] = v;
+      }
+    }
+    window.sessionStorage.setItem(OTP_TIMERS_STORAGE_KEY, JSON.stringify(pruned));
+  } catch {
+    // Ignore storage quota/privacy mode failures
+  }
+}
+
+function formatMmSs(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenantId }) => {
   const [portal, setPortal] = useState<PublicPortalSnapshot | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
@@ -94,6 +146,8 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
   const [authMethod, setAuthMethod] = useState<'email' | 'passkey' | 'browser-wallet'>('email');
   const [otpRequested, setOtpRequested] = useState(false);
   const [otpCode, setOtpCode] = useState('');
+  const [otpTimersByKey, setOtpTimersByKey] = useState<Record<string, OtpTimingEntry>>(loadStoredOtpTimers);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [tab, setTab] = useState<WalletTab>('overview');
 
   const [swapUsdc, setSwapUsdc] = useState('25');
@@ -106,6 +160,8 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const authSubmitLockRef = useRef(false);
   const [passkeys, setPasskeys] = useState<
     Array<{
       id: string;
@@ -212,37 +268,117 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     }
   }, [availableChainsToAdd, activateChainId]);
 
+  const currentOtpKey =
+    tenant && email.trim() ? `${tenant.id}:${email.trim().toLowerCase()}` : '';
+  const currentOtpTimer = currentOtpKey ? otpTimersByKey[currentOtpKey] : undefined;
+  const resendRemainingSec = currentOtpTimer
+    ? Math.max(0, Math.ceil((currentOtpTimer.resendUntil - nowMs) / 1000))
+    : 0;
+  const otpExpiresRemainingSec =
+    currentOtpTimer?.expiresAt && currentOtpTimer.expiresAt > 0
+      ? Math.max(0, Math.ceil((currentOtpTimer.expiresAt - nowMs) / 1000))
+      : null;
+
+  useEffect(() => {
+    const hasActiveCountdown = Object.values(otpTimersByKey).some(
+      (entry) => entry.resendUntil > nowMs || (entry.expiresAt !== null && entry.expiresAt > nowMs)
+    );
+    if (!hasActiveCountdown) return;
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [otpTimersByKey, nowMs]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const recordOtpTiming = (otpKey: string, resendSeconds: number, expiresAt: number | null) => {
+    const now = Date.now();
+    setNowMs(now);
+    setOtpTimersByKey((prev) => {
+      const next: Record<string, OtpTimingEntry> = {
+        ...prev,
+        [otpKey]: {
+          resendUntil: now + Math.max(1, resendSeconds) * 1000,
+          expiresAt: expiresAt ?? prev[otpKey]?.expiresAt ?? null,
+        },
+      };
+      saveStoredOtpTimers(next);
+      return next;
+    });
+  };
+
+  const clearOtpTiming = (otpKey: string) => {
+    setOtpTimersByKey((prev) => {
+      if (!prev[otpKey]) return prev;
+      const next = { ...prev };
+      delete next[otpKey];
+      saveStoredOtpTimers(next);
+      return next;
+    });
+  };
+
   const handleCopy = (id: string, val: string) => {
     navigator.clipboard.writeText(val);
     setCopied(id);
-    setTimeout(() => setCopied(null), 1500);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopied(null), 1500);
   };
 
   const handleRequestOtp = async () => {
-    if (!tenant) return;
+    if (!tenant || authSubmitLockRef.current) return;
+    const cleanEmail = email.trim().toLowerCase();
+    const otpKey = `${tenant.id}:${cleanEmail}`;
+    const activeCooldown = otpTimersByKey[otpKey]
+      ? Math.max(0, Math.ceil((otpTimersByKey[otpKey].resendUntil - Date.now()) / 1000))
+      : 0;
+    if (activeCooldown > 0) {
+      setError(`Please wait ${activeCooldown}s before requesting another verification code.`);
+      return;
+    }
+    authSubmitLockRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await api.requestWalletOtp({ tenantId: tenant.id, email });
+      const res = await api.requestWalletOtp({ tenantId: tenant.id, email: cleanEmail });
+      const cooldownSec = res.resendCooldownSeconds ?? 45;
+      const expiresAt = res.expiresAt ?? Date.now() + res.expiresInMinutes * 60 * 1000;
+      recordOtpTiming(otpKey, cooldownSec, expiresAt);
       setOtpRequested(true);
-      setNotice(`Verification code sent to ${email}. Expires in ${res.expiresInMinutes} minutes.`);
+      setNotice(`Verification code sent to ${cleanEmail}. Expires in ${res.expiresInMinutes} minutes.`);
     } catch (err) {
+      if (err instanceof ApiError && err.retryAfterSeconds) {
+        recordOtpTiming(otpKey, err.retryAfterSeconds, null);
+        if (err.code === 'OTP_RESEND_COOLDOWN') {
+          setOtpRequested(true);
+        }
+      }
       setError(err instanceof Error ? err.message : 'Failed to send verification email.');
     } finally {
+      authSubmitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tenant) return;
+    if (!tenant || authSubmitLockRef.current) return;
 
     if (authMethod === 'email' && !otpRequested) {
       await handleRequestOtp();
       return;
     }
 
+    authSubmitLockRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -335,14 +471,17 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
         ownerEoa: ownerAddress,
       });
 
+      const cleanEmail = email.trim().toLowerCase();
       setWalletSessionToken(res.walletToken);
       setClientSecretKey(secretKey);
       setPortal(res.portal);
       setActiveWallet(res.wallet);
       setPortfolio(res.portfolio);
+      clearOtpTiming(`${tenant.id}:${cleanEmail}`);
       setEmail('');
       setOtpCode('');
       setOtpRequested(false);
+      setTab('overview');
       setNotice('Wallet unlocked. Syncing live multi-chain balances & USD quotes...');
 
       // Immediately run live on-chain + market valuation sync for user's portfolio
@@ -367,6 +506,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
+      authSubmitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -724,11 +864,15 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 setSelectedTenantId(nextId);
                 const nextTenant = portal.tenants.find((t) => t.id === nextId);
                 setSelectedTokenId(nextTenant?.assignedTokenId || '');
+                if (typeof document !== 'undefined' && nextTenant) {
+                  document.title = `${nextTenant.name} Wallet`;
+                }
                 setActiveWallet(null);
                 setPortfolio(null);
                 setWalletSessionToken(null);
                 setOtpRequested(false);
                 setOtpCode('');
+                setTab('overview');
                 setNotice(null);
                 setError(null);
               }}
@@ -787,9 +931,18 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                     autoComplete="email"
                     value={email}
                     onChange={(e) => {
-                      setEmail(e.target.value);
-                      if (otpRequested) {
-                        setOtpRequested(false);
+                      const nextEmail = e.target.value;
+                      setEmail(nextEmail);
+                      const nextKey =
+                        tenant && nextEmail.trim() ? `${tenant.id}:${nextEmail.trim().toLowerCase()}` : '';
+                      const nextTimer = nextKey ? otpTimersByKey[nextKey] : undefined;
+                      const hasValidOtp = Boolean(
+                        nextTimer &&
+                          ((nextTimer.expiresAt !== null && nextTimer.expiresAt > Date.now()) ||
+                            nextTimer.resendUntil > Date.now())
+                      );
+                      setOtpRequested(hasValidOtp);
+                      if (!hasValidOtp) {
                         setOtpCode('');
                       }
                     }}
@@ -816,8 +969,12 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                             key={m}
                             onClick={() => {
                               setAuthMethod(m);
-                              setOtpRequested(false);
-                              setOtpCode('');
+                              if (m === 'email' && currentOtpTimer && ((currentOtpTimer.expiresAt !== null && currentOtpTimer.expiresAt > Date.now()) || currentOtpTimer.resendUntil > Date.now())) {
+                                setOtpRequested(true);
+                              } else {
+                                setOtpRequested(false);
+                                setOtpCode('');
+                              }
                               setError(null);
                             }}
                             className={`min-h-[44px] py-2 px-1 text-xs font-medium rounded-lg border cursor-pointer ${
@@ -854,15 +1011,28 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
                 {authMethod === 'email' && otpRequested && (
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label className="block text-xs font-medium text-slate-700">6-Digit Email Code</label>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <label className="block text-xs font-medium text-slate-700">6-Digit Email Code</label>
+                        {otpExpiresRemainingSec !== null && (
+                          <span
+                            className={`text-[11px] font-mono tabular-nums ${
+                              otpExpiresRemainingSec === 0 ? 'text-rose-600 font-medium' : 'text-slate-500'
+                            }`}
+                          >
+                            {otpExpiresRemainingSec === 0
+                              ? 'Expired'
+                              : `Expires ${formatMmSs(otpExpiresRemainingSec)}`}
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || resendRemainingSec > 0}
                         onClick={handleRequestOtp}
-                        className="min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                        className="min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 disabled:text-slate-400 disabled:cursor-not-allowed cursor-pointer tabular-nums shrink-0"
                       >
-                        Resend code
+                        {resendRemainingSec > 0 ? `Resend in ${resendRemainingSec}s` : 'Resend code'}
                       </button>
                     </div>
                     <input
@@ -872,7 +1042,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                       pattern="[0-9]{6}"
                       maxLength={6}
                       value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value)}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                       placeholder="123456"
                       className="w-full min-h-[44px] px-3.5 py-2.5 text-base font-mono tracking-[0.25em] border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
                     />
@@ -881,14 +1051,20 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
                 <button
                   type="submit"
-                  disabled={busy || (authMethod === 'email' && !portal.mailEnabled)}
-                  className="w-full min-h-[44px] py-2.5 text-sm font-semibold text-white rounded-lg cursor-pointer disabled:opacity-55"
+                  disabled={
+                    busy ||
+                    (authMethod === 'email' &&
+                      (!portal.mailEnabled || (!otpRequested && resendRemainingSec > 0)))
+                  }
+                  className="w-full min-h-[44px] py-2.5 text-sm font-semibold text-white rounded-lg cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed tabular-nums"
                   style={{ backgroundColor: tenant.primaryColor }}
                 >
                   {busy
                     ? 'Processing...'
                     : authMethod === 'email' && !otpRequested
-                      ? 'Send Verification Code'
+                      ? resendRemainingSec > 0
+                        ? `Wait ${resendRemainingSec}s to Resend`
+                        : 'Send Verification Code'
                       : 'Unlock My Wallet'}
                 </button>
               </form>
@@ -991,6 +1167,12 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                       setPortfolio(null);
                       setClientSecretKey(null);
                       setWalletSessionToken(null);
+                      setTab('overview');
+                      setSendTo('');
+                      setOtpRequested(false);
+                      setOtpCode('');
+                      setError(null);
+                      setNotice(null);
                     }}
                     className="inline-flex items-center gap-1.5 px-3 min-h-[44px] text-xs font-medium text-slate-700 border border-slate-300 rounded-xl hover:bg-slate-50 cursor-pointer whitespace-nowrap"
                   >

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Plus,
   Save,
@@ -15,7 +15,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import type { DomainDiagnosticsResult, FeeSponsorPolicy, PlatformSnapshot, TenantApp } from '../types';
 import { QrCodeDisplay } from './QrComponents';
 
@@ -65,9 +65,23 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
 
   const [busy, setBusy] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
+  const [webhookCooldownUntilByTenant, setWebhookCooldownUntilByTenant] = useState<Record<string, number>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const webhookLockRef = useRef(false);
+
+  const webhookCooldownRemainingSec = selectedId
+    ? Math.max(0, Math.ceil(((webhookCooldownUntilByTenant[selectedId] || 0) - nowMs) / 1000))
+    : 0;
+
+  useEffect(() => {
+    const active = Object.values(webhookCooldownUntilByTenant).some((until) => until > nowMs);
+    if (!active) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [webhookCooldownUntilByTenant, nowMs]);
 
   // Webhook Signing Secret controls
   const [secretAction, setSecretAction] = useState<'reveal' | 'rotate' | null>(null);
@@ -306,21 +320,35 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
   };
 
   const handleTestWebhook = async () => {
-    if (!activeTenant) return;
+    if (!activeTenant || webhookLockRef.current || webhookCooldownRemainingSec > 0) return;
+    webhookLockRef.current = true;
     setTestingWebhook(true);
     setError(null);
     setStatusMsg(null);
+    const tid = activeTenant.id;
     try {
-      const res = await api.testTenantWebhook(activeTenant.id);
+      const res = await api.testTenantWebhook(tid);
       onSnapshot(res.snapshot);
+      const now = Date.now();
+      setNowMs(now);
+      setWebhookCooldownUntilByTenant((prev) => ({ ...prev, [tid]: now + 10_000 }));
       if (res.record.status === 'delivered') {
         setStatusMsg(`Test webhook delivered (HTTP ${res.record.httpStatus || 200}) to ${res.record.webhookUrl}.`);
       } else {
         setError(`Test webhook ${res.record.status}: ${res.record.error || 'Verify URL and try again.'}`);
       }
     } catch (err) {
+      if (err instanceof ApiError && err.retryAfterSeconds) {
+        const now = Date.now();
+        setNowMs(now);
+        setWebhookCooldownUntilByTenant((prev) => ({
+          ...prev,
+          [tid]: now + err.retryAfterSeconds! * 1000,
+        }));
+      }
       setError(err instanceof Error ? err.message : 'Webhook test failed.');
     } finally {
+      webhookLockRef.current = false;
       setTestingWebhook(false);
     }
   };
@@ -719,12 +747,16 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                   />
                   <button
                     type="button"
-                    disabled={testingWebhook || !activeTenant.webhookUrl}
+                    disabled={testingWebhook || !activeTenant.webhookUrl || webhookCooldownRemainingSec > 0}
                     onClick={handleTestWebhook}
-                    className="min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="min-h-[44px] px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
                     title={activeTenant.webhookUrl ? 'Send signed test event to saved webhook URL' : 'Save a webhook URL first'}
                   >
-                    {testingWebhook ? 'Sending...' : 'Test Webhook'}
+                    {testingWebhook
+                      ? 'Sending...'
+                      : webhookCooldownRemainingSec > 0
+                        ? `Wait ${webhookCooldownRemainingSec}s`
+                        : 'Test Webhook'}
                   </button>
                 </div>
               </div>

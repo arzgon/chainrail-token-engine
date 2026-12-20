@@ -103,6 +103,39 @@ export interface AdminCredHash {
   hash: string;
 }
 
+export class CooldownError extends Error {
+  readonly statusCode = 429;
+  readonly retryAfterSeconds: number;
+  readonly code: string;
+
+  constructor(message: string, retryAfterSeconds: number, code = 'COOLDOWN_ACTIVE') {
+    super(message);
+    this.name = 'CooldownError';
+    this.retryAfterSeconds = Math.max(1, Math.ceil(retryAfterSeconds));
+    this.code = code;
+  }
+}
+
+export const OTP_RESEND_COOLDOWN_MS = 45_000;
+const OTP_ACCOUNT_WINDOW_MS = 15 * 60 * 1000;
+const OTP_ACCOUNT_MAX_PER_WINDOW = 6;
+const TEST_ACTION_COOLDOWN_MS = 10_000;
+const MAX_TRANSIENT_AUTH_ENTRIES = 5_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 7000
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface PendingOtp {
   codeHash: string;
   expiresAt: number;
@@ -748,12 +781,62 @@ function createEmptyProductionStore(): InternalStore {
 class ArzRailEngineStore {
   private store: InternalStore;
   private pendingOtps = new Map<string, PendingOtp>();
+  private otpAccountWindow = new Map<string, { count: number; resetAt: number }>();
   private pendingAuthChallenges = new Map<string, PendingAuthChallenge>();
   private lastAlertSentAt = new Map<string, number>();
+  private testActionCooldowns = new Map<string, number>();
+  private settlingEscrows = new Set<string>();
+  private deployingChains = new Set<number>();
+  private wiringClusters = new Set<string>();
+  private expandingClusters = new Set<string>();
+  private automationInFlight: Promise<{
+    checkedChains: number;
+    alertsCreated: number;
+    backupCreated: boolean;
+  }> | null = null;
 
   constructor() {
     this.store = this.loadPersistedStore() || createEmptyProductionStore();
     this.persistStore();
+  }
+
+  pruneTransientMaps(now = Date.now()): void {
+    for (const [k, v] of this.pendingOtps.entries()) {
+      if (v.expiresAt < now && now - v.lastSentAt >= OTP_RESEND_COOLDOWN_MS) {
+        this.pendingOtps.delete(k);
+      }
+    }
+    for (const [k, v] of this.otpAccountWindow.entries()) {
+      if (v.resetAt <= now) {
+        this.otpAccountWindow.delete(k);
+      }
+    }
+    for (const [k, v] of this.pendingAuthChallenges.entries()) {
+      if (v.expiresAt < now) {
+        this.pendingAuthChallenges.delete(k);
+      }
+    }
+    for (const [k, until] of this.testActionCooldowns.entries()) {
+      if (until <= now) {
+        this.testActionCooldowns.delete(k);
+      }
+    }
+    for (const [k, sentAt] of this.lastAlertSentAt.entries()) {
+      if (now - sentAt > 7 * 24 * 60 * 60 * 1000) {
+        this.lastAlertSentAt.delete(k);
+      }
+    }
+  }
+
+  private assertActionCooldown(key: string, cooldownMs: number, label: string): void {
+    const now = Date.now();
+    this.pruneTransientMaps(now);
+    const until = this.testActionCooldowns.get(key) || 0;
+    if (until > now) {
+      const waitSec = Math.max(1, Math.ceil((until - now) / 1000));
+      throw new CooldownError(`Please wait ${waitSec}s before ${label} again.`, waitSec, 'ACTION_COOLDOWN');
+    }
+    this.testActionCooldowns.set(key, now + cooldownMs);
   }
 
   private loadPersistedStore(): InternalStore | null {
@@ -1774,6 +1857,9 @@ class ArzRailEngineStore {
   }
 
   async deployPlatformContractsForChain(chainId: number): Promise<DeployContractsResult> {
+    if (this.deployingChains.has(chainId)) {
+      throw new Error('Contract deployment is already in progress for this chain.');
+    }
     const chain = this.getChain(chainId);
     if (!chain) throw new Error('Chain adapter not found.');
     const pk = this.getEffectiveRelayerKey(chainId);
@@ -1783,6 +1869,9 @@ class ArzRailEngineStore {
     if (!isSafeWebhookUrl(chain.rpcUrl)) {
       throw new Error('Blocked unsafe or private RPC URL.');
     }
+
+    this.deployingChains.add(chainId);
+    try {
 
     if (chain.vmType === 'TRON') {
       const tronKey = this.getEffectiveTronApiKey(chainId);
@@ -1895,6 +1984,9 @@ class ArzRailEngineStore {
       escrowBoundTenants,
       ping,
     };
+    } finally {
+      this.deployingChains.delete(chainId);
+    }
   }
 
   async deployTokenViaFeeWallet(input: {
@@ -2303,6 +2395,11 @@ class ArzRailEngineStore {
     if (!opts.force && !cfg.enabled) {
       return { checkedChains: 0, alertsCreated: 0, backupCreated: false };
     }
+    if (this.automationInFlight) {
+      return this.automationInFlight;
+    }
+
+    const run = (async () => {
 
     const activeChains = this.store.chains.filter((c) => c.status === 'active');
     let alertsCreated = 0;
@@ -2383,6 +2480,14 @@ class ArzRailEngineStore {
     this.store.lastAutoCheckAt = new Date().toISOString();
     this.persistStore();
     return { checkedChains: activeChains.length, alertsCreated, backupCreated };
+    })();
+
+    this.automationInFlight = run;
+    try {
+      return await run;
+    } finally {
+      this.automationInFlight = null;
+    }
   }
 
   updateChecklistItem(itemId: string, checked: boolean, note?: string): Record<string, ChecklistItemState> {
@@ -2638,6 +2743,7 @@ class ArzRailEngineStore {
     if (!cleanTo || !cleanTo.includes('@')) {
       throw new Error('A valid recipient email address is required.');
     }
+    this.assertActionCooldown('test-mail:platform', TEST_ACTION_COOLDOWN_MS, 'sending another test email');
     const record = await sendMailViaSmtp(this.store.smtpConfig, {
       to: cleanTo,
       subject: 'ArzRail SMTP & Docker Mailserver Test',
@@ -2651,6 +2757,7 @@ class ArzRailEngineStore {
     });
     this.pushMailLog(record);
     if (record.status === 'failed') {
+      this.testActionCooldowns.delete('test-mail:platform');
       throw new Error(record.error || 'SMTP test email failed.');
     }
     return record;
@@ -2663,6 +2770,7 @@ class ArzRailEngineStore {
     if (!cleanTo || !cleanTo.includes('@')) {
       throw new Error('A valid recipient email address is required.');
     }
+    this.assertActionCooldown(`test-mail:${tenantId}`, TEST_ACTION_COOLDOWN_MS, 'sending another test email');
     const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(tenant.mailPolicy || {}) };
     const resolved = resolveTenantSmtp(
       this.store.smtpConfig,
@@ -2692,12 +2800,16 @@ class ArzRailEngineStore {
     });
     this.pushMailLog(record);
     if (record.status === 'failed') {
+      this.testActionCooldowns.delete(`test-mail:${tenantId}`);
       throw new Error(record.error || `Test email failed for ${tenant.name}.`);
     }
     return record;
   }
 
-  async requestWalletOtp(tenantId: string, email: string): Promise<{ sent: boolean; expiresInMinutes: number }> {
+  async requestWalletOtp(
+    tenantId: string,
+    email: string
+  ): Promise<{ sent: boolean; expiresInMinutes: number; resendCooldownSeconds: number; expiresAt: number }> {
     const tenant = this.store.tenants.find((t) => t.id === tenantId);
     if (!tenant) throw new Error('Tenant not found.');
 
@@ -2724,18 +2836,43 @@ class ArzRailEngineStore {
       );
     }
 
-    const code = String(crypto.randomInt(100000, 1000000));
-    const expiresMinutes = Math.min(30, Math.max(3, Math.floor(Number(mp.otpExpiryMinutes) || 10)));
+    const now = Date.now();
+    this.pruneTransientMaps(now);
+
     const key = `${tenant.id}:${cleanEmail}`;
     const existingOtp = this.pendingOtps.get(key);
-    const now = Date.now();
-    if (existingOtp && now - existingOtp.lastSentAt < 45_000) {
-      const waitSec = Math.max(1, Math.ceil((45_000 - (now - existingOtp.lastSentAt)) / 1000));
-      throw new Error(`Please wait ${waitSec}s before requesting another verification code.`);
+    if (existingOtp && now - existingOtp.lastSentAt < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.max(1, Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - existingOtp.lastSentAt)) / 1000));
+      throw new CooldownError(
+        `Please wait ${waitSec}s before requesting another verification code.`,
+        waitSec,
+        'OTP_RESEND_COOLDOWN'
+      );
     }
+
+    const acctWin = this.otpAccountWindow.get(key);
+    if (acctWin && acctWin.resetAt > now && acctWin.count >= OTP_ACCOUNT_MAX_PER_WINDOW) {
+      const waitSec = Math.max(1, Math.ceil((acctWin.resetAt - now) / 1000));
+      throw new CooldownError(
+        `Too many verification code requests for this email. Please wait ${waitSec}s before trying again.`,
+        waitSec,
+        'OTP_RATE_LIMIT'
+      );
+    }
+
+    if (this.pendingOtps.size >= MAX_TRANSIENT_AUTH_ENTRIES) {
+      const oldestKey = this.pendingOtps.keys().next().value;
+      if (oldestKey) this.pendingOtps.delete(oldestKey);
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const expiresMinutes = Math.min(30, Math.max(3, Math.floor(Number(mp.otpExpiryMinutes) || 10)));
+    const expiresAt = now + expiresMinutes * 60 * 1000;
+    const resendCooldownSeconds = Math.ceil(OTP_RESEND_COOLDOWN_MS / 1000);
+
     this.pendingOtps.set(key, {
       codeHash: crypto.createHash('sha256').update(`${key}:${code}`).digest('hex'),
-      expiresAt: now + expiresMinutes * 60 * 1000,
+      expiresAt,
       attempts: 0,
       lastSentAt: now,
     });
@@ -2769,7 +2906,12 @@ class ArzRailEngineStore {
       throw new Error(log.error || 'Failed to send verification email.');
     }
 
-    return { sent: true, expiresInMinutes: expiresMinutes };
+    this.otpAccountWindow.set(key, {
+      count: acctWin && acctWin.resetAt > now ? acctWin.count + 1 : 1,
+      resetAt: acctWin && acctWin.resetAt > now ? acctWin.resetAt : now + OTP_ACCOUNT_WINDOW_MS,
+    });
+
+    return { sent: true, expiresInMinutes: expiresMinutes, resendCooldownSeconds, expiresAt };
   }
 
   private async dispatchWebhook(
@@ -2851,6 +2993,7 @@ class ArzRailEngineStore {
     if (!tenant.webhookUrl) {
       throw new Error('Configure and save a Settlement Webhook URL first.');
     }
+    this.assertActionCooldown(`test-webhook:${tenantId}`, TEST_ACTION_COOLDOWN_MS, 'testing this webhook');
     return this.dispatchWebhook(tenant, 'ADMIN_ACTION', {
       test: true,
       message: 'ArzRail webhook connectivity & HMAC signature test event',
@@ -2901,9 +3044,11 @@ class ArzRailEngineStore {
       fromNameOverride: resolved.fromNameOverride,
       fromEmailOverride: resolved.fromEmailOverride,
       replyToOverride: resolved.replyToOverride,
-    }).then((log) => {
-      this.pushMailLog(log);
-    });
+    })
+      .then((log) => {
+        this.pushMailLog(log);
+      })
+      .catch(() => undefined);
   }
 
   private chargeSponsorTank(
@@ -4004,11 +4149,14 @@ class ArzRailEngineStore {
       headers['TRON-PRO-API-KEY'] = tronKey;
     }
 
-    const contractRes = await fetch(`${base}/wallet/getcontract`, {
+    const contractRes = await fetchWithTimeout(`${base}/wallet/getcontract`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ value: contractAddress, visible: true }),
     });
+    if (!contractRes.ok) {
+      throw new Error(`TRON RPC error (${contractRes.status}) while inspecting ${contractAddress}.`);
+    }
     const contractData = (await contractRes.json()) as { bytecode?: string };
     if (!contractData?.bytecode || contractData.bytecode.length < 4) {
       throw new Error(`No TRC-20 smart contract found at ${contractAddress} on ${chain.name}.`);
@@ -4024,7 +4172,7 @@ class ArzRailEngineStore {
 
     const callTronView = async <T,>(fn: string, fallback: T): Promise<T> => {
       try {
-        const res = await fetch(`${base}/wallet/triggerconstantcontract`, {
+        const res = await fetchWithTimeout(`${base}/wallet/triggerconstantcontract`, {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -4035,6 +4183,7 @@ class ArzRailEngineStore {
             visible: true,
           }),
         });
+        if (!res.ok) return fallback;
         const data = (await res.json()) as { constant_result?: string[]; result?: { result?: boolean } };
         const hex = data?.constant_result?.[0];
         if (!hex) return fallback;
@@ -4297,6 +4446,12 @@ class ArzRailEngineStore {
     }
     if (input.purpose === 'passkey-auth' && !ap.allowPasskey) {
       throw new Error(`Passkey sign-in is disabled for ${tenant.name}.`);
+    }
+
+    this.pruneTransientMaps();
+    if (this.pendingAuthChallenges.size >= MAX_TRANSIENT_AUTH_ENTRIES) {
+      const oldestKey = this.pendingAuthChallenges.keys().next().value;
+      if (oldestKey) this.pendingAuthChallenges.delete(oldestKey);
     }
 
     const challengeId = `chl_${crypto.randomBytes(12).toString('hex')}`;
@@ -4783,7 +4938,7 @@ class ArzRailEngineStore {
       if (tronKey) {
         headers['TRON-PRO-API-KEY'] = tronKey;
       }
-      const res = await fetch(`${base}/v1/accounts/${encodeURIComponent(wallet.smartAccountAddress)}`, { headers });
+      const res = await fetchWithTimeout(`${base}/v1/accounts/${encodeURIComponent(wallet.smartAccountAddress)}`, { headers });
       if (res.ok) {
         const data = (await res.json()) as {
           data?: Array<{ balance?: number; trc20?: Array<Record<string, string>> }>;
@@ -5109,175 +5264,184 @@ class ArzRailEngineStore {
   }): Promise<{ escrow: EscrowRecord; eip712DigestVerified: boolean; recoveredSigner: string }> {
     const escrow = this.store.escrows.find((e) => e.id === input.escrowId || e.escrowIdBytes32 === input.escrowId);
     if (!escrow) throw new Error('Escrow position not found.');
-    if (escrow.status !== 'LOCKED') throw new Error(`Escrow is already ${escrow.status}.`);
-    if (Math.floor(Date.now() / 1000) > escrow.deadline) {
-      throw new Error('Escrow settlement authorization deadline has expired.');
+    if (this.settlingEscrows.has(escrow.id)) {
+      throw new Error('Escrow settlement is already in progress.');
     }
-    if (!isValidChainAddress(input.recipientAddress, escrow.vmType)) {
-      throw new Error(
+    this.settlingEscrows.add(escrow.id);
+
+    try {
+      if (escrow.status !== 'LOCKED') throw new Error(`Escrow is already ${escrow.status}.`);
+      if (Math.floor(Date.now() / 1000) > escrow.deadline) {
+        throw new Error('Escrow settlement authorization deadline has expired.');
+      }
+      if (!isValidChainAddress(input.recipientAddress, escrow.vmType)) {
+        throw new Error(
+          escrow.vmType === 'TRON'
+            ? 'Invalid TRON recipient address (must start with T).'
+            : 'Invalid recipient EVM address.'
+        );
+      }
+
+      const payoutAmount = Number(input.payoutAmount);
+      if (!Number.isFinite(payoutAmount) || payoutAmount <= 0 || payoutAmount > escrow.amount) {
+        throw new Error(`Payout must be between 0 and ${escrow.amount} ${escrow.tokenSymbol}.`);
+      }
+
+      const token = this.store.tokens.find((t) => t.id === escrow.tokenId);
+      const chain = this.getChain(escrow.chainId);
+      const tenant = this.store.tenants.find((t) => t.id === escrow.tenantId);
+      if (!token || !chain || !tenant) throw new Error('Associated token, chain, or tenant not found.');
+
+      const recipientDisplay = normalizeChainAddress(input.recipientAddress, escrow.vmType);
+      const recipientEvmHex =
         escrow.vmType === 'TRON'
-          ? 'Invalid TRON recipient address (must start with T).'
-          : 'Invalid recipient EVM address.'
-      );
-    }
+          ? tronToEvmHex(recipientDisplay) || checksum('0x0000000000000000000000000000000000000001')
+          : recipientDisplay;
+      const tokenEvmHex =
+        escrow.vmType === 'TRON'
+          ? tronToEvmHex(token.contractAddress) || checksum('0x0000000000000000000000000000000000000001')
+          : token.contractAddress;
+      const routerEvmHex =
+        escrow.vmType === 'TRON'
+          ? tronToEvmHex(chain.escrowRouterAddress) || checksum('0x0000000000000000000000000000000000000001')
+          : chain.escrowRouterAddress;
 
-    const payoutAmount = Number(input.payoutAmount);
-    if (!Number.isFinite(payoutAmount) || payoutAmount <= 0 || payoutAmount > escrow.amount) {
-      throw new Error(`Payout must be between 0 and ${escrow.amount} ${escrow.tokenSymbol}.`);
-    }
+      const scaledPayout = ethers.parseUnits(payoutAmount.toString(), token.decimals);
 
-    const token = this.store.tokens.find((t) => t.id === escrow.tokenId);
-    const chain = this.getChain(escrow.chainId);
-    const tenant = this.store.tenants.find((t) => t.id === escrow.tenantId);
-    if (!token || !chain || !tenant) throw new Error('Associated token, chain, or tenant not found.');
+      const domain = {
+        name: escrow.vmType === 'TRON' ? 'ArzRailTronEscrow' : 'ArzRailEscrowRouter',
+        version: '1',
+        chainId: chain.chainId,
+        verifyingContract: routerEvmHex,
+      };
 
-    const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'escrow');
+      const types = {
+        EscrowSettlement: [
+          { name: 'escrowId', type: 'bytes32' },
+          { name: 'token', type: 'address' },
+          { name: 'recipient', type: 'address' },
+          { name: 'amount', type: 'uint256' },
+          { name: 'nonce', type: 'uint256' },
+          { name: 'deadline', type: 'uint256' },
+        ],
+      };
 
-    const recipientDisplay = normalizeChainAddress(input.recipientAddress, escrow.vmType);
-    const recipientEvmHex =
-      escrow.vmType === 'TRON'
-        ? tronToEvmHex(recipientDisplay) || checksum('0x0000000000000000000000000000000000000001')
-        : recipientDisplay;
-    const tokenEvmHex =
-      escrow.vmType === 'TRON'
-        ? tronToEvmHex(token.contractAddress) || checksum('0x0000000000000000000000000000000000000001')
-        : token.contractAddress;
-    const routerEvmHex =
-      escrow.vmType === 'TRON'
-        ? tronToEvmHex(chain.escrowRouterAddress) || checksum('0x0000000000000000000000000000000000000001')
-        : chain.escrowRouterAddress;
+      const value = {
+        escrowId: escrow.escrowIdBytes32,
+        token: tokenEvmHex,
+        recipient: recipientEvmHex,
+        amount: scaledPayout,
+        nonce: BigInt(escrow.nonce),
+        deadline: BigInt(escrow.deadline),
+      };
 
-    const scaledPayout = ethers.parseUnits(payoutAmount.toString(), token.decimals);
+      const activeSigner = this.getActiveEscrowSigner().wallet;
+      const signature = await activeSigner.signTypedData(domain, types, value);
+      const recoveredSigner = ethers.verifyTypedData(domain, types, value, signature);
+      const eip712DigestVerified = recoveredSigner.toLowerCase() === activeSigner.address.toLowerCase();
 
-    const domain = {
-      name: escrow.vmType === 'TRON' ? 'ArzRailTronEscrow' : 'ArzRailEscrowRouter',
-      version: '1',
-      chainId: chain.chainId,
-      verifyingContract: routerEvmHex,
-    };
+      if (!eip712DigestVerified) {
+        throw new Error('Typed-data signature verification mismatch.');
+      }
 
-    const types = {
-      EscrowSettlement: [
-        { name: 'escrowId', type: 'bytes32' },
-        { name: 'token', type: 'address' },
-        { name: 'recipient', type: 'address' },
-        { name: 'amount', type: 'uint256' },
-        { name: 'nonce', type: 'uint256' },
-        { name: 'deadline', type: 'uint256' },
-      ],
-    };
+      const feeSponsoredUsd = this.chargeSponsorTank(tenant, chain, 'escrow');
 
-    const value = {
-      escrowId: escrow.escrowIdBytes32,
-      token: tokenEvmHex,
-      recipient: recipientEvmHex,
-      amount: scaledPayout,
-      nonce: BigInt(escrow.nonce),
-      deadline: BigInt(escrow.deadline),
-    };
+      escrow.recipientAddress = recipientDisplay;
+      escrow.payoutAmount = payoutAmount;
+      escrow.signature = signature;
+      escrow.status = 'SETTLED';
+      escrow.settledAt = new Date().toISOString();
 
-    const activeSigner = this.getActiveEscrowSigner().wallet;
-    const signature = await activeSigner.signTypedData(domain, types, value);
-    const recoveredSigner = ethers.verifyTypedData(domain, types, value, signature);
-    const eip712DigestVerified = recoveredSigner.toLowerCase() === activeSigner.address.toLowerCase();
+      let executionMode: 'on-chain' | 'ledger-settlement' = 'ledger-settlement';
+      let finalTxHash = deterministicTxHash(`escrow-settle:${escrow.escrowIdBytes32}:${recipientDisplay}`);
 
-    if (!eip712DigestVerified) {
-      throw new Error('Typed-data signature verification mismatch.');
-    }
-
-    escrow.recipientAddress = recipientDisplay;
-    escrow.payoutAmount = payoutAmount;
-    escrow.signature = signature;
-    escrow.status = 'SETTLED';
-    escrow.settledAt = new Date().toISOString();
-
-    let executionMode: 'on-chain' | 'ledger-settlement' = 'ledger-settlement';
-    let finalTxHash = deterministicTxHash(`escrow-settle:${escrow.escrowIdBytes32}:${recipientDisplay}`);
-
-    // Use per-chain admin-managed fee wallet (falling back to RELAYER_PRIVATE_KEY env var) when broadcasting live
-    const rawRelayerKey = this.getEffectiveRelayerKey(chain.chainId);
-    if (
-      chain.vmType === 'EVM' &&
-      rawRelayerKey &&
-      /^0x[0-9a-fA-F]{64}$/.test(rawRelayerKey) &&
-      isSafeWebhookUrl(chain.rpcUrl)
-    ) {
-      try {
-        const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true, batchMaxCount: 1 });
-        const routerCode = await provider.getCode(chain.escrowRouterAddress);
-        if (routerCode && routerCode !== '0x') {
-          const signerWallet = new ethers.Wallet(rawRelayerKey, provider);
-          const routerContract = new ethers.Contract(
-            chain.escrowRouterAddress,
-            [
-              'function escrows(bytes32) view returns (bytes32 escrowId,string tenantId,address token,address depositor,address verifierSigner,uint256 amount,uint64 expiresAt,uint8 status)',
-              'function settleEscrow(bytes32 escrowId,address recipient,uint256 payoutAmount,uint256 nonce,uint256 deadline,bytes signature) external',
-            ],
-            signerWallet
-          );
-          const pos = (await routerContract.escrows(escrow.escrowIdBytes32)) as { status: bigint };
-          if (Number(pos.status) === 1) {
-            const tx = await routerContract.settleEscrow(
-              escrow.escrowIdBytes32,
-              recipientEvmHex,
-              scaledPayout,
-              BigInt(escrow.nonce),
-              BigInt(escrow.deadline),
-              signature
+      // Use per-chain admin-managed fee wallet (falling back to RELAYER_PRIVATE_KEY env var) when broadcasting live
+      const rawRelayerKey = this.getEffectiveRelayerKey(chain.chainId);
+      if (
+        chain.vmType === 'EVM' &&
+        rawRelayerKey &&
+        /^0x[0-9a-fA-F]{64}$/.test(rawRelayerKey) &&
+        isSafeWebhookUrl(chain.rpcUrl)
+      ) {
+        try {
+          const provider = new ethers.JsonRpcProvider(chain.rpcUrl, chain.chainId, { staticNetwork: true, batchMaxCount: 1 });
+          const routerCode = await provider.getCode(chain.escrowRouterAddress);
+          if (routerCode && routerCode !== '0x') {
+            const signerWallet = new ethers.Wallet(rawRelayerKey, provider);
+            const routerContract = new ethers.Contract(
+              chain.escrowRouterAddress,
+              [
+                'function escrows(bytes32) view returns (bytes32 escrowId,string tenantId,address token,address depositor,address verifierSigner,uint256 amount,uint64 expiresAt,uint8 status)',
+                'function settleEscrow(bytes32 escrowId,address recipient,uint256 payoutAmount,uint256 nonce,uint256 deadline,bytes signature) external',
+              ],
+              signerWallet
             );
-            const receipt = await tx.wait();
-            if (receipt?.hash) {
-              finalTxHash = receipt.hash;
-              executionMode = 'on-chain';
+            const pos = (await routerContract.escrows(escrow.escrowIdBytes32)) as { status: bigint };
+            if (Number(pos.status) === 1) {
+              const tx = await routerContract.settleEscrow(
+                escrow.escrowIdBytes32,
+                recipientEvmHex,
+                scaledPayout,
+                BigInt(escrow.nonce),
+                BigInt(escrow.deadline),
+                signature
+              );
+              const receipt = await tx.wait();
+              if (receipt?.hash) {
+                finalTxHash = receipt.hash;
+                executionMode = 'on-chain';
+              }
             }
           }
+        } catch {
+          // Fallback to signed ledger settlement if RPC call or relayer gas balance fails
         }
-      } catch {
-        // Fallback to signed ledger settlement if RPC call or relayer gas balance fails
       }
-    }
 
-    escrow.txHash = finalTxHash;
-    escrow.executionMode = executionMode;
+      escrow.txHash = finalTxHash;
+      escrow.executionMode = executionMode;
 
-    const recipientWallet = this.store.wallets.find(
-      (w) => w.smartAccountAddress.toLowerCase() === recipientDisplay.toLowerCase()
-    );
-    if (recipientWallet) {
-      recipientWallet.tokenBalances[token.id] = Number(((recipientWallet.tokenBalances[token.id] || 0) + payoutAmount).toFixed(4));
-    }
-
-    const remainder = escrow.amount - payoutAmount;
-    if (remainder > 0) {
-      const depositorWallet = this.store.wallets.find(
-        (w) => w.smartAccountAddress.toLowerCase() === escrow.depositorAddress.toLowerCase()
+      const recipientWallet = this.store.wallets.find(
+        (w) => w.smartAccountAddress.toLowerCase() === recipientDisplay.toLowerCase()
       );
-      if (depositorWallet) {
-        depositorWallet.tokenBalances[token.id] = Number(((depositorWallet.tokenBalances[token.id] || 0) + remainder).toFixed(4));
+      if (recipientWallet) {
+        recipientWallet.tokenBalances[token.id] = Number(((recipientWallet.tokenBalances[token.id] || 0) + payoutAmount).toFixed(4));
       }
+
+      const remainder = escrow.amount - payoutAmount;
+      if (remainder > 0) {
+        const depositorWallet = this.store.wallets.find(
+          (w) => w.smartAccountAddress.toLowerCase() === escrow.depositorAddress.toLowerCase()
+        );
+        if (depositorWallet) {
+          depositorWallet.tokenBalances[token.id] = Number(((depositorWallet.tokenBalances[token.id] || 0) + remainder).toFixed(4));
+        }
+      }
+
+      this.pushEvent({
+        type: 'ESCROW_SETTLED',
+        chainId: chain.chainId,
+        tenantId: escrow.tenantId,
+        summary: `${escrow.vmType === 'TRON' ? 'TIP-712' : 'EIP-712'} Settled ${payoutAmount} ${escrow.tokenSymbol} → ${recipientDisplay.slice(0, 8)}... (${escrow.id})`,
+        txHash: escrow.txHash,
+        feeSponsoredUsd,
+        executionMode,
+      });
+      void this.dispatchWebhook(tenant, 'ESCROW_SETTLED', {
+        escrowId: escrow.id,
+        recipient: recipientDisplay,
+        payoutAmount,
+        symbol: escrow.tokenSymbol,
+        executionMode,
+        txHash: escrow.txHash,
+        signature: escrow.signature,
+      });
+      this.persistStore();
+
+      return { escrow, eip712DigestVerified, recoveredSigner };
+    } finally {
+      this.settlingEscrows.delete(escrow.id);
     }
-
-    this.pushEvent({
-      type: 'ESCROW_SETTLED',
-      chainId: chain.chainId,
-      tenantId: escrow.tenantId,
-      summary: `${escrow.vmType === 'TRON' ? 'TIP-712' : 'EIP-712'} Settled ${payoutAmount} ${escrow.tokenSymbol} → ${recipientDisplay.slice(0, 8)}... (${escrow.id})`,
-      txHash: escrow.txHash,
-      feeSponsoredUsd,
-      executionMode,
-    });
-    void this.dispatchWebhook(tenant, 'ESCROW_SETTLED', {
-      escrowId: escrow.id,
-      recipient: recipientDisplay,
-      payoutAmount,
-      symbol: escrow.tokenSymbol,
-      executionMode,
-      txHash: escrow.txHash,
-      signature: escrow.signature,
-    });
-    this.persistStore();
-
-    return { escrow, eip712DigestVerified, recoveredSigner };
   }
 
   getWalletBalanceForApi(tenantId: string, walletAddress: string) {
@@ -5865,33 +6029,39 @@ class ArzRailEngineStore {
     messagingEndpoint?: string;
     deployOnChain?: boolean;
   }): Promise<{ cluster: OmnichainCluster; audit: OmnichainSupplyAudit }> {
-    const cluster = this.store.omnichainClusters.find((c) => c.id === input.clusterId);
-    if (!cluster) throw new Error('Omnichain cluster not found.');
-
-    const targetChain = this.getChain(input.chainId);
-    if (!targetChain) throw new Error('Target expansion chain not found.');
-    if (targetChain.status === 'paused') {
-      throw new Error(`Target chain ${targetChain.name} is paused. Activate it in Chains & Adapters first.`);
+    const lockKey = `${input.clusterId}:${input.chainId}`;
+    if (this.expandingClusters.has(lockKey)) {
+      throw new Error('Chain expansion is already in progress for this route.');
     }
-    if (cluster.deployments.some((d) => d.chainId === targetChain.chainId)) {
-      throw new Error(`${cluster.symbol} is already wired to ${targetChain.name}.`);
-    }
+    this.expandingClusters.add(lockKey);
+    try {
+      const cluster = this.store.omnichainClusters.find((c) => c.id === input.clusterId);
+      if (!cluster) throw new Error('Omnichain cluster not found.');
 
-    const homeDep = cluster.deployments.find((d) => d.role === 'home');
-    if (!homeDep) throw new Error('Cluster is missing its canonical Home Chain deployment.');
+      const targetChain = this.getChain(input.chainId);
+      if (!targetChain) throw new Error('Target expansion chain not found.');
+      if (targetChain.status === 'paused') {
+        throw new Error(`Target chain ${targetChain.name} is paused. Activate it in Chains & Adapters first.`);
+      }
+      if (cluster.deployments.some((d) => d.chainId === targetChain.chainId)) {
+        throw new Error(`${cluster.symbol} is already wired to ${targetChain.name}.`);
+      }
 
-    const dailyCap = Math.max(
-      0,
-      input.dailyCap !== undefined ? Number(input.dailyCap) : cluster.defaultDailyCap
-    );
-    if (!Number.isFinite(dailyCap)) throw new Error('Daily cap must be a valid non-negative number.');
+      const homeDep = cluster.deployments.find((d) => d.role === 'home');
+      if (!homeDep) throw new Error('Cluster is missing its canonical Home Chain deployment.');
 
-    const domainId = resolveChainDomainId(targetChain, input.domainId);
-    const messagingEndpoint = this.frameworkEndpointForChain(
-      targetChain,
-      cluster.framework,
-      input.messagingEndpoint
-    );
+      const dailyCap = Math.max(
+        0,
+        input.dailyCap !== undefined ? Number(input.dailyCap) : cluster.defaultDailyCap
+      );
+      if (!Number.isFinite(dailyCap)) throw new Error('Daily cap must be a valid non-negative number.');
+
+      const domainId = resolveChainDomainId(targetChain, input.domainId);
+      const messagingEndpoint = this.frameworkEndpointForChain(
+        targetChain,
+        cluster.framework,
+        input.messagingEndpoint
+      );
 
     let satelliteAddress: string;
     let deployTxHash: string;
@@ -6076,6 +6246,9 @@ class ArzRailEngineStore {
     this.persistStore();
 
     return { cluster, audit: this.auditOmnichainSupply(cluster.id) };
+    } finally {
+      this.expandingClusters.delete(lockKey);
+    }
   }
 
   updateOmnichainDeployment(input: {
@@ -6352,8 +6525,14 @@ class ArzRailEngineStore {
     results: OmnichainPeerWireResult[];
     audit: OmnichainSupplyAudit;
   }> {
+    if (this.wiringClusters.has(clusterId)) {
+      throw new Error('Peer wiring is already running for this omnichain cluster.');
+    }
     const cluster = this.store.omnichainClusters.find((c) => c.id === clusterId);
     if (!cluster) throw new Error('Omnichain cluster not found.');
+
+    this.wiringClusters.add(clusterId);
+    try {
 
     const results: OmnichainPeerWireResult[] = [];
     for (const a of cluster.deployments) {
@@ -6429,6 +6608,9 @@ class ArzRailEngineStore {
     cluster.updatedAt = new Date().toISOString();
     this.persistStore();
     return { cluster, results, audit: this.auditOmnichainSupply(cluster.id) };
+    } finally {
+      this.wiringClusters.delete(clusterId);
+    }
   }
 
   async syncOmnichainOnChain(clusterId: string): Promise<{

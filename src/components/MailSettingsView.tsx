@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Mail,
   Check,
@@ -10,7 +10,7 @@ import {
   Globe,
   RotateCcw,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import type { DomainDiagnosticsResult, PlatformSnapshot, SmtpPublicConfig } from '../types';
 
 interface MailSettingsViewProps {
@@ -74,11 +74,31 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [testingMail, setTestingMail] = useState(false);
+  const [testMailCooldownUntilByScope, setTestMailCooldownUntilByScope] = useState<Record<string, number>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const testMailLockRef = useRef(false);
   const [dnsBusy, setDnsBusy] = useState(false);
   const [dnsResult, setDnsResult] = useState<DomainDiagnosticsResult | null>(null);
+
+  const testCooldownUntil = testMailCooldownUntilByScope[scope] || 0;
+  const testCooldownRemainingSec = Math.max(0, Math.ceil((testCooldownUntil - nowMs) / 1000));
+
+  useEffect(() => {
+    const active = Object.values(testMailCooldownUntilByScope).some((until) => until > nowMs);
+    if (!active) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [testMailCooldownUntilByScope, nowMs]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setEnabled(activeCfg.enabled);
@@ -235,21 +255,36 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
 
   const handleSendTest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (testMailLockRef.current || testCooldownRemainingSec > 0) return;
+    testMailLockRef.current = true;
     setTestingMail(true);
     setError(null);
     setStatusMsg(null);
+    const activeScope = scope;
     try {
       const res = selectedTenant
         ? await api.sendTenantTestMail(selectedTenant.id, testTo)
         : await api.sendTestMail(testTo);
       onSnapshot(res.snapshot);
+      const now = Date.now();
+      setNowMs(now);
+      setTestMailCooldownUntilByScope((prev) => ({ ...prev, [activeScope]: now + 10_000 }));
       setStatusMsg(
         `Test email delivered to ${res.record.to}${selectedTenant ? ` (${res.record.smtpScope === 'tenant' ? 'dedicated tenant SMTP' : 'platform SMTP fallback'})` : ''}.`
       );
       setTestTo('');
     } catch (err) {
+      if (err instanceof ApiError && err.retryAfterSeconds) {
+        const now = Date.now();
+        setNowMs(now);
+        setTestMailCooldownUntilByScope((prev) => ({
+          ...prev,
+          [activeScope]: now + err.retryAfterSeconds! * 1000,
+        }));
+      }
       setError(err instanceof Error ? err.message : 'Failed to send test email.');
     } finally {
+      testMailLockRef.current = false;
       setTestingMail(false);
     }
   };
@@ -257,7 +292,8 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
   const handleCopyCmd = () => {
     navigator.clipboard.writeText(dockerSetupCmd);
     setCopiedCmd(true);
-    setTimeout(() => setCopiedCmd(false), 1500);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedCmd(false), 1500);
   };
 
   const handleCheckMailDns = async () => {
@@ -601,11 +637,15 @@ export const MailSettingsView: React.FC<MailSettingsViewProps> = ({
             </div>
             <button
               type="submit"
-              disabled={testingMail}
-              className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              disabled={testingMail || testCooldownRemainingSec > 0}
+              className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed tabular-nums"
             >
               <Send className="w-4 h-4" />
-              {testingMail ? 'Sending...' : 'Send Test Email'}
+              {testingMail
+                ? 'Sending...'
+                : testCooldownRemainingSec > 0
+                  ? `Wait ${testCooldownRemainingSec}s before next test`
+                  : 'Send Test Email'}
             </button>
           </form>
 

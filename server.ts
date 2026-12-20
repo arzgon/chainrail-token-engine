@@ -4,7 +4,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { chainEngine } from './server/chainEngine.ts';
+import { chainEngine, CooldownError } from './server/chainEngine.ts';
 import { runDomainDiagnostics } from './server/dnsDiagnostics.ts';
 
 dotenv.config();
@@ -138,6 +138,26 @@ async function startServer() {
   const ADMIN_PASSCODE_MAX_FAILURES = 5;
   const ADMIN_PASSCODE_WINDOW_MS = 15 * 60 * 1000;
 
+  const sendErrorResponse = (
+    res: Response,
+    err: unknown,
+    defaultStatus: number,
+    fallbackMsg: string
+  ): void => {
+    if (err instanceof CooldownError) {
+      res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      res.status(429).json({
+        error: err.message,
+        retryAfterSeconds: err.retryAfterSeconds,
+        code: err.code,
+      });
+      return;
+    }
+    res.status(defaultStatus).json({
+      error: err instanceof Error ? err.message : fallbackMsg,
+    });
+  };
+
   const verifyPasscodeWithLimit = (
     req: Request,
     res: Response,
@@ -148,9 +168,13 @@ async function startServer() {
     const now = Date.now();
     const record = adminPasscodeFailures.get(key);
     if (record && record.resetAt > now && record.count >= ADMIN_PASSCODE_MAX_FAILURES) {
-      const waitMin = Math.max(1, Math.ceil((record.resetAt - now) / 60000));
+      const retryAfterSeconds = Math.max(1, Math.ceil((record.resetAt - now) / 1000));
+      const waitMin = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
       res.status(429).json({
         error: `Too many incorrect passcode attempts. Try again in ${waitMin} minute${waitMin === 1 ? '' : 's'}.`,
+        retryAfterSeconds,
+        code: 'PASSCODE_LOCKED',
       });
       return false;
     }
@@ -266,7 +290,7 @@ async function startServer() {
       const record = await chainEngine.sendTestMail(String(req.body?.to || ''));
       res.json({ record, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send test email.' });
+      sendErrorResponse(res, err, 400, 'Failed to send test email.');
     }
   });
 
@@ -742,7 +766,7 @@ async function startServer() {
       const record = await chainEngine.sendTestWebhook(String(req.params.tenantId));
       res.json({ record, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Webhook test failed.' });
+      sendErrorResponse(res, err, 400, 'Webhook test failed.');
     }
   });
 
@@ -810,7 +834,7 @@ async function startServer() {
       );
       res.json({ record, snapshot: chainEngine.getSnapshot() });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Tenant test email failed.' });
+      sendErrorResponse(res, err, 400, 'Tenant test email failed.');
     }
   });
 
@@ -1042,6 +1066,8 @@ async function startServer() {
   });
 
   const otpRequestTracker = new Map<string, { count: number; resetAt: number }>();
+  const challengeRequestTracker = new Map<string, { count: number; resetAt: number }>();
+  const walletAuthFailures = new Map<string, { count: number; resetAt: number }>();
   const resolveWebAuthnContext = (req: Request): { rpId: string; allowedOrigins: string[] } => {
     const rawHost = String(
       (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || 'localhost'
@@ -1079,8 +1105,12 @@ async function startServer() {
       const now = Date.now();
       const entry = otpRequestTracker.get(rateKey);
       if (entry && entry.resetAt > now && entry.count >= 5) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSeconds));
         res.status(429).json({
-          error: 'Too many OTP requests. Please wait a few minutes before trying again.',
+          error: `Too many OTP requests. Please wait ${retryAfterSeconds}s before trying again.`,
+          retryAfterSeconds,
+          code: 'OTP_IP_RATE_LIMIT',
         });
         return;
       }
@@ -1091,12 +1121,30 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send verification code.' });
+      sendErrorResponse(res, err, 400, 'Failed to send verification code.');
     }
   });
 
   app.post('/api/v1/wallet/challenge', (req: Request, res: Response) => {
     try {
+      const now = Date.now();
+      const ipKey = req.ip || 'unknown';
+      const cEntry = challengeRequestTracker.get(ipKey);
+      if (cEntry && cEntry.resetAt > now && cEntry.count >= 25) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((cEntry.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.status(429).json({
+          error: `Too many challenge requests. Try again in ${retryAfterSeconds}s.`,
+          retryAfterSeconds,
+          code: 'CHALLENGE_RATE_LIMIT',
+        });
+        return;
+      }
+      challengeRequestTracker.set(ipKey, {
+        count: cEntry && cEntry.resetAt > now ? cEntry.count + 1 : 1,
+        resetAt: cEntry && cEntry.resetAt > now ? cEntry.resetAt : now + 5 * 60 * 1000,
+      });
+
       const purposeRaw = String(req.body?.purpose || '');
       if (purposeRaw !== 'browser-wallet' && purposeRaw !== 'passkey-auth') {
         res.status(400).json({ error: 'Invalid authentication challenge purpose.' });
@@ -1194,6 +1242,22 @@ async function startServer() {
   });
 
   app.post('/api/v1/wallet/auth', async (req: Request, res: Response) => {
+    const tenantId = String(req.body?.tenantId || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const authFailKey = `${req.ip || 'unknown'}:${tenantId}:${email}`;
+    const now = Date.now();
+    const failEntry = walletAuthFailures.get(authFailKey);
+    if (failEntry && failEntry.resetAt > now && failEntry.count >= 10) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((failEntry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: `Too many failed sign-in attempts. Please wait ${retryAfterSeconds}s before trying again.`,
+        retryAfterSeconds,
+        code: 'WALLET_AUTH_RATE_LIMIT',
+      });
+      return;
+    }
+
     try {
       const authHeader = req.headers.authorization || '';
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -1208,6 +1272,7 @@ async function startServer() {
         ...(req.body || {}),
         trustedPartnerApiCall,
       });
+      walletAuthFailures.delete(authFailKey);
       const walletToken = issueWalletSessionToken(wallet.tenantId, wallet.email);
       const portfolio = await chainEngine.syncUserPortfolio({
         tenantId: wallet.tenantId,
@@ -1222,6 +1287,12 @@ async function startServer() {
         portal: chainEngine.getPublicPortalSnapshot(matched?.id || null),
       });
     } catch (err) {
+      const failNow = Date.now();
+      const cur = walletAuthFailures.get(authFailKey);
+      walletAuthFailures.set(authFailKey, {
+        count: cur && cur.resetAt > failNow ? cur.count + 1 : 1,
+        resetAt: cur && cur.resetAt > failNow ? cur.resetAt : failNow + 15 * 60 * 1000,
+      });
       res.status(401).json({ error: err instanceof Error ? err.message : 'Wallet authentication failed.' });
     }
   });
@@ -1523,8 +1594,33 @@ async function startServer() {
   }, 60 * 1000);
   automationTimer.unref();
 
+  const sessionCleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [k, s] of activeAdminSessions.entries()) {
+      if (s.expiresAt < now) activeAdminSessions.delete(k);
+    }
+    for (const [k, s] of activeWalletSessions.entries()) {
+      if (s.expiresAt < now) activeWalletSessions.delete(k);
+    }
+    for (const [k, v] of adminPasscodeFailures.entries()) {
+      if (v.resetAt <= now) adminPasscodeFailures.delete(k);
+    }
+    for (const [k, v] of otpRequestTracker.entries()) {
+      if (v.resetAt <= now) otpRequestTracker.delete(k);
+    }
+    for (const [k, v] of challengeRequestTracker.entries()) {
+      if (v.resetAt <= now) challengeRequestTracker.delete(k);
+    }
+    for (const [k, v] of walletAuthFailures.entries()) {
+      if (v.resetAt <= now) walletAuthFailures.delete(k);
+    }
+    chainEngine.pruneTransientMaps(now);
+  }, 5 * 60 * 1000);
+  sessionCleanupTimer.unref();
+
   const stop = () => {
     clearInterval(automationTimer);
+    clearInterval(sessionCleanupTimer);
     server.close();
   };
   process.on('SIGTERM', stop);

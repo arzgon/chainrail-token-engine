@@ -46,11 +46,29 @@ export function setWalletSessionToken(token: string | null): void {
   walletSessionToken = token;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly retryAfterSeconds?: number;
+  readonly code?: string;
+
+  constructor(
+    message: string,
+    status: number,
+    opts?: { retryAfterSeconds?: number; code?: string }
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.retryAfterSeconds = opts?.retryAfterSeconds;
+    this.code = opts?.code;
+  }
+}
+
 async function request<T>(
   url: string,
-  options?: RequestInit & { omitAdminAuth?: boolean }
+  options?: RequestInit & { omitAdminAuth?: boolean; timeoutMs?: number }
 ): Promise<T> {
-  const { omitAdminAuth, ...fetchOpts } = options || {};
+  const { omitAdminAuth, timeoutMs = 45_000, ...fetchOpts } = options || {};
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -60,16 +78,72 @@ async function request<T>(
   if (walletSessionToken) {
     headers['X-Wallet-Token'] = walletSessionToken;
   }
-  const res = await fetch(url, {
-    ...fetchOpts,
-    headers: {
-      ...headers,
-      ...(fetchOpts?.headers as Record<string, string> | undefined),
-    },
-  });
-  const data = await res.json();
+
+  const controller = new AbortController();
+  const externalSignal = fetchOpts.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...fetchOpts,
+      signal: controller.signal,
+      headers: {
+        ...headers,
+        ...(fetchOpts?.headers as Record<string, string> | undefined),
+      },
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('Request timed out. Check your connection and try again.', 408, {
+        code: 'REQUEST_TIMEOUT',
+      });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  const rawText = await res.text();
+  let data: Record<string, unknown> = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      if (!res.ok) {
+        throw new ApiError(`Request failed (${res.status})`, res.status);
+      }
+      throw new ApiError('Received unexpected response format from server.', res.status);
+    }
+  }
+
   if (!res.ok) {
-    throw new Error(data?.error || `Request failed (${res.status})`);
+    const retryHeader = res.headers.get('Retry-After');
+    const parsedRetry =
+      typeof data?.retryAfterSeconds === 'number'
+        ? data.retryAfterSeconds
+        : retryHeader && /^\d+$/.test(retryHeader)
+          ? Number(retryHeader)
+          : undefined;
+    throw new ApiError(
+      (typeof data?.error === 'string' && data.error) || `Request failed (${res.status})`,
+      res.status,
+      {
+        retryAfterSeconds: parsedRetry,
+        code: typeof data?.code === 'string' ? data.code : undefined,
+      }
+    );
   }
   return data as T;
 }
@@ -376,7 +450,7 @@ export const api = {
   deployPlatformContracts: (chainId: number) =>
     request<{ result: DeployContractsResult; snapshot: PlatformSnapshot }>(
       `/api/v1/chains/${chainId}/deploy-contracts`,
-      { method: 'POST' }
+      { method: 'POST', timeoutMs: 180_000 }
     ),
 
   deployTokenOnChain: (payload: {
@@ -391,6 +465,7 @@ export const api = {
   }) =>
     request<{ token: DeployedToken; snapshot: PlatformSnapshot }>('/api/v1/tokens/deploy-onchain', {
       method: 'POST',
+      timeoutMs: 120_000,
       body: JSON.stringify(payload),
     }),
 
@@ -547,6 +622,7 @@ export const api = {
       `/api/v1/tokens/${tokenId}/fund-pool-onchain`,
       {
         method: 'POST',
+        timeoutMs: 120_000,
         body: JSON.stringify(payload),
       }
     ),
@@ -633,7 +709,12 @@ export const api = {
     }),
 
   requestWalletOtp: (payload: { tenantId: string; email: string }) =>
-    request<{ sent: boolean; expiresInMinutes: number }>('/api/v1/wallet/request-otp', {
+    request<{
+      sent: boolean;
+      expiresInMinutes: number;
+      resendCooldownSeconds?: number;
+      expiresAt?: number;
+    }>('/api/v1/wallet/request-otp', {
       method: 'POST',
       omitAdminAuth: true,
       body: JSON.stringify(payload),
@@ -912,6 +993,7 @@ export const api = {
       '/api/v1/omnichain/clusters',
       {
         method: 'POST',
+        timeoutMs: 120_000,
         body: JSON.stringify(payload),
       }
     ),
@@ -931,6 +1013,7 @@ export const api = {
       `/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/expand`,
       {
         method: 'POST',
+        timeoutMs: 120_000,
         body: JSON.stringify(payload),
       }
     ),
@@ -984,6 +1067,7 @@ export const api = {
       snapshot: PlatformSnapshot;
     }>(`/api/v1/omnichain/clusters/${encodeURIComponent(clusterId)}/wire-peers`, {
       method: 'POST',
+      timeoutMs: 180_000,
     }),
 
   syncOmnichainOnChain: (clusterId: string) =>

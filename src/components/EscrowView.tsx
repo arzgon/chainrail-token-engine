@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Lock, CheckCircle2, ShieldCheck, ExternalLink } from 'lucide-react';
 import { api } from '../api';
 import type { EscrowRecord, PlatformSnapshot } from '../types';
@@ -34,6 +34,7 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
   );
 
   const [busy, setBusy] = useState(false);
+  const submitLockRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
 
@@ -115,6 +116,8 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
 
   const handleLock = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setVerificationNotice(null);
@@ -143,13 +146,15 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to lock funds in escrow.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleSettle = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedEscrow) return;
+    if (!selectedEscrow || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setVerificationNotice(null);
@@ -167,9 +172,15 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Settlement verification failed.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
+
+  const selectedEscrowExpired =
+    Boolean(selectedEscrow) &&
+    selectedEscrow!.status === 'LOCKED' &&
+    Math.floor(Date.now() / 1000) > selectedEscrow!.deadline;
 
   const depositorVm = selectedToken?.vmType || 'EVM';
   const depositorInvalid =
@@ -397,10 +408,16 @@ export const EscrowView: React.FC<EscrowViewProps> = ({ snapshot, onSnapshot }) 
 
           <button
             type="submit"
-            disabled={busy || !selectedEscrow || selectedEscrow.status !== 'LOCKED' || winnerInvalid}
-            className="w-full min-h-[44px] py-2.5 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+            disabled={
+              busy ||
+              !selectedEscrow ||
+              selectedEscrow.status !== 'LOCKED' ||
+              selectedEscrowExpired ||
+              winnerInvalid
+            }
+            className="w-full min-h-[44px] py-2.5 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
-            Sign &amp; Release Payout
+            {selectedEscrowExpired ? 'Authorization Deadline Expired' : 'Sign & Release Payout'}
           </button>
         </form>
       </div>
