@@ -2548,30 +2548,51 @@ class ArzRailEngineStore {
     return null;
   }
 
-  getPublicPortalSnapshot(matchedTenantId?: string | null) {
-    const scopedTenant = matchedTenantId
+  isAllowedTenantOrigin(originHeader: string, scopedTenantId?: string): boolean {
+    const clean = originHeader.trim();
+    if (!clean) return false;
+    let candidateOrigin: string;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      candidateOrigin = parsed.origin.toLowerCase();
+    } catch {
+      return false;
+    }
+
+    const candidates = scopedTenantId
+      ? this.store.tenants.filter((t) => t.id === scopedTenantId)
+      : this.store.tenants;
+
+    for (const t of candidates) {
+      for (const raw of t.allowedOrigins || []) {
+        try {
+          if (new URL(raw).origin.toLowerCase() === candidateOrigin) return true;
+        } catch {
+          // Ignore malformed persisted origin
+        }
+      }
+      if (t.walletUrl) {
+        try {
+          if (new URL(t.walletUrl).origin.toLowerCase() === candidateOrigin) return true;
+        } catch {
+          // Ignore malformed persisted URL
+        }
+      }
+    }
+    return false;
+  }
+
+  getPublicPortalSnapshot(matchedTenantId?: string | null, requestedTenantId?: string | null) {
+    const hostTenant = matchedTenantId
       ? this.store.tenants.find((t) => t.id === matchedTenantId) || null
       : null;
-
-    const tenants = (scopedTenant ? [scopedTenant] : this.store.tenants).map((t) => {
-      const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(t.mailPolicy || {}) };
-      const ap = { ...DEFAULT_TENANT_AUTH_POLICY, ...(t.authPolicy || {}) };
-      return {
-        ...t,
-        webhookUrl: '',
-        webhookSecretHint: '',
-        smtpConfig: null,
-        mailPolicy: {
-          useCustomSmtp: mp.useCustomSmtp,
-          sendOtpEmails: mp.sendOtpEmails,
-          sendReceiptEmails: mp.sendReceiptEmails,
-          otpExpiryMinutes: mp.otpExpiryMinutes,
-          supportEmail: mp.supportEmail || '',
-          whiteLabelBrand: Boolean(mp.whiteLabelBrand),
-        },
-        authPolicy: ap,
-      };
-    });
+    const requestedTenant =
+      !hostTenant && requestedTenantId
+        ? this.store.tenants.find((t) => t.id === requestedTenantId) || null
+        : null;
+    const contextTenant = hostTenant || requestedTenant;
+    const cooldownSeconds = Math.ceil(OTP_RESEND_COOLDOWN_MS / 1000);
 
     const isMailEnabledForTenant = (t?: TenantApp | null): boolean => {
       if (!t) {
@@ -2586,16 +2607,38 @@ class ArzRailEngineStore {
       return eff.enabled && Boolean(eff.host);
     };
 
+    const tenants = (hostTenant ? [hostTenant] : this.store.tenants).map((t) => {
+      const mp = { ...DEFAULT_TENANT_MAIL_POLICY, ...(t.mailPolicy || {}) };
+      const ap = { ...DEFAULT_TENANT_AUTH_POLICY, ...(t.authPolicy || {}) };
+      return {
+        ...t,
+        webhookUrl: '',
+        webhookSecretHint: '',
+        smtpConfig: null,
+        mailEnabled: isMailEnabledForTenant(t),
+        otpResendCooldownSeconds: cooldownSeconds,
+        mailPolicy: {
+          useCustomSmtp: mp.useCustomSmtp,
+          sendOtpEmails: mp.sendOtpEmails,
+          sendReceiptEmails: mp.sendReceiptEmails,
+          otpExpiryMinutes: mp.otpExpiryMinutes,
+          supportEmail: mp.supportEmail || '',
+          whiteLabelBrand: Boolean(mp.whiteLabelBrand),
+        },
+        authPolicy: ap,
+      };
+    });
+
     const allowedChains =
-      scopedTenant?.authPolicy?.allowedChainIds && scopedTenant.authPolicy.allowedChainIds.length > 0
-        ? this.store.chains.filter((c) => scopedTenant.authPolicy!.allowedChainIds!.includes(c.chainId))
+      contextTenant?.authPolicy?.allowedChainIds && contextTenant.authPolicy.allowedChainIds.length > 0
+        ? this.store.chains.filter((c) => contextTenant.authPolicy!.allowedChainIds!.includes(c.chainId))
         : this.store.chains;
 
-    const tokens = scopedTenant
-      ? this.store.tokens.filter((tok) => tok.tenantId === scopedTenant.id)
+    const tokens = hostTenant
+      ? this.store.tokens.filter((tok) => tok.tenantId === hostTenant.id)
       : this.store.tokens;
-    const rawEvents = scopedTenant
-      ? this.store.events.filter((ev) => ev.tenantId === scopedTenant.id)
+    const rawEvents = hostTenant
+      ? this.store.events.filter((ev) => ev.tenantId === hostTenant.id)
       : this.store.events;
     const emailPattern = /[^\s@]+@[^\s@]+\.[^\s@]+/g;
     const events = rawEvents
@@ -2612,8 +2655,9 @@ class ArzRailEngineStore {
       tokens,
       wallets: [] as SmartWalletAccount[],
       events,
-      mailEnabled: isMailEnabledForTenant(scopedTenant),
-      matchedTenantId: scopedTenant ? scopedTenant.id : null,
+      mailEnabled: isMailEnabledForTenant(contextTenant),
+      otpResendCooldownSeconds: cooldownSeconds,
+      matchedTenantId: hostTenant ? hostTenant.id : null,
     };
   }
 
@@ -3731,9 +3775,26 @@ class ArzRailEngineStore {
     patch: Partial<WalletPreferences>
   ): WalletPreferences {
     const cleanEmail = email.trim().toLowerCase();
+    const tenant = this.store.tenants.find((t) => t.id === tenantId);
     const wallets = this.store.wallets.filter((w) => w.tenantId === tenantId && w.email === cleanEmail);
     if (wallets.length === 0) {
       throw new Error('Wallet account not found.');
+    }
+    let nextPreferredChainId = wallets[0].preferences?.preferredChainId;
+    if (patch.preferredChainId !== undefined) {
+      const requestedChainId = Number(patch.preferredChainId);
+      if (requestedChainId > 0) {
+        const allowedChainIds = tenant?.authPolicy?.allowedChainIds;
+        if (allowedChainIds && allowedChainIds.length > 0 && !allowedChainIds.includes(requestedChainId)) {
+          throw new Error(`Preferred network (Chain ID ${requestedChainId}) is not enabled for ${tenant?.name || 'this tenant'}.`);
+        }
+        if (!this.getChain(requestedChainId)) {
+          throw new Error(`Chain ID ${requestedChainId} not found.`);
+        }
+        nextPreferredChainId = requestedChainId;
+      } else {
+        nextPreferredChainId = undefined;
+      }
     }
     const existingPrefs = wallets[0].preferences || {};
     const nextPrefs: WalletPreferences = {
@@ -3741,10 +3802,7 @@ class ArzRailEngineStore {
         patch.emailReceiptsEnabled !== undefined
           ? Boolean(patch.emailReceiptsEnabled)
           : existingPrefs.emailReceiptsEnabled !== false,
-      preferredChainId:
-        patch.preferredChainId !== undefined && Number(patch.preferredChainId) > 0
-          ? Number(patch.preferredChainId)
-          : existingPrefs.preferredChainId,
+      preferredChainId: nextPreferredChainId,
       displayLabel:
         patch.displayLabel !== undefined
           ? String(patch.displayLabel).replace(/[\r\n]+/g, ' ').trim().slice(0, 48)
@@ -4735,7 +4793,14 @@ class ArzRailEngineStore {
     }
 
     const assignedToken = this.store.tokens.find((t) => t.id === tenant.assignedTokenId);
-    const targetChainId = input.chainId || assignedToken?.chainId || tenant.defaultChainId;
+    const allowedChainIds = tenant.authPolicy?.allowedChainIds;
+    let targetChainId = input.chainId || assignedToken?.chainId || tenant.defaultChainId;
+    if (allowedChainIds && allowedChainIds.length > 0 && !allowedChainIds.includes(targetChainId)) {
+      if (input.chainId) {
+        throw new Error(`Network ID ${input.chainId} is not enabled for ${tenant.name}.`);
+      }
+      targetChainId = allowedChainIds[0];
+    }
     const chain = this.getChain(targetChainId) || this.store.chains[0];
     const existing = this.store.wallets.find(
       (w) => w.tenantId === tenant.id && w.email === cleanEmail && w.chainId === chain.chainId

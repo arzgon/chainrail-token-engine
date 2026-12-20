@@ -184,7 +184,51 @@ function formatMmSs(totalSeconds: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+function detectEmbeddedMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('embed') === '1' || params.get('embed') === 'true') return true;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function resolveAllowedParentOrigin(targetTenant?: { allowedOrigins?: string[]; walletUrl?: string } | null): string | null {
+  if (typeof window === 'undefined' || window.parent === window) return null;
+  const params = new URLSearchParams(window.location.search);
+  const rawCandidate = params.get('parentOrigin') || document.referrer;
+  if (!rawCandidate) return null;
+  let candidateOrigin: string;
+  try {
+    const parsed = new URL(rawCandidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    candidateOrigin = parsed.origin;
+  } catch {
+    return null;
+  }
+
+  const allowed = new Set<string>([window.location.origin]);
+  for (const orig of targetTenant?.allowedOrigins || []) {
+    try {
+      allowed.add(new URL(orig).origin);
+    } catch {
+      // Ignore malformed origin
+    }
+  }
+  if (targetTenant?.walletUrl) {
+    try {
+      allowed.add(new URL(targetTenant.walletUrl).origin);
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+  return allowed.has(candidateOrigin) ? candidateOrigin : null;
+}
+
 export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenantId }) => {
+  const [isEmbeddedMode] = useState<boolean>(detectEmbeddedMode);
   const initialDraftRef = useRef<WalletActivityDraft | null>(null);
   if (initialDraftRef.current === null) {
     initialDraftRef.current = readSessionJson<WalletActivityDraft>(WALLET_ACTIVITY_STORAGE_KEY) || {};
@@ -294,11 +338,12 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     let active = true;
     const hasToken = Boolean(getWalletSessionToken());
     const preferredWalletId = initialDraftRef.current?.activeWalletId;
+    const requestedTenantId = initialTenantId || initialDraftRef.current?.tenantId || undefined;
 
     const bootstrap = async () => {
       try {
         const [portalData, resumed] = await Promise.all([
-          api.getPublicPortal(),
+          api.getPublicPortal(requestedTenantId),
           hasToken
             ? api.resumeWalletSession(preferredWalletId).catch(() => ({ authenticated: false as const }))
             : Promise.resolve({ authenticated: false as const }),
@@ -312,8 +357,21 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
           setPortfolio(resumed.portfolio);
           setSelectedTenantId(resumed.wallet.tenantId);
           const resumedTenant = effectivePortal.tenants.find((t) => t.id === resumed.wallet!.tenantId);
-          if (resumedTenant && typeof document !== 'undefined') {
-            document.title = `${resumedTenant.name} Wallet`;
+          const parentOrigin = resolveAllowedParentOrigin(resumedTenant);
+          if (parentOrigin) {
+            window.parent.postMessage(
+              {
+                source: 'arzrail-wallet',
+                type: 'arzrail:session-resumed',
+                tenantId: resumed.wallet.tenantId,
+                walletId: resumed.wallet.id,
+                smartAccountAddress: resumed.wallet.smartAccountAddress,
+                chainId: resumed.wallet.chainId,
+                vmType: resumed.wallet.vmType,
+                email: resumed.wallet.email,
+              },
+              parentOrigin
+            );
           }
           const savedScroll = initialDraftRef.current?.scrollY;
           if (savedScroll && savedScroll > 0) {
@@ -357,9 +415,6 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
           if (!selectedTokenId && targetTenant.assignedTokenId) {
             setSelectedTokenId(targetTenant.assignedTokenId);
           }
-          if (typeof document !== 'undefined') {
-            document.title = `${targetTenant.name} Wallet`;
-          }
         }
       } catch (err) {
         if (!active) return;
@@ -377,6 +432,45 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
 
   const tenant = portal?.tenants.find((t) => t.id === selectedTenantId) || portal?.tenants[0];
   const tenantTokens = portal?.tokens.filter((t) => t.tenantId === tenant?.id) || [];
+  const tenantMailEnabled = tenant?.mailEnabled ?? portal?.mailEnabled ?? false;
+
+  const emitHostEvent = (type: string, payload: Record<string, unknown>) => {
+    const parentOrigin = resolveAllowedParentOrigin(tenant);
+    if (!parentOrigin) return;
+    window.parent.postMessage(
+      {
+        source: 'arzrail-wallet',
+        type,
+        tenantId: tenant?.id || '',
+        ...payload,
+      },
+      parentOrigin
+    );
+  };
+
+  useEffect(() => {
+    if (!tenant || typeof document === 'undefined') return;
+    document.title = `${tenant.name} Wallet`;
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', tenant.primaryColor);
+    }
+    if (!isEmbeddedMode) {
+      const manifestLink = document.querySelector('link[rel="manifest"]');
+      if (manifestLink) {
+        manifestLink.setAttribute(
+          'href',
+          `/api/v1/public/manifest.webmanifest?tenant=${encodeURIComponent(tenant.id)}`
+        );
+      }
+    }
+    emitHostEvent('arzrail:ready', {
+      embedded: isEmbeddedMode,
+      authPolicy: tenant.authPolicy || null,
+      mailEnabled: tenant.mailEnabled ?? portal?.mailEnabled ?? false,
+      otpResendCooldownSeconds: tenant.otpResendCooldownSeconds ?? 45,
+    });
+  }, [tenant?.id, tenant?.name, tenant?.primaryColor, isEmbeddedMode]);
 
   useEffect(() => {
     if (tenantTokens.length > 0 && !tenantTokens.some((t) => t.id === selectedTokenId)) {
@@ -384,12 +478,23 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     }
   }, [tenantTokens, selectedTokenId, tenant?.assignedTokenId]);
 
+  const tenantAllowedChains =
+    tenant?.authPolicy?.allowedChainIds && tenant.authPolicy.allowedChainIds.length > 0
+      ? (portal?.chains || []).filter((c) => tenant.authPolicy!.allowedChainIds!.includes(c.chainId))
+      : portal?.chains || [];
+
   const activeToken =
     tenantTokens.find((t) => t.id === selectedTokenId) ||
     portal?.tokens.find((t) => t.id === tenant?.assignedTokenId) ||
     tenantTokens[0];
   const activeChain = portal?.chains.find(
-    (c) => c.chainId === (activeWallet?.chainId || activeToken?.chainId || tenant?.defaultChainId || 137)
+    (c) =>
+      c.chainId ===
+      (activeWallet?.chainId ||
+        activeToken?.chainId ||
+        tenantAllowedChains[0]?.chainId ||
+        tenant?.defaultChainId ||
+        137)
   );
   const activeVm = activeChain?.vmType || 'EVM';
   const sendRecipientValid = !sendTo.trim() || isAddressValidForVm(sendTo, activeVm);
@@ -398,7 +503,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     : null;
 
   const userWallets = portfolio?.wallets || (activeWallet ? [activeWallet] : []);
-  const availableChainsToAdd = (portal?.chains || []).filter(
+  const availableChainsToAdd = tenantAllowedChains.filter(
     (c) => c.status !== 'paused' && !userWallets.some((w) => w.chainId === c.chainId)
   );
 
@@ -550,6 +655,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       sendTo.trim() || otpCode.trim() || otpRequested || (activeWallet && tab !== 'overview')
     ),
     queryParam: 'tab',
+    disabled: isEmbeddedMode,
   });
 
   const recordOtpTiming = (otpKey: string, resendSeconds: number, expiresAt: number | null) => {
@@ -737,6 +843,15 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       setOtpRequested(false);
       setTab('overview');
       setNotice('Wallet unlocked. Syncing live multi-chain balances & USD quotes...');
+      emitHostEvent('arzrail:authenticated', {
+        walletId: res.wallet.id,
+        smartAccountAddress: res.wallet.smartAccountAddress,
+        ownerEoa: res.wallet.ownerEoa,
+        chainId: res.wallet.chainId,
+        vmType: res.wallet.vmType,
+        email: res.wallet.email,
+        authMethod,
+      });
 
       // Immediately run live on-chain + market valuation sync for user's portfolio
       try {
@@ -950,6 +1065,13 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       if (res.wallet) setActiveWallet(res.wallet);
       if (res.portfolio) setPortfolio(res.portfolio);
       setNotice(`Swapped ${swapUsdc} USDC → ${res.tokenOut} ${activeToken.symbol} with $0.00 gas fee.`);
+      emitHostEvent('arzrail:tx-complete', {
+        action: 'swap',
+        txHash: res.txHash,
+        chainId: activeWallet.chainId,
+        symbol: activeToken.symbol,
+        amountOut: res.tokenOut,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Swap failed.');
     } finally {
@@ -982,6 +1104,13 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       if (res.wallet) setActiveWallet(res.wallet);
       if (res.portfolio) setPortfolio(res.portfolio);
       setNotice(`Sent ${sendAmount} ${activeToken.symbol} → ${shortHex(sendTo)} ($0.00 fee).`);
+      emitHostEvent('arzrail:tx-complete', {
+        action: 'transfer',
+        txHash: res.txHash,
+        chainId: activeWallet.chainId,
+        symbol: activeToken.symbol,
+        amount: Number(sendAmount),
+      });
       setSendTo('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Transfer failed.');
@@ -1110,9 +1239,9 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
             </select>
           )}
 
-          <PWAInstallButton compact />
+          {!isEmbeddedMode && <PWAInstallButton compact />}
 
-          {!portal.matchedTenantId && portal.tenants.length > 1 && (
+          {!portal.matchedTenantId && !(isEmbeddedMode && Boolean(initialTenantId)) && portal.tenants.length > 1 && (
             <select
               value={tenant.id}
               onChange={(e) => {
@@ -1120,9 +1249,6 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 setSelectedTenantId(nextId);
                 const nextTenant = portal.tenants.find((t) => t.id === nextId);
                 setSelectedTokenId(nextTenant?.assignedTokenId || '');
-                if (typeof document !== 'undefined' && nextTenant) {
-                  document.title = `${nextTenant.name} Wallet`;
-                }
                 if (getWalletSessionToken()) {
                   api.logoutWallet().catch(() => undefined);
                 }
@@ -1136,6 +1262,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 navigateTab('overview');
                 setNotice(null);
                 setError(null);
+                emitHostEvent('arzrail:locked', { reason: 'tenant_switched' });
               }}
               aria-label="Select App"
               className="px-2.5 py-1.5 min-h-[40px] text-xs font-medium border border-slate-300 rounded-lg bg-white max-w-[140px] sm:max-w-[200px] focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
@@ -1252,9 +1379,9 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                   })()}
                 </div>
 
-                {authMethod === 'email' && !portal.mailEnabled && (
+                {authMethod === 'email' && !tenantMailEnabled && (
                   <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                    SMTP mail delivery is not configured yet. Configure your Docker Mailserver in admin settings, or sign in with a verified Browser Wallet signature.
+                    Email OTP delivery is not active for {tenant.name}. Configure Mailserver settings in admin, or sign in with Passkey / Browser Wallet.
                   </div>
                 )}
 
@@ -1315,7 +1442,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                   disabled={
                     busy ||
                     (authMethod === 'email' &&
-                      (!portal.mailEnabled || (!otpRequested && resendRemainingSec > 0)))
+                      (!tenantMailEnabled || (!otpRequested && resendRemainingSec > 0)))
                   }
                   className="w-full min-h-[44px] py-2.5 text-sm font-semibold text-white rounded-lg cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed tabular-nums"
                   style={{ backgroundColor: tenant.primaryColor }}
@@ -1438,6 +1565,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                       setOtpCode('');
                       setError(null);
                       setNotice(null);
+                      emitHostEvent('arzrail:locked', { reason: 'user_logout' });
                     }}
                     className="inline-flex items-center gap-1.5 px-3 min-h-[44px] text-xs font-medium text-slate-700 border border-slate-300 rounded-xl hover:bg-slate-50 cursor-pointer whitespace-nowrap"
                   >
@@ -2095,7 +2223,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                         className={INPUT_CLASS}
                       >
                         <option value="">Tenant Default</option>
-                        {portal.chains.map((c) => (
+                        {tenantAllowedChains.map((c) => (
                           <option key={c.chainId} value={String(c.chainId)}>
                             {c.name}
                           </option>

@@ -86,6 +86,8 @@ export interface TenantApp {
   sponsorPolicy: FeeSponsorPolicy;
   mailPolicy?: TenantMailPolicy;
   authPolicy?: TenantAuthPolicy;
+  mailEnabled?: boolean;
+  otpResendCooldownSeconds?: number;
   smtpConfig?: SmtpPublicConfig | null;
   webhookUrl: string;
   webhookSecretHint: string;

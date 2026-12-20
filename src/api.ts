@@ -208,6 +208,7 @@ export interface PublicPortalSnapshot {
   wallets: SmartWalletAccount[];
   events: LedgerEvent[];
   mailEnabled: boolean;
+  otpResendCooldownSeconds?: number;
   matchedTenantId: string | null;
 }
 
@@ -302,7 +303,10 @@ export const api = {
       }
     ),
 
-  getPublicPortal: () => request<PublicPortalSnapshot>('/api/v1/public/portal'),
+  getPublicPortal: (tenantId?: string) =>
+    request<PublicPortalSnapshot>(
+      tenantId ? `/api/v1/public/portal?tenant=${encodeURIComponent(tenantId)}` : '/api/v1/public/portal'
+    ),
   getState: () => request<PlatformSnapshot>('/api/v1/state'),
   getContracts: () => request<{ contracts: Record<string, string> }>('/api/v1/contracts'),
 

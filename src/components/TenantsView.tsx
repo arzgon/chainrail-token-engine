@@ -70,7 +70,11 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedEmbedUrl, setCopiedEmbedUrl] = useState(false);
   const webhookLockRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const embedCopyTimerRef = useRef<number | null>(null);
+  const secretCopyTimerRef = useRef<number | null>(null);
 
   const webhookCooldownRemainingSec = selectedId
     ? Math.max(0, Math.ceil(((webhookCooldownUntilByTenant[selectedId] || 0) - nowMs) / 1000))
@@ -82,6 +86,14 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [webhookCooldownUntilByTenant, nowMs]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (embedCopyTimerRef.current !== null) window.clearTimeout(embedCopyTimerRef.current);
+      if (secretCopyTimerRef.current !== null) window.clearTimeout(secretCopyTimerRef.current);
+    };
+  }, []);
 
   // Webhook Signing Secret controls
   const [secretAction, setSecretAction] = useState<'reveal' | 'rotate' | null>(null);
@@ -769,40 +781,76 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                   ? `${window.location.origin}/?tenant=${activeTenant.id}`
                   : `/?tenant=${activeTenant.id}`;
               const resolvedWalletUrl = activeTenant.walletUrl || fallbackUrl;
+              const resolvedEmbedUrl = `${resolvedWalletUrl}${resolvedWalletUrl.includes('?') ? '&' : '?'}embed=1`;
+              const enabledAuthModes = [
+                activeTenant.authPolicy?.allowEmailOtp !== false ? 'Email OTP' : null,
+                activeTenant.authPolicy?.allowPasskey !== false ? 'Passkey' : null,
+                activeTenant.authPolicy?.allowBrowserWallet !== false ? 'Browser Wallet' : null,
+              ]
+                .filter(Boolean)
+                .join(' · ');
               return (
                 <div className="space-y-3">
-                  <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Globe className="w-4 h-4 text-blue-600 shrink-0" />
-                      <div className="min-w-0">
-                        <div className="text-slate-500">
-                          {activeTenant.walletUrl ? 'Configured Custom End-User Wallet URL' : 'Default End-User Wallet URL'}
+                  <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-col gap-3 text-xs">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Globe className="w-4 h-4 text-blue-600 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-slate-500">
+                            {activeTenant.walletUrl ? 'Configured Custom End-User Wallet URL' : 'Default End-User Wallet URL'}
+                          </div>
+                          <div className="font-mono text-slate-900 truncate">{resolvedWalletUrl}</div>
                         </div>
-                        <div className="font-mono text-slate-900 truncate">{resolvedWalletUrl}</div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={dnsBusy || !(editWalletUrl || activeTenant.walletUrl)}
+                          onClick={handleCheckWalletDns}
+                          className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                        >
+                          <ShieldCheck className={`w-3.5 h-3.5 text-blue-600 ${dnsBusy ? 'animate-pulse' : ''}`} />
+                          {dnsBusy ? 'Checking...' : 'Check Wallet Domain & TLS'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(resolvedWalletUrl);
+                            setCopiedUrl(true);
+                            if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                            copyTimerRef.current = window.setTimeout(() => setCopiedUrl(false), 1500);
+                          }}
+                          className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
+                        >
+                          {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedUrl ? 'Copied' : 'Copy URL'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(resolvedEmbedUrl);
+                            setCopiedEmbedUrl(true);
+                            if (embedCopyTimerRef.current !== null) window.clearTimeout(embedCopyTimerRef.current);
+                            embedCopyTimerRef.current = window.setTimeout(() => setCopiedEmbedUrl(false), 1500);
+                          }}
+                          className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
+                        >
+                          {copiedEmbedUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedEmbedUrl ? 'Copied' : 'Copy Embed URL'}
+                        </button>
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={dnsBusy || !(editWalletUrl || activeTenant.walletUrl)}
-                        onClick={handleCheckWalletDns}
-                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
-                      >
-                        <ShieldCheck className={`w-3.5 h-3.5 text-blue-600 ${dnsBusy ? 'animate-pulse' : ''}`} />
-                        {dnsBusy ? 'Checking...' : 'Check Wallet Domain & TLS'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(resolvedWalletUrl);
-                          setCopiedUrl(true);
-                          setTimeout(() => setCopiedUrl(false), 1500);
-                        }}
-                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
-                      >
-                        {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                        {copiedUrl ? 'Copied' : 'Copy URL'}
-                      </button>
+
+                    <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                      <span>
+                        Auth: <strong className="text-slate-800">{enabledAuthModes || 'Email OTP'}</strong>
+                        {' · '}OTP Expiry {activeTenant.mailPolicy?.otpExpiryMinutes ?? 10}m (45s resend cooldown)
+                      </span>
+                      <span className="font-mono">
+                        {activeTenant.authPolicy?.allowedChainIds?.length
+                          ? `${activeTenant.authPolicy.allowedChainIds.length} allowed chain(s)`
+                          : 'All active chains allowed'}
+                      </span>
                     </div>
                   </div>
 
@@ -946,7 +994,10 @@ export const TenantsView: React.FC<TenantsViewProps> = ({
                             onClick={() => {
                               navigator.clipboard.writeText(revealedSecret);
                               setCopiedSecret(true);
-                              setTimeout(() => setCopiedSecret(false), 1500);
+                              if (secretCopyTimerRef.current !== null) {
+                                window.clearTimeout(secretCopyTimerRef.current);
+                              }
+                              secretCopyTimerRef.current = window.setTimeout(() => setCopiedSecret(false), 1500);
                             }}
                             className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 shrink-0 cursor-pointer"
                           >

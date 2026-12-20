@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ethers } from 'ethers';
 import {
   ArrowDownUp,
@@ -61,6 +61,8 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [lastReceipt, setLastReceipt] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const submitLockRef = useRef(false);
 
   useEffect(() => {
     if (!selectedTenantId && snapshot.tenants.length > 0) {
@@ -80,14 +82,39 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
 
   const activeWallet: SmartWalletAccount | undefined =
     tenantWallets.find((w) => w.id === selectedWalletId) || tenantWallets[0];
+  const allowedChainIds = tenant?.authPolicy?.allowedChainIds || [];
+  const defaultEffectiveChainId =
+    allowedChainIds.length > 0 && !allowedChainIds.includes(assignedToken?.chainId || tenant?.defaultChainId || 137)
+      ? allowedChainIds[0]
+      : assignedToken?.chainId || tenant?.defaultChainId || 137;
   const activeChain = snapshot.chains.find(
-    (c) => c.chainId === (assignedToken?.chainId || activeWallet?.chainId || tenant?.defaultChainId || 137)
+    (c) => c.chainId === (activeWallet?.chainId || defaultEffectiveChainId)
   );
   const activeVm = activeChain?.vmType || 'EVM';
   const sendRecipientValid = !sendTo.trim() || isAddressValidForVm(sendTo, activeVm);
   const walletExplorerUrl = activeWallet
     ? getAddressExplorerUrl(activeChain, activeWallet.smartAccountAddress)
     : null;
+
+  useEffect(() => {
+    const ap = tenant?.authPolicy;
+    if (!ap) return;
+    if (authMethod === 'email' && ap.allowEmailOtp === false) {
+      setAuthMethod(ap.allowPasskey !== false ? 'passkey' : 'browser-wallet');
+    } else if (authMethod === 'passkey' && ap.allowPasskey === false) {
+      setAuthMethod(ap.allowEmailOtp !== false ? 'email' : 'browser-wallet');
+    } else if (authMethod === 'browser-wallet' && ap.allowBrowserWallet === false) {
+      setAuthMethod(ap.allowEmailOtp !== false ? 'email' : 'passkey');
+    }
+  }, [tenant?.authPolicy, authMethod]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!tenant || !activeWallet) {
@@ -111,12 +138,16 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
   const handleCopy = (k: string, val: string) => {
     navigator.clipboard.writeText(val);
     setCopiedKey(k);
-    setTimeout(() => setCopiedKey(null), 1500);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1500);
   };
 
   const handleOnboard = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tenant) return;
+    if (!tenant || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setLastReceipt(null);
@@ -128,7 +159,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
         tenantId: tenant.id,
         email: loginEmail,
         authMethod,
-        chainId: assignedToken?.chainId || tenant.defaultChainId,
+        chainId: defaultEffectiveChainId,
         ownerEoa: clientSigner.address,
       });
       onSnapshot(res.snapshot);
@@ -139,12 +170,14 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Onboarding failed.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleTreasuryCredit = async () => {
-    if (!activeWallet || !tenant) return;
+    if (!activeWallet || !tenant || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setLastReceipt(null);
@@ -163,12 +196,14 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Treasury credit failed.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleSyncOnChain = async () => {
-    if (!activeWallet || !tenant) return;
+    if (!activeWallet || !tenant || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setLastReceipt(null);
@@ -189,6 +224,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'On-chain balance sync failed.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -205,7 +241,8 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
 
   const handleSwap = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeWallet || !assignedToken) return;
+    if (!activeWallet || !assignedToken || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setLastReceipt(null);
@@ -223,13 +260,14 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Swap failed.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeWallet || !assignedToken) return;
+    if (!activeWallet || !assignedToken || submitLockRef.current) return;
     if (!isAddressValidForVm(sendTo, activeVm)) {
       setError(
         activeVm === 'TRON'
@@ -238,6 +276,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
       );
       return;
     }
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setLastReceipt(null);
@@ -257,6 +296,7 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Transfer failed.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -274,21 +314,47 @@ export const WalletWidgetView: React.FC<WalletWidgetViewProps> = ({
   const resolvedTenantWalletUrl = tenant
     ? tenant.walletUrl || `${typeof window !== 'undefined' ? window.location.origin : ''}/?tenant=${tenant.id}`
     : '';
+  const resolvedEmbedUrl = tenant
+    ? `${resolvedTenantWalletUrl}${resolvedTenantWalletUrl.includes('?') ? '&' : '?'}embed=1`
+    : '';
+  const resolvedWidgetOrigin = (() => {
+    try {
+      return new URL(resolvedEmbedUrl).origin;
+    } catch {
+      return typeof window !== 'undefined' ? window.location.origin : 'https://wallet.yourapp.com';
+    }
+  })();
 
   const reactEmbedSnippet = tenant
-    ? `import { ArzRailWallet } from '@arzrail/widget';
+    ? `import { useEffect, useState } from 'react';
 
-// Drop into your app or direct users to your end-user wallet URL:
-// ${resolvedTenantWalletUrl}
-export function PlayerWalletModal() {
+// Embedded Non-Custodial Wallet with Android lifecycle, 45s OTP cooldown & session resumption.
+// Add your host domain to Tenants -> Allowed Widget Origins for postMessage & CORS sync.
+export function EmbeddedTenantWallet({ tab = 'overview' }: { tab?: string }) {
+  const [account, setAccount] = useState<{ smartAccountAddress: string; chainId: number } | null>(null);
+  const walletOrigin = '${resolvedWidgetOrigin}';
+  const parentOrigin = typeof window !== 'undefined' ? encodeURIComponent(window.location.origin) : '';
+  const src = \`\${walletOrigin}/?tenant=${tenant.id}&embed=1&tab=\${tab}&parentOrigin=\${parentOrigin}\`;
+
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== walletOrigin || ev.data?.source !== 'arzrail-wallet') return;
+      if (ev.data.type === 'arzrail:authenticated' || ev.data.type === 'arzrail:session-resumed') {
+        setAccount({ smartAccountAddress: ev.data.smartAccountAddress, chainId: ev.data.chainId });
+      } else if (ev.data.type === 'arzrail:locked') {
+        setAccount(null);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
   return (
-    <ArzRailWallet
-      tenantId="${tenant.id}"
-      chainId={${assignedToken?.chainId || tenant.defaultChainId}}
-      tokenAddress="${assignedToken?.contractAddress || '0x...'}"
-      primaryColor="${tenant.primaryColor}"
-      feeSponsorMode="${tenant.sponsorPolicy.mode}"
-      onAuthenticated={(account) => console.log(account)}
+    <iframe
+      src={src}
+      title="${tenant.name} Wallet"
+      allow="camera; publickey-credentials-get *; publickey-credentials-create *; clipboard-write"
+      className="w-full min-h-[680px] rounded-2xl border border-slate-200 bg-white"
     />
   );
 }`
@@ -486,9 +552,15 @@ export function PlayerWalletModal() {
                 onChange={(e) => setAuthMethod(e.target.value as 'email' | 'passkey' | 'browser-wallet')}
                 className={INPUT_CLASS}
               >
-                <option value="email">Email (Admin Provision)</option>
-                <option value="passkey">WebAuthn Passkey</option>
-                <option value="browser-wallet">Browser Wallet</option>
+                {tenant?.authPolicy?.allowEmailOtp !== false && (
+                  <option value="email">Email OTP (45s resend cooldown)</option>
+                )}
+                {tenant?.authPolicy?.allowPasskey !== false && (
+                  <option value="passkey">WebAuthn Passkey</option>
+                )}
+                {tenant?.authPolicy?.allowBrowserWallet !== false && (
+                  <option value="browser-wallet">Browser Wallet</option>
+                )}
               </select>
             </div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -510,7 +582,7 @@ export function PlayerWalletModal() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Code2 className="w-4 h-4 text-slate-500" />
-                <h2 className="text-sm font-semibold text-slate-900">Drop-in React Widget Snippet</h2>
+                <h2 className="text-sm font-semibold text-slate-900">Iframe + Event Bridge Snippet</h2>
               </div>
               <button
                 type="button"
@@ -528,6 +600,17 @@ export function PlayerWalletModal() {
                 )}
               </button>
             </div>
+            {tenant && (
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Synced Policy: <strong className="text-slate-800">{tenant.mailPolicy?.otpExpiryMinutes ?? 10}m OTP expiry</strong> · 45s cooldown ·{' '}
+                  {allowedChainIds.length > 0 ? `${allowedChainIds.length} scoped chain(s)` : 'all active chains'}
+                </span>
+                <span className="font-mono text-slate-500 truncate">
+                  {tenant.mailPolicy?.useCustomSmtp ? 'Custom SMTP' : 'Platform SMTP'}
+                </span>
+              </div>
+            )}
             <pre className="p-4 rounded-lg bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed">
               {reactEmbedSnippet}
             </pre>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Key, Plus, Trash2, Play, Copy, Check, BookOpen, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { api, getAdminBearerToken } from '../api';
 import type { PlatformSnapshot } from '../types';
@@ -15,8 +15,10 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
   const [selectedTenantId, setSelectedTenantId] = useState(snapshot.tenants[0]?.id || '');
   const [keyLabel, setKeyLabel] = useState('');
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const [keyError, setKeyError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [guideTab, setGuideTab] = useState<'custody' | 'contracts' | 'domains' | 'webhooks' | 'mail' | 'registry'>('custody');
 
   const [endpoint, setEndpoint] = useState<'health' | 'balance' | 'tokens' | 'escrows'>('balance');
@@ -29,6 +31,12 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
     }
   }, [snapshot.tenants, selectedTenantId]);
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
   const tenant = snapshot.tenants.find((t) => t.id === selectedTenantId) || snapshot.tenants[0];
   const sampleWallet = snapshot.wallets.find((w) => w.tenantId === tenant?.id) || snapshot.wallets[0];
   const env = snapshot.enterpriseStatus;
@@ -36,13 +44,15 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
   const handleCopy = (id: string, val: string) => {
     navigator.clipboard.writeText(val);
     setCopied(id);
-    setTimeout(() => setCopied(null), 1500);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(null), 1500);
   };
 
   const handleCreateKey = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tenant) return;
+    if (!tenant || busy) return;
     setBusy(true);
+    setKeyError(null);
     try {
       const res = await api.createApiKey(tenant.id, keyLabel || `${tenant.name} API Key`, [
         'wallet:auth',
@@ -53,14 +63,25 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
       onSnapshot(res.snapshot);
       setRevealedSecret(res.rawSecret);
       setKeyLabel('');
+    } catch (err) {
+      setKeyError(err instanceof Error ? err.message : 'Unable to create API key.');
     } finally {
       setBusy(false);
     }
   };
 
   const handleRevoke = async (keyId: string) => {
-    const res = await api.revokeApiKey(keyId);
-    onSnapshot(res.snapshot);
+    if (busy) return;
+    setBusy(true);
+    setKeyError(null);
+    try {
+      const res = await api.revokeApiKey(keyId);
+      onSnapshot(res.snapshot);
+    } catch (err) {
+      setKeyError(err instanceof Error ? err.message : 'Unable to revoke API key.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const runLiveTest = async () => {
@@ -96,6 +117,15 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
     }
   })();
 
+  const safeWalletOrigin = (() => {
+    if (!tenant?.walletUrl) return 'https://wallet.yourapp.com';
+    try {
+      return new URL(tenant.walletUrl).origin;
+    } catch {
+      return 'https://wallet.yourapp.com';
+    }
+  })();
+
   const nginxProxySnippet = `server {
   listen 443 ssl http2;
   server_name ${safeCustomHost};
@@ -112,15 +142,16 @@ export const ApiDocsView: React.FC<ApiDocsViewProps> = ({ snapshot, onSnapshot }
 
   const webhookVerifySnippet = `import crypto from 'node:crypto';
 
-// Verify X-ArzRail-Signature header on your backend webhook endpoint
-export function verifyArzRailWebhook(rawBody: string, header: string, secretHint: string, escrowSigner: string) {
+// Verify X-ArzRail-Signature header using your Tenant Webhook Signing Secret (whsec_...)
+export function verifyArzRailWebhook(rawBody: string, header: string, webhookSecret: string) {
   const parts = Object.fromEntries(header.split(',').map((p) => p.split('=')));
   const timestamp = Number(parts.t);
   if (!timestamp || Math.abs(Date.now() / 1000 - timestamp) > 300) return false; // 5m replay window
 
-  const signingKey = \`\${secretHint}:\${escrowSigner.slice(0, 12)}\`;
-  const expected = crypto.createHmac('sha256', signingKey).update(\`\${timestamp}.\${rawBody}\`).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(parts.v1 || '', 'hex'), Buffer.from(expected, 'hex'));
+  const expected = crypto.createHmac('sha256', webhookSecret).update(\`\${timestamp}.\${rawBody}\`).digest('hex');
+  const providedBuf = Buffer.from(parts.v1 || '', 'hex');
+  const expectedBuf = Buffer.from(expected, 'hex');
+  return providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
 }`;
 
   const composeUpdateSnippet = `# 1. Optional pre-upgrade backup of /app/data persistent volume
@@ -135,29 +166,46 @@ docker compose up -d arzrail
 curl -fsS http://localhost:\${ARZRAIL_PORT:-3000}/api/v1/health
 docker image prune -f`;
 
-  const sdkExample = `// External App Integration (Polygon EVM or TRON TRC-20)
-const ARZRAIL_URL = window.location.origin;
+  const sdkExample = `// External Tenant Integration (EVM Meta-Tx / TRON TRC-20)
+// Add your frontend origin to Tenants -> Allowed Widget Origins for CORS & Retry-After access.
+const ARZRAIL_URL = '${safeWalletOrigin}';
+const TENANT_ID = '${tenant?.id || '<TENANT_ID>'}';
 
-// 1. Authenticate user's non-custodial wallet (0x... on EVM or T... on TRON)
-const { wallet } = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/auth\`, {
+// 1. Discover tenant auth, mail & network policy
+const portal = await fetch(\`\${ARZRAIL_URL}/api/v1/public/portal?tenant=\${TENANT_ID}\`).then(r => r.json());
+
+// 2A. End-User OTP Flow (handles 45s cooldown & 429 Retry-After)
+const otpRes = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/request-otp\`, {
   method: 'POST',
-  headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer az_live_...' },
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ tenantId: TENANT_ID, email: 'user@domain.com' })
+});
+if (otpRes.status === 429) {
+  const retrySec = Number(otpRes.headers.get('Retry-After')) || (await otpRes.json()).retryAfterSeconds;
+  console.warn(\`Wait \${retrySec}s before requesting another code.\`);
+}
+
+// 2B. Authenticate (end-user otpCode/passkey/signature, OR backend Partner API key Bearer az_live_...)
+const { wallet, walletToken } = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/auth\`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' }, // Backend only: add 'Authorization': 'Bearer az_live_...'
   body: JSON.stringify({
-    tenantId: '${tenant?.id || '<TENANT_ID>'}',
+    tenantId: TENANT_ID,
     email: 'user@domain.com',
-    authMethod: 'email'
+    authMethod: 'email',
+    otpCode: '123456' // Omit when authenticating server-to-server with wallet:auth API key
   })
 }).then(r => r.json());
 
-// 2. Query user's token-locked balance
-const bal = await fetch(
-  \`\${ARZRAIL_URL}/api/v1/wallet/balance?tenantId=${tenant?.id || '<TENANT_ID>'}&address=\${wallet.smartAccountAddress}\`
-).then(r => r.json());
+// 3. Resume sliding 12h session after mobile minimize/reload
+const resumed = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/session\`, {
+  headers: { 'X-Wallet-Token': walletToken }
+}).then(r => r.json());
 
-// 3. Execute zero-fee swap (Custom Meta-Tx Relayer on EVM / Energy Delegation on TRON)
+// 4. Execute zero-fee swap using X-Wallet-Token (or backend Bearer key with gasless:swap)
 const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
   method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
+  headers: { 'Content-Type': 'application/json', 'X-Wallet-Token': walletToken },
   body: JSON.stringify({
     walletId: wallet.id,
     tokenId: '${tenant?.assignedTokenId || '<TOKEN_ID>'}',
@@ -165,8 +213,12 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
   })
 }).then(r => r.json());
 
-// 4. Direct users to their standalone non-custodial web wallet:
-// ${tenant?.walletUrl || `\${ARZRAIL_URL}/?tenant=${tenant?.id || '<TENANT_ID>'}`}`;
+// 5. Lock session on sign-out or embed directly:
+// Embed URL: \${ARZRAIL_URL}/?tenant=\${TENANT_ID}&embed=1
+await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/logout\`, {
+  method: 'POST',
+  headers: { 'X-Wallet-Token': walletToken }
+});`;
 
   const envRows = [
     {
@@ -555,6 +607,12 @@ const swap = await fetch(\`\${ARZRAIL_URL}/api/v1/wallet/gasless-swap\`, {
             </button>
           </form>
         </div>
+
+        {keyError && (
+          <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+            {keyError}
+          </div>
+        )}
 
         {revealedSecret && (
           <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

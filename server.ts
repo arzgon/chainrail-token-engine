@@ -87,11 +87,27 @@ function issueWalletSessionToken(tenantId: string, email: string): string {
   return token;
 }
 
-function hasWalletAccess(req: Request, tenantId: string, email: string): boolean {
+interface PartnerScopedRequest extends Request {
+  partnerTenantId?: string;
+}
+
+function hasWalletAccess(
+  req: Request,
+  tenantId: string,
+  email: string,
+  extraPartnerScope?: string
+): boolean {
   const authHeader = req.headers.authorization || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (isValidAdminToken(bearer)) return true;
-  if (bearer && chainEngine.verifyTenantApiKey(bearer, 'wallet:auth')) return true;
+  if (bearer) {
+    const authKeyTenant = chainEngine.verifyTenantApiKey(bearer, 'wallet:auth');
+    if (authKeyTenant && authKeyTenant.id === tenantId) return true;
+    if (extraPartnerScope) {
+      const scopedTenant = chainEngine.verifyTenantApiKey(bearer, extraPartnerScope);
+      if (scopedTenant && scopedTenant.id === tenantId) return true;
+    }
+  }
 
   const walletToken = String(req.headers['x-wallet-token'] || '').trim();
   if (!walletToken) return false;
@@ -118,16 +134,20 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction): void
 }
 
 function requireAdminOrPartnerScope(requiredScope: string) {
-  return (req: Request, res: Response, next: NextFunction): void => {
+  return (req: PartnerScopedRequest, res: Response, next: NextFunction): void => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (isValidAdminToken(token)) {
       next();
       return;
     }
-    if (token && chainEngine.verifyTenantApiKey(token, requiredScope)) {
-      next();
-      return;
+    if (token) {
+      const partnerTenant = chainEngine.verifyTenantApiKey(token, requiredScope);
+      if (partnerTenant) {
+        req.partnerTenantId = partnerTenant.id;
+        next();
+        return;
+      }
     }
     res.status(401).json({ error: `Authentication required (Admin session or API key with scope ${requiredScope}).` });
   };
@@ -137,10 +157,38 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
-  app.use((_req: Request, res: Response, next: NextFunction) => {
+  app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+
+    // Scoped CORS for external tenant apps (never allow wildcards, never expose /api/v1/admin/*)
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHeader && req.path.startsWith('/api/v1/') && !req.path.startsWith('/api/v1/admin')) {
+      const rawHost = String(
+        (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host || ''
+      )
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      let isSameOrigin = false;
+      try {
+        isSameOrigin = new URL(originHeader).host.toLowerCase() === rawHost;
+      } catch {
+        isSameOrigin = false;
+      }
+      if (isSameOrigin || chainEngine.isAllowedTenantOrigin(originHeader)) {
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Origin', originHeader);
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Wallet-Token');
+        res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
     next();
   });
 
@@ -308,7 +356,49 @@ async function startServer() {
   app.get('/api/v1/public/portal', (req: Request, res: Response) => {
     const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
     const matched = chainEngine.resolveTenantByHost(hostHeader);
-    res.json(chainEngine.getPublicPortalSnapshot(matched?.id || null));
+    const requestedTenantId = typeof req.query.tenant === 'string' ? req.query.tenant.trim() : null;
+    res.json(chainEngine.getPublicPortalSnapshot(matched?.id || null, requestedTenantId));
+  });
+
+  // Dynamic Tenant-Branded PWA Web App Manifest (supports custom domain or ?tenant=<id>)
+  app.get('/api/v1/public/manifest.webmanifest', (req: Request, res: Response) => {
+    const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+    const hostMatched = chainEngine.resolveTenantByHost(hostHeader);
+    const requestedId = typeof req.query.tenant === 'string' ? req.query.tenant.trim() : '';
+    const snap = chainEngine.getPublicPortalSnapshot(hostMatched?.id || null, requestedId || null);
+    const targetTenant =
+      (hostMatched ? snap.tenants.find((t) => t.id === hostMatched.id) : undefined) ||
+      (requestedId ? snap.tenants.find((t) => t.id === requestedId) : undefined) ||
+      snap.tenants[0];
+
+    const appName = targetTenant ? `${targetTenant.name} Wallet` : 'ArzRail Multi-Chain Wallet';
+    const shortName = targetTenant ? targetTenant.name.slice(0, 12) : 'ArzRail';
+    const themeColor = targetTenant?.primaryColor || '#0F172A';
+    const startUrl = hostMatched || !targetTenant ? '/' : `/?tenant=${encodeURIComponent(targetTenant.id)}`;
+
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.json({
+      id: startUrl,
+      name: appName,
+      short_name: shortName,
+      description: `Non-custodial gasless Web3 wallet & asset manager for ${targetTenant?.name || 'ArzRail'}.`,
+      theme_color: themeColor,
+      background_color: '#f8fafc',
+      display: 'standalone',
+      orientation: 'portrait-primary',
+      scope: '/',
+      start_url: startUrl,
+      launch_handler: {
+        client_mode: ['focus-existing', 'auto'],
+      },
+      categories: ['finance', 'utilities'],
+      icons: [
+        { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: '/pwa-maskable-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ],
+    });
   });
 
   // Admin Protected Snapshot & Live Market Valuation Refresh
@@ -1271,9 +1361,10 @@ async function startServer() {
     try {
       const authHeader = req.headers.authorization || '';
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      // Only a real server-to-server Partner API Key (wallet:auth scope) may bypass end-user proof.
+      // Only a real server-to-server Partner API Key (wallet:auth scope) belonging to THIS tenant may bypass end-user proof.
       // Browser Admin session tokens must NEVER silently bypass OTP / Passkey / Wallet signature checks.
-      const trustedPartnerApiCall = Boolean(token && chainEngine.verifyTenantApiKey(token, 'wallet:auth'));
+      const partnerTenant = token ? chainEngine.verifyTenantApiKey(token, 'wallet:auth') : null;
+      const trustedPartnerApiCall = Boolean(partnerTenant && partnerTenant.id === tenantId);
 
       const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
       const matched = chainEngine.resolveTenantByHost(hostHeader);
@@ -1384,7 +1475,7 @@ async function startServer() {
     try {
       const tenantId = String(req.body?.tenantId || '');
       const email = String(req.body?.email || '');
-      if (!hasWalletAccess(req, tenantId, email)) {
+      if (!hasWalletAccess(req, tenantId, email, 'token:read')) {
         res.status(401).json({ error: 'Wallet session or admin authorization required.' });
         return;
       }
@@ -1521,7 +1612,7 @@ async function startServer() {
         res.status(404).json({ error: 'Wallet not found.' });
         return;
       }
-      if (!hasWalletAccess(req, targetWallet.tenantId, targetWallet.email)) {
+      if (!hasWalletAccess(req, targetWallet.tenantId, targetWallet.email, 'gasless:swap')) {
         res.status(401).json({ error: 'Wallet session or admin authorization required.' });
         return;
       }
@@ -1550,7 +1641,7 @@ async function startServer() {
         res.status(404).json({ error: 'Wallet not found.' });
         return;
       }
-      if (!hasWalletAccess(req, targetWallet.tenantId, targetWallet.email)) {
+      if (!hasWalletAccess(req, targetWallet.tenantId, targetWallet.email, 'gasless:swap')) {
         res.status(401).json({ error: 'Wallet session or admin authorization required.' });
         return;
       }
@@ -1572,23 +1663,48 @@ async function startServer() {
   });
 
   // Modular Escrow & EIP-712 / TIP-712 Settlement Router (Admin or Scoped API Key)
-  app.get('/api/v1/escrows', requireAdminOrPartnerScope('escrow:settle'), (_req: Request, res: Response) => {
-    res.json({ escrows: chainEngine.getSnapshot().escrows });
+  app.get('/api/v1/escrows', requireAdminOrPartnerScope('escrow:settle'), (req: PartnerScopedRequest, res: Response) => {
+    const allEscrows = chainEngine.getSnapshot().escrows;
+    const escrows = req.partnerTenantId
+      ? allEscrows.filter((e) => e.tenantId === req.partnerTenantId)
+      : allEscrows;
+    res.json({ escrows });
   });
 
-  app.post('/api/v1/escrows/lock', requireAdminOrPartnerScope('escrow:settle'), (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/lock', requireAdminOrPartnerScope('escrow:settle'), (req: PartnerScopedRequest, res: Response) => {
     try {
+      const requestedTenantId = String(req.body?.tenantId || '');
+      if (req.partnerTenantId && requestedTenantId !== req.partnerTenantId) {
+        res.status(403).json({ error: 'API key is not authorized for this tenant.' });
+        return;
+      }
       const escrow = chainEngine.lockEscrow(req.body || {});
-      res.status(201).json({ escrow, snapshot: chainEngine.getSnapshot() });
+      res.status(201).json({
+        escrow,
+        ...(req.partnerTenantId ? {} : { snapshot: chainEngine.getSnapshot() }),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Escrow lock failed.' });
     }
   });
 
-  app.post('/api/v1/escrows/settle', requireAdminOrPartnerScope('escrow:settle'), async (req: Request, res: Response) => {
+  app.post('/api/v1/escrows/settle', requireAdminOrPartnerScope('escrow:settle'), async (req: PartnerScopedRequest, res: Response) => {
     try {
+      const escrowId = String(req.body?.escrowId || '');
+      if (req.partnerTenantId) {
+        const target = chainEngine
+          .getSnapshot()
+          .escrows.find((e) => e.id === escrowId || e.escrowIdBytes32 === escrowId);
+        if (target && target.tenantId !== req.partnerTenantId) {
+          res.status(403).json({ error: 'API key is not authorized for this escrow tenant.' });
+          return;
+        }
+      }
       const result = await chainEngine.settleEscrow(req.body || {});
-      res.json({ ...result, snapshot: chainEngine.getSnapshot() });
+      res.json({
+        ...result,
+        ...(req.partnerTenantId ? {} : { snapshot: chainEngine.getSnapshot() }),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Escrow settlement failed.' });
     }

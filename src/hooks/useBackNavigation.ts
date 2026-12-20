@@ -26,6 +26,8 @@ interface UseBackNavigationOptions<TTab extends string> {
   hasDraft?: boolean;
   /** Optional custom query parameter name (e.g. 'tab' or 'adminTab') */
   queryParam?: string;
+  /** Disable window.history mutation when running inside an embedded third-party iframe */
+  disabled?: boolean;
 }
 
 function buildUrlWithTab(queryParam: string, tab: string, rootTab: string): string {
@@ -56,6 +58,7 @@ export function useBackNavigation<TTab extends string>({
   isBusy = false,
   hasDraft = false,
   queryParam = 'tab',
+  disabled = false,
 }: UseBackNavigationOptions<TTab>) {
   const [exitPromptMessage, setExitPromptMessage] = useState<string | null>(null);
 
@@ -108,9 +111,9 @@ export function useBackNavigation<TTab extends string>({
     }, 2600);
   }, []);
 
-  // Initialize sentinel buffer beneath current route once on mount
+  // Initialize sentinel buffer beneath current route once on mount (skipped in embedded iframes)
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (disabled || typeof window === 'undefined') return;
     const state = window.history.state as Partial<ManagedHistoryState> | null;
     if (!state?.__arzManaged) {
       const rootUrl = buildUrlWithTab(queryParam, rootTabRef.current, rootTabRef.current);
@@ -130,10 +133,10 @@ export function useBackNavigation<TTab extends string>({
       };
       window.history.pushState(activeState, '', curUrl);
     }
-  }, [queryParam]);
+  }, [disabled, queryParam]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (disabled || typeof window === 'undefined') return;
 
     const handlePopState = (event: PopStateEvent) => {
       if (exitingRef.current) {
@@ -210,14 +213,14 @@ export function useBackNavigation<TTab extends string>({
         window.clearTimeout(exitTimerRef.current);
       }
     };
-  }, [clearExitPrompt, queryParam, showExitPrompt]);
+  }, [clearExitPrompt, disabled, queryParam, showExitPrompt]);
 
   const navigateTab = useCallback(
     (nextTab: TTab) => {
       clearExitPrompt();
       if (nextTab === currentTabRef.current) return;
       onTabChangeRef.current(nextTab);
-      if (typeof window !== 'undefined') {
+      if (!disabled && typeof window !== 'undefined') {
         const nextState: ManagedHistoryState = {
           __arzManaged: true,
           __arzRoot: nextTab === rootTabRef.current,
@@ -231,11 +234,12 @@ export function useBackNavigation<TTab extends string>({
         );
       }
     },
-    [clearExitPrompt, queryParam]
+    [clearExitPrompt, disabled, queryParam]
   );
 
   const confirmExitNow = useCallback(() => {
     clearExitPrompt();
+    if (disabled) return;
     exitingRef.current = true;
     if (typeof window !== 'undefined') {
       if (window.history.length > 2) {
@@ -245,7 +249,7 @@ export function useBackNavigation<TTab extends string>({
         window.history.back();
       }
     }
-  }, [clearExitPrompt]);
+  }, [clearExitPrompt, disabled]);
 
   return {
     navigateTab,
