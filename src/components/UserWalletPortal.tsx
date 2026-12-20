@@ -20,7 +20,21 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import { api, ApiError, setWalletSessionToken, type PublicPortalSnapshot } from '../api';
+import {
+  api,
+  ApiError,
+  getWalletSessionToken,
+  setWalletSessionToken,
+  type PublicPortalSnapshot,
+} from '../api';
+import {
+  readSessionJson,
+  removeSessionKey,
+  useAndroidLifecycle,
+  writeSessionJson,
+} from '../hooks/useAndroidLifecycle';
+import { useBackNavigation } from '../hooks/useBackNavigation';
+import { BackExitToast, OfflineIndicator, PWAInstallButton } from './PwaStatusBar';
 import type { PortfolioAssetItem, SmartWalletAccount, UserPortfolioSummary } from '../types';
 import { ChainIcon, shortHex } from './ChainIcon';
 import {
@@ -36,6 +50,51 @@ interface UserWalletPortalProps {
 }
 
 type WalletTab = 'overview' | 'swap' | 'send' | 'receive' | 'activity' | 'security';
+const VALID_WALLET_TABS: readonly WalletTab[] = [
+  'overview',
+  'swap',
+  'send',
+  'receive',
+  'activity',
+  'security',
+];
+
+const WALLET_ACTIVITY_STORAGE_KEY = 'arzrail_wallet_activity_v1';
+
+interface WalletActivityDraft {
+  tenantId?: string;
+  selectedTokenId?: string;
+  activeWalletId?: string;
+  tab?: WalletTab;
+  assetViewMode?: 'assets' | 'networks';
+  hideBalances?: boolean;
+  hideZeroBalances?: boolean;
+  assetSearch?: string;
+  email?: string;
+  authMethod?: 'email' | 'passkey' | 'browser-wallet';
+  otpRequested?: boolean;
+  otpCode?: string;
+  swapUsdc?: string;
+  sendTo?: string;
+  sendAmount?: string;
+  receiveRequestAmount?: string;
+  clientSecretKey?: string | null;
+  scrollY?: number;
+  savedAt?: number;
+}
+
+function resolveInitialWalletTab(draftTab?: WalletTab): WalletTab {
+  if (typeof window !== 'undefined') {
+    const t = new URLSearchParams(window.location.search).get('tab');
+    if (t && VALID_WALLET_TABS.includes(t as WalletTab)) {
+      return t as WalletTab;
+    }
+  }
+  if (draftTab && VALID_WALLET_TABS.includes(draftTab)) {
+    return draftTab;
+  }
+  return 'overview';
+}
 
 const INPUT_CLASS =
   'w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600 transition-colors';
@@ -126,34 +185,53 @@ function formatMmSs(totalSeconds: number): string {
 }
 
 export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenantId }) => {
+  const initialDraftRef = useRef<WalletActivityDraft | null>(null);
+  if (initialDraftRef.current === null) {
+    initialDraftRef.current = readSessionJson<WalletActivityDraft>(WALLET_ACTIVITY_STORAGE_KEY) || {};
+  }
+  const initialDraft = initialDraftRef.current;
+
   const [portal, setPortal] = useState<PublicPortalSnapshot | null>(null);
+  const [resumingSession, setResumingSession] = useState<boolean>(() => Boolean(getWalletSessionToken()));
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const [selectedTenantId, setSelectedTenantId] = useState<string>(initialTenantId || '');
-  const [selectedTokenId, setSelectedTokenId] = useState<string>('');
+  const [selectedTenantId, setSelectedTenantId] = useState<string>(
+    initialTenantId || initialDraft.tenantId || ''
+  );
+  const [selectedTokenId, setSelectedTokenId] = useState<string>(initialDraft.selectedTokenId || '');
   const [activeWallet, setActiveWallet] = useState<SmartWalletAccount | null>(null);
   const [portfolio, setPortfolio] = useState<UserPortfolioSummary | null>(null);
-  const [clientSecretKey, setClientSecretKey] = useState<string | null>(null);
+  const [clientSecretKey, setClientSecretKey] = useState<string | null>(
+    initialDraft.clientSecretKey ?? null
+  );
   const [showKey, setShowKey] = useState(false);
 
   // TrustWallet-style portfolio display preferences
-  const [hideBalances, setHideBalances] = useState(false);
-  const [assetViewMode, setAssetViewMode] = useState<'assets' | 'networks'>('assets');
-  const [hideZeroBalances, setHideZeroBalances] = useState(false);
-  const [assetSearch, setAssetSearch] = useState('');
+  const [hideBalances, setHideBalances] = useState(Boolean(initialDraft.hideBalances));
+  const [assetViewMode, setAssetViewMode] = useState<'assets' | 'networks'>(
+    initialDraft.assetViewMode === 'networks' ? 'networks' : 'assets'
+  );
+  const [hideZeroBalances, setHideZeroBalances] = useState(Boolean(initialDraft.hideZeroBalances));
+  const [assetSearch, setAssetSearch] = useState(initialDraft.assetSearch || '');
   const [activateChainId, setActivateChainId] = useState<number>(0);
 
-  const [email, setEmail] = useState('');
-  const [authMethod, setAuthMethod] = useState<'email' | 'passkey' | 'browser-wallet'>('email');
-  const [otpRequested, setOtpRequested] = useState(false);
-  const [otpCode, setOtpCode] = useState('');
+  const [email, setEmail] = useState(initialDraft.email || '');
+  const [authMethod, setAuthMethod] = useState<'email' | 'passkey' | 'browser-wallet'>(
+    initialDraft.authMethod === 'passkey' || initialDraft.authMethod === 'browser-wallet'
+      ? initialDraft.authMethod
+      : 'email'
+  );
+  const [otpRequested, setOtpRequested] = useState(Boolean(initialDraft.otpRequested));
+  const [otpCode, setOtpCode] = useState(initialDraft.otpCode || '');
   const [otpTimersByKey, setOtpTimersByKey] = useState<Record<string, OtpTimingEntry>>(loadStoredOtpTimers);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [tab, setTab] = useState<WalletTab>('overview');
+  const [tab, setTab] = useState<WalletTab>(() => resolveInitialWalletTab(initialDraft.tab));
 
-  const [swapUsdc, setSwapUsdc] = useState('25');
-  const [sendTo, setSendTo] = useState('');
-  const [sendAmount, setSendAmount] = useState('10');
-  const [receiveRequestAmount, setReceiveRequestAmount] = useState('');
+  const [swapUsdc, setSwapUsdc] = useState(initialDraft.swapUsdc || '25');
+  const [sendTo, setSendTo] = useState(initialDraft.sendTo || '');
+  const [sendAmount, setSendAmount] = useState(initialDraft.sendAmount || '10');
+  const [receiveRequestAmount, setReceiveRequestAmount] = useState(
+    initialDraft.receiveRequestAmount || ''
+  );
   const [scannerOpen, setScannerOpen] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -162,6 +240,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
   const [copied, setCopied] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const authSubmitLockRef = useRef(false);
+  const backgroundRefreshLockRef = useRef(false);
   const [passkeys, setPasskeys] = useState<
     Array<{
       id: string;
@@ -212,27 +291,88 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
   }, [portal?.tenants, selectedTenantId, authMethod]);
 
   useEffect(() => {
-    api
-      .getPublicPortal()
-      .then((data) => {
-        setPortal(data);
+    let active = true;
+    const hasToken = Boolean(getWalletSessionToken());
+    const preferredWalletId = initialDraftRef.current?.activeWalletId;
+
+    const bootstrap = async () => {
+      try {
+        const [portalData, resumed] = await Promise.all([
+          api.getPublicPortal(),
+          hasToken
+            ? api.resumeWalletSession(preferredWalletId).catch(() => ({ authenticated: false as const }))
+            : Promise.resolve({ authenticated: false as const }),
+        ]);
+        if (!active) return;
+
+        if (resumed.authenticated && resumed.wallet && resumed.portfolio) {
+          const effectivePortal = resumed.portal || portalData;
+          setPortal(effectivePortal);
+          setActiveWallet(resumed.wallet);
+          setPortfolio(resumed.portfolio);
+          setSelectedTenantId(resumed.wallet.tenantId);
+          const resumedTenant = effectivePortal.tenants.find((t) => t.id === resumed.wallet!.tenantId);
+          if (resumedTenant && typeof document !== 'undefined') {
+            document.title = `${resumedTenant.name} Wallet`;
+          }
+          const savedScroll = initialDraftRef.current?.scrollY;
+          if (savedScroll && savedScroll > 0) {
+            window.requestAnimationFrame(() => window.scrollTo(0, savedScroll));
+          }
+          // Silently sync live balances if resumed after >=20s away
+          const ageMs = initialDraftRef.current?.savedAt ? Date.now() - initialDraftRef.current.savedAt : 0;
+          if (ageMs >= 20_000) {
+            api
+              .syncUserPortfolio({
+                tenantId: resumed.wallet.tenantId,
+                email: resumed.wallet.email,
+                syncOnChain: true,
+              })
+              .then((synced) => {
+                if (!active) return;
+                setPortfolio(synced.portfolio);
+                setPortal(synced.portal);
+                const updated = synced.portfolio.wallets.find((w) => w.id === resumed.wallet!.id);
+                if (updated) setActiveWallet(updated);
+              })
+              .catch(() => undefined);
+          }
+          return;
+        }
+
+        if (hasToken) {
+          setWalletSessionToken(null);
+          setClientSecretKey(null);
+        }
+
+        setPortal(portalData);
         const targetTenant =
-          (data.matchedTenantId ? data.tenants.find((t) => t.id === data.matchedTenantId) : undefined) ||
-          data.tenants.find((t) => t.id === (initialTenantId || selectedTenantId)) ||
-          data.tenants[0];
+          (portalData.matchedTenantId
+            ? portalData.tenants.find((t) => t.id === portalData.matchedTenantId)
+            : undefined) ||
+          portalData.tenants.find((t) => t.id === (initialTenantId || selectedTenantId)) ||
+          portalData.tenants[0];
         if (targetTenant) {
           setSelectedTenantId(targetTenant.id);
-          if (targetTenant.assignedTokenId) {
+          if (!selectedTokenId && targetTenant.assignedTokenId) {
             setSelectedTokenId(targetTenant.assignedTokenId);
           }
           if (typeof document !== 'undefined') {
             document.title = `${targetTenant.name} Wallet`;
           }
         }
-      })
-      .catch((err) => {
+      } catch (err) {
+        if (!active) return;
         setLoadErr(err instanceof Error ? err.message : 'Unable to reach ArzRail service.');
-      });
+      } finally {
+        if (active) setResumingSession(false);
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const tenant = portal?.tenants.find((t) => t.id === selectedTenantId) || portal?.tenants[0];
@@ -297,6 +437,120 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
       }
     };
   }, []);
+
+  const persistWalletActivitySnapshot = () => {
+    writeSessionJson(WALLET_ACTIVITY_STORAGE_KEY, {
+      tenantId: selectedTenantId,
+      selectedTokenId,
+      activeWalletId: activeWallet?.id,
+      tab,
+      assetViewMode,
+      hideBalances,
+      hideZeroBalances,
+      assetSearch,
+      email,
+      authMethod,
+      otpRequested,
+      otpCode,
+      swapUsdc,
+      sendTo,
+      sendAmount,
+      receiveRequestAmount,
+      clientSecretKey,
+      scrollY: typeof window !== 'undefined' ? Math.round(window.scrollY) : 0,
+      savedAt: Date.now(),
+    } satisfies WalletActivityDraft);
+  };
+
+  useEffect(() => {
+    persistWalletActivitySnapshot();
+  }, [
+    selectedTenantId,
+    selectedTokenId,
+    activeWallet?.id,
+    tab,
+    assetViewMode,
+    hideBalances,
+    hideZeroBalances,
+    assetSearch,
+    email,
+    authMethod,
+    otpRequested,
+    otpCode,
+    swapUsdc,
+    sendTo,
+    sendAmount,
+    receiveRequestAmount,
+    clientSecretKey,
+  ]);
+
+  const quietSyncAfterResume = async () => {
+    if (!activeWallet || !tenant || backgroundRefreshLockRef.current) return;
+    backgroundRefreshLockRef.current = true;
+    try {
+      const synced = await api.syncUserPortfolio({
+        tenantId: tenant.id,
+        email: activeWallet.email,
+        syncOnChain: true,
+      });
+      setPortfolio(synced.portfolio);
+      setPortal(synced.portal);
+      const updated = synced.portfolio.wallets.find((w) => w.id === activeWallet.id);
+      if (updated) setActiveWallet(updated);
+    } catch {
+      // Keep active view uninterrupted if offline or transient error on resume
+    } finally {
+      backgroundRefreshLockRef.current = false;
+    }
+  };
+
+  useAndroidLifecycle({
+    onBackground: () => {
+      persistWalletActivitySnapshot();
+    },
+    onResume: ({ hiddenDurationMs, fromBfCache }) => {
+      setNowMs(Date.now());
+      if (activeWallet && (hiddenDurationMs >= 20_000 || fromBfCache)) {
+        void quietSyncAfterResume();
+      }
+    },
+    protectUnload: busy,
+  });
+
+  const {
+    navigateTab,
+    exitPromptMessage,
+    dismissExitPrompt,
+    confirmExitNow,
+  } = useBackNavigation<WalletTab>({
+    portal: 'wallet',
+    currentTab: tab,
+    rootTab: 'overview',
+    onTabChange: (nextTab) => {
+      setTab(nextTab);
+    },
+    dismissTopLayer: () => {
+      if (scannerOpen) {
+        setScannerOpen(false);
+        return true;
+      }
+      if (!activeWallet && authMethod === 'email' && otpRequested) {
+        setOtpRequested(false);
+        setError(null);
+        return true;
+      }
+      if (activeWallet && tab === 'overview' && assetViewMode === 'networks') {
+        setAssetViewMode('assets');
+        return true;
+      }
+      return false;
+    },
+    isBusy: busy,
+    hasDraft: Boolean(
+      sendTo.trim() || otpCode.trim() || otpRequested || (activeWallet && tab !== 'overview')
+    ),
+    queryParam: 'tab',
+  });
 
   const recordOtpTiming = (otpKey: string, resendSeconds: number, expiresAt: number | null) => {
     const now = Date.now();
@@ -667,7 +921,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     const targetWallet = userWallets.find((w) => w.id === asset.walletId);
     if (targetWallet) setActiveWallet(targetWallet);
     if (asset.tokenId) setSelectedTokenId(asset.tokenId);
-    if (targetTab) setTab(targetTab);
+    if (targetTab) navigateTab(targetTab);
   };
 
   const usdcNum = Number(swapUsdc) || 0;
@@ -741,7 +995,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     if (parsed.amount && Number(parsed.amount) > 0) {
       setSendAmount(parsed.amount);
     }
-    setTab('send');
+    navigateTab('send');
     setError(null);
     setNotice(
       `QR scanned: ${shortHex(parsed.address, 6, 5)}${
@@ -760,10 +1014,10 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
     );
   }
 
-  if (!portal) {
+  if (!portal || resumingSession) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 text-sm text-slate-600">
-        Loading ArzRail wallet...
+        {resumingSession ? 'Resuming your wallet activity...' : 'Loading ArzRail wallet...'}
       </div>
     );
   }
@@ -856,6 +1110,8 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
             </select>
           )}
 
+          <PWAInstallButton compact />
+
           {!portal.matchedTenantId && portal.tenants.length > 1 && (
             <select
               value={tenant.id}
@@ -867,12 +1123,17 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 if (typeof document !== 'undefined' && nextTenant) {
                   document.title = `${nextTenant.name} Wallet`;
                 }
+                if (getWalletSessionToken()) {
+                  api.logoutWallet().catch(() => undefined);
+                }
                 setActiveWallet(null);
                 setPortfolio(null);
+                setClientSecretKey(null);
                 setWalletSessionToken(null);
+                removeSessionKey(WALLET_ACTIVITY_STORAGE_KEY);
                 setOtpRequested(false);
                 setOtpCode('');
-                setTab('overview');
+                navigateTab('overview');
                 setNotice(null);
                 setError(null);
               }}
@@ -1163,11 +1424,15 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                   <button
                     type="button"
                     onClick={() => {
+                      if (getWalletSessionToken()) {
+                        api.logoutWallet().catch(() => undefined);
+                      }
                       setActiveWallet(null);
                       setPortfolio(null);
                       setClientSecretKey(null);
                       setWalletSessionToken(null);
-                      setTab('overview');
+                      removeSessionKey(WALLET_ACTIVITY_STORAGE_KEY);
+                      navigateTab('overview');
                       setSendTo('');
                       setOtpRequested(false);
                       setOtpCode('');
@@ -1273,7 +1538,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setTab('receive')}
+                  onClick={() => navigateTab('receive')}
                   className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
                 >
                   <QrCode className="w-4 h-4" /> Receive QR
@@ -1288,14 +1553,14 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTab('swap')}
+                  onClick={() => navigateTab('swap')}
                   className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
                 >
                   <ArrowDownUp className="w-4 h-4" /> Swap USDC
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTab('security')}
+                  onClick={() => navigateTab('security')}
                   className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer whitespace-nowrap"
                 >
                   <KeyRound className="w-4 h-4" /> Keys
@@ -1329,7 +1594,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setTab(id)}
+                  onClick={() => navigateTab(id)}
                   className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg cursor-pointer transition-colors whitespace-nowrap ${
                     tab === id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
@@ -1972,7 +2237,7 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
               <button
                 key={id}
                 type="button"
-                onClick={() => setTab(id)}
+                onClick={() => navigateTab(id)}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
                   active ? 'text-slate-900' : 'text-slate-500'
                 }`}
@@ -1992,6 +2257,21 @@ export const UserWalletPortal: React.FC<UserWalletPortalProps> = ({ initialTenan
         onScan={handleQrScanned}
         expectedVmType={activeVm}
         accentColor={tenant.primaryColor}
+      />
+
+      <OfflineIndicator
+        onReconnect={() => {
+          if (activeWallet) {
+            void quietSyncAfterResume();
+          }
+        }}
+      />
+
+      <BackExitToast
+        message={exitPromptMessage}
+        hasBottomNav={Boolean(activeWallet)}
+        onStay={dismissExitPrompt}
+        onExit={confirmExitNow}
       />
     </div>
   );

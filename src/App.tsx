@@ -40,6 +40,15 @@ import { TokenPlaybookView } from './components/TokenPlaybookView';
 import { MultichainView } from './components/MultichainView';
 import { UserWalletPortal } from './components/UserWalletPortal';
 
+import {
+  readSessionJson,
+  removeSessionKey,
+  useAndroidLifecycle,
+  writeSessionJson,
+} from './hooks/useAndroidLifecycle';
+import { useBackNavigation } from './hooks/useBackNavigation';
+import { BackExitToast, OfflineIndicator, PWAInstallButton } from './components/PwaStatusBar';
+
 type NavTab =
   | 'overview'
   | 'checklist'
@@ -71,6 +80,25 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'api', label: 'Docs & API', icon: Terminal },
 ];
 
+const VALID_ADMIN_TABS = new Set<NavTab>(NAV_ITEMS.map((item) => item.id));
+const ADMIN_ACTIVITY_STORAGE_KEY = 'arzrail_admin_activity_v1';
+
+interface AdminActivityDraft {
+  activeTab?: NavTab;
+  selectedChainId?: number;
+  scrollY?: number;
+  savedAt?: number;
+}
+
+function resolveInitialAdminTab(draftTab?: NavTab): NavTab {
+  if (typeof window !== 'undefined') {
+    const t = new URLSearchParams(window.location.search).get('adminTab') as NavTab | null;
+    if (t && VALID_ADMIN_TABS.has(t)) return t;
+  }
+  if (draftTab && VALID_ADMIN_TABS.has(draftTab)) return draftTab;
+  return 'overview';
+}
+
 function resolveRouteState(): { mode: 'admin' | 'wallet'; tenantId?: string } {
   if (typeof window === 'undefined') {
     return { mode: 'wallet' };
@@ -93,36 +121,6 @@ export default function App() {
   const [portalMode, setPortalMode] = useState<'admin' | 'wallet'>(initial.mode);
   const [portalTenantId, setPortalTenantId] = useState<string | undefined>(initial.tenantId);
 
-  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
-  const [adminPassword, setAdminPassword] = useState('');
-  const [adminPasswordConfirm, setAdminPasswordConfirm] = useState('');
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-
-  const [activeTab, setActiveTab] = useState<NavTab>('overview');
-  const [snapshot, setSnapshot] = useState<PlatformSnapshot | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  const [selectedChainId, setSelectedChainId] = useState<number>(137);
-  const [connectedSigner, setConnectedSigner] = useState<string | null>(null);
-  const [signerNotice, setSignerNotice] = useState<string | null>(null);
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [wizardOpen, setWizardOpen] = useState(false);
-
-  const loadAdminState = async () => {
-    setLoading(true);
-    try {
-      const data = await api.getState();
-      setSnapshot(data);
-      setLoadError(null);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load ArzRail engine.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
     const onPopState = () => {
       const next = resolveRouteState();
@@ -133,15 +131,146 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const openUserPortal = (tenantId?: string) => {
+    const nextUrl = tenantId ? `/?tenant=${encodeURIComponent(tenantId)}` : '/';
+    if (typeof window !== 'undefined') {
+      window.history.pushState({ portal: 'wallet', tab: 'overview' }, '', nextUrl);
+    }
+    setPortalTenantId(tenantId);
+    setPortalMode('wallet');
+  };
+
+  if (portalMode === 'wallet') {
+    return <UserWalletPortal initialTenantId={portalTenantId} />;
+  }
+
+  return (
+    <AdminConsole
+      onOpenUserPortal={openUserPortal}
+      onExternalPopState={() => {
+        const next = resolveRouteState();
+        setPortalMode(next.mode);
+        setPortalTenantId(next.tenantId);
+      }}
+    />
+  );
+}
+
+const AdminConsole: React.FC<{
+  onOpenUserPortal: (tenantId?: string) => void;
+  onExternalPopState: () => void;
+}> = ({ onOpenUserPortal, onExternalPopState }) => {
+  const initialDraft = readSessionJson<AdminActivityDraft>(ADMIN_ACTIVITY_STORAGE_KEY) || {};
+
+  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminPasswordConfirm, setAdminPasswordConfirm] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<NavTab>(() =>
+    resolveInitialAdminTab(initialDraft.activeTab)
+  );
+  const [snapshot, setSnapshot] = useState<PlatformSnapshot | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [selectedChainId, setSelectedChainId] = useState<number>(
+    initialDraft.selectedChainId || 137
+  );
+  const [connectedSigner, setConnectedSigner] = useState<string | null>(null);
+  const [signerNotice, setSignerNotice] = useState<string | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
+
+  const persistAdminActivity = () => {
+    writeSessionJson(ADMIN_ACTIVITY_STORAGE_KEY, {
+      activeTab,
+      selectedChainId,
+      scrollY: typeof window !== 'undefined' ? Math.round(window.scrollY) : 0,
+      savedAt: Date.now(),
+    } satisfies AdminActivityDraft);
+  };
+
   useEffect(() => {
-    if (portalMode !== 'admin') return;
+    persistAdminActivity();
+  }, [activeTab, selectedChainId]);
+
+  const loadAdminState = async () => {
+    setLoading(true);
+    try {
+      const data = await api.getState();
+      setSnapshot(data);
+      setLoadError(null);
+      if (initialDraft.scrollY && initialDraft.scrollY > 0) {
+        const y = initialDraft.scrollY;
+        window.requestAnimationFrame(() => window.scrollTo(0, y));
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load ArzRail engine.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const quietRefreshAdminState = async () => {
+    if (!authStatus?.authenticated) return;
+    try {
+      const data = await api.getState();
+      setSnapshot(data);
+      setLoadError(null);
+    } catch {
+      // Keep active admin view intact on background refresh error
+    }
+  };
+
+  useAndroidLifecycle({
+    onBackground: () => {
+      persistAdminActivity();
+    },
+    onResume: ({ hiddenDurationMs, fromBfCache }) => {
+      if (authStatus?.authenticated && (hiddenDurationMs >= 30_000 || fromBfCache)) {
+        void quietRefreshAdminState();
+      }
+    },
+    protectUnload: authBusy || loading,
+  });
+
+  const {
+    navigateTab,
+    exitPromptMessage,
+    dismissExitPrompt,
+    confirmExitNow,
+  } = useBackNavigation<NavTab>({
+    portal: 'admin',
+    currentTab: activeTab,
+    rootTab: 'overview',
+    onTabChange: setActiveTab,
+    onExternalPopState,
+    dismissTopLayer: () => {
+      if (mobileNavOpen) {
+        setMobileNavOpen(false);
+        return true;
+      }
+      if (wizardOpen) {
+        setWizardOpen(false);
+        return true;
+      }
+      return false;
+    },
+    isBusy: authBusy || loading,
+    hasDraft: Boolean(snapshot && activeTab !== 'overview'),
+    queryParam: 'adminTab',
+  });
+
+  useEffect(() => {
     setLoading(true);
     api
       .getAdminAuthStatus()
       .then((status) => {
         setAuthStatus(status);
         if (status.authenticated) {
-          loadAdminState();
+          void loadAdminState();
         } else {
           setLoading(false);
         }
@@ -150,7 +279,7 @@ export default function App() {
         setLoadError(err instanceof Error ? err.message : 'Failed to reach backend.');
         setLoading(false);
       });
-  }, [portalMode]);
+  }, []);
 
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -210,18 +339,10 @@ export default function App() {
       // Ignore network errors on logout
     }
     setAdminBearerToken(null);
+    removeSessionKey(ADMIN_ACTIVITY_STORAGE_KEY);
     setSnapshot(null);
     const status = await api.getAdminAuthStatus();
     setAuthStatus(status);
-  };
-
-  const openUserPortal = (tenantId?: string) => {
-    const nextUrl = tenantId ? `/?tenant=${encodeURIComponent(tenantId)}` : '/';
-    if (typeof window !== 'undefined') {
-      window.history.pushState({}, '', nextUrl);
-    }
-    setPortalTenantId(tenantId);
-    setPortalMode('wallet');
   };
 
   const handleConnectSigner = async () => {
@@ -241,11 +362,6 @@ export default function App() {
     }
   };
 
-  // Edge separation: default '/' route renders ONLY the end-user Web Wallet App with zero admin links
-  if (portalMode === 'wallet') {
-    return <UserWalletPortal initialTenantId={portalTenantId} />;
-  }
-
   // Admin Bootstrap or Sign-In Gate (only reachable on /admin or ?portal=admin)
   if (!authStatus || !authStatus.authenticated) {
     const needsBootstrap = authStatus ? !authStatus.envConfigured && !authStatus.bootstrapped : false;
@@ -263,7 +379,7 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => openUserPortal()}
+              onClick={() => onOpenUserPortal()}
               className="inline-flex items-center gap-1 min-h-[36px] text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
             >
               End-User Wallet <ExternalLink className="w-3.5 h-3.5" />
@@ -375,13 +491,19 @@ export default function App() {
             <span>Are you an end user?</span>
             <button
               type="button"
-              onClick={() => openUserPortal()}
+              onClick={() => onOpenUserPortal()}
               className="font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
             >
               Return to Web Wallet →
             </button>
           </div>
         </div>
+        <OfflineIndicator />
+        <BackExitToast
+          message={exitPromptMessage}
+          onStay={dismissExitPrompt}
+          onExit={confirmExitNow}
+        />
       </div>
     );
   }
@@ -410,7 +532,7 @@ export default function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => navigateTab(item.id)}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   active
                     ? 'bg-slate-900 text-white'
@@ -425,6 +547,7 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-200 space-y-2.5">
+          <PWAInstallButton />
           {snapshot && (
             <button
               onClick={() => setWizardOpen(true)}
@@ -435,7 +558,7 @@ export default function App() {
             </button>
           )}
           <button
-            onClick={() => openUserPortal()}
+            onClick={() => onOpenUserPortal()}
             className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 transition-colors cursor-pointer"
           >
             <span>End-User Wallet App</span>
@@ -476,7 +599,7 @@ export default function App() {
                   <button
                     key={item.id}
                     onClick={() => {
-                      setActiveTab(item.id);
+                      navigateTab(item.id);
                       setMobileNavOpen(false);
                     }}
                     className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium cursor-pointer ${
@@ -492,6 +615,7 @@ export default function App() {
               })}
             </nav>
             <div className="p-4 border-t border-slate-200 space-y-2">
+              <PWAInstallButton />
               {snapshot && (
                 <button
                   onClick={() => {
@@ -507,7 +631,7 @@ export default function App() {
               <button
                 onClick={() => {
                   setMobileNavOpen(false);
-                  openUserPortal();
+                  onOpenUserPortal();
                 }}
                 className="w-full min-h-[44px] flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-blue-700 bg-blue-50 cursor-pointer"
               >
@@ -547,6 +671,10 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <div className="lg:hidden">
+              <PWAInstallButton compact />
+            </div>
+
             {snapshot && (
               <div className="flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-slate-50">
                 <ChainIcon chainId={selectedChainId} size={16} />
@@ -605,14 +733,14 @@ export default function App() {
               {activeTab === 'overview' && (
                 <OverviewView
                   snapshot={snapshot}
-                  onNavigate={(tab) => setActiveTab(tab as NavTab)}
+                  onNavigate={(tab) => navigateTab(tab as NavTab)}
                 />
               )}
               {activeTab === 'checklist' && (
                 <ChecklistView
                   snapshot={snapshot}
                   onSnapshot={setSnapshot}
-                  onNavigate={(tab) => setActiveTab(tab as NavTab)}
+                  onNavigate={(tab) => navigateTab(tab as NavTab)}
                   envPasscodeLocked={Boolean(authStatus?.envConfigured)}
                   onOpenWizard={() => setWizardOpen(true)}
                 />
@@ -626,36 +754,36 @@ export default function App() {
                   selectedChainId={selectedChainId}
                   connectedSigner={connectedSigner}
                   onSnapshot={setSnapshot}
-                  onOpenPlaybook={() => setActiveTab('playbook')}
-                  onOpenMultichain={() => setActiveTab('multichain')}
+                  onOpenPlaybook={() => navigateTab('playbook')}
+                  onOpenMultichain={() => navigateTab('multichain')}
                 />
               )}
               {activeTab === 'multichain' && (
                 <MultichainView
                   snapshot={snapshot}
                   onSnapshot={setSnapshot}
-                  onOpenTab={(tab) => setActiveTab(tab)}
+                  onOpenTab={(tab) => navigateTab(tab)}
                 />
               )}
               {activeTab === 'playbook' && (
                 <TokenPlaybookView
                   snapshot={snapshot}
                   onSnapshot={setSnapshot}
-                  onNavigate={(tab) => setActiveTab(tab as NavTab)}
+                  onNavigate={(tab) => navigateTab(tab as NavTab)}
                 />
               )}
               {activeTab === 'tenants' && (
                 <TenantsView
                   snapshot={snapshot}
                   onSnapshot={setSnapshot}
-                  onOpenUserPortal={(tId) => openUserPortal(tId)}
+                  onOpenUserPortal={(tId) => onOpenUserPortal(tId)}
                 />
               )}
               {activeTab === 'wallet' && (
                 <WalletWidgetView
                   snapshot={snapshot}
                   onSnapshot={setSnapshot}
-                  onOpenUserPortal={(tId) => openUserPortal(tId)}
+                  onOpenUserPortal={(tId) => onOpenUserPortal(tId)}
                 />
               )}
               {activeTab === 'escrow' && (
@@ -685,9 +813,15 @@ export default function App() {
           onClose={() => setWizardOpen(false)}
           snapshot={snapshot}
           onSnapshot={setSnapshot}
-          onNavigate={(tab) => setActiveTab(tab as NavTab)}
+          onNavigate={(tab) => navigateTab(tab as NavTab)}
         />
       )}
+      <OfflineIndicator onReconnect={() => void quietRefreshAdminState()} />
+      <BackExitToast
+        message={exitPromptMessage}
+        onStay={dismissExitPrompt}
+        onExit={confirmExitNow}
+      />
     </div>
   );
-}
+};

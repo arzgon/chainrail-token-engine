@@ -31,19 +31,56 @@ import type {
   WebhookDeliveryRecord,
 } from './types';
 
-let adminBearerToken: string | null = null;
-let walletSessionToken: string | null = null;
+const ADMIN_TOKEN_STORAGE_KEY = 'arzrail_admin_token_v1';
+const WALLET_TOKEN_STORAGE_KEY = 'arzrail_wallet_token_v1';
+
+function readSessionToken(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage.getItem(key) || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionToken(key: string, token: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token) {
+      window.sessionStorage.setItem(key, token);
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage privacy restrictions
+  }
+}
+
+let adminBearerToken: string | null = readSessionToken(ADMIN_TOKEN_STORAGE_KEY);
+let walletSessionToken: string | null = readSessionToken(WALLET_TOKEN_STORAGE_KEY);
 
 export function setAdminBearerToken(token: string | null): void {
   adminBearerToken = token;
+  writeSessionToken(ADMIN_TOKEN_STORAGE_KEY, token);
 }
 
 export function getAdminBearerToken(): string | null {
+  if (!adminBearerToken) {
+    adminBearerToken = readSessionToken(ADMIN_TOKEN_STORAGE_KEY);
+  }
   return adminBearerToken;
 }
 
 export function setWalletSessionToken(token: string | null): void {
   walletSessionToken = token;
+  writeSessionToken(WALLET_TOKEN_STORAGE_KEY, token);
+}
+
+export function getWalletSessionToken(): string | null {
+  if (!walletSessionToken) {
+    walletSessionToken = readSessionToken(WALLET_TOKEN_STORAGE_KEY);
+  }
+  return walletSessionToken;
 }
 
 export class ApiError extends Error {
@@ -72,11 +109,13 @@ async function request<T>(
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (adminBearerToken && !omitAdminAuth) {
-    headers.Authorization = `Bearer ${adminBearerToken}`;
+  const activeAdminToken = !omitAdminAuth ? getAdminBearerToken() : null;
+  const activeWalletToken = getWalletSessionToken();
+  if (activeAdminToken) {
+    headers.Authorization = `Bearer ${activeAdminToken}`;
   }
-  if (walletSessionToken) {
-    headers['X-Wallet-Token'] = walletSessionToken;
+  if (activeWalletToken) {
+    headers['X-Wallet-Token'] = activeWalletToken;
   }
 
   const controller = new AbortController();
@@ -129,6 +168,14 @@ async function request<T>(
   }
 
   if (!res.ok) {
+    if (res.status === 401) {
+      if (activeAdminToken && url.includes('/admin')) {
+        setAdminBearerToken(null);
+      }
+      if (activeWalletToken && url.includes('/wallet') && !url.endsWith('/wallet/auth')) {
+        setWalletSessionToken(null);
+      }
+    }
     const retryHeader = res.headers.get('Retry-After');
     const parsedRetry =
       typeof data?.retryAfterSeconds === 'number'
@@ -841,6 +888,23 @@ export const api = {
       method: 'POST',
       omitAdminAuth: true,
       body: JSON.stringify(payload),
+    }),
+
+  resumeWalletSession: (preferredWalletId?: string) =>
+    request<{
+      authenticated: boolean;
+      wallet?: SmartWalletAccount;
+      portfolio?: UserPortfolioSummary;
+      portal?: PublicPortalSnapshot;
+    }>(
+      `/api/v1/wallet/session${preferredWalletId ? `?walletId=${encodeURIComponent(preferredWalletId)}` : ''}`,
+      { omitAdminAuth: true }
+    ),
+
+  logoutWallet: () =>
+    request<{ ok: boolean }>('/api/v1/wallet/logout', {
+      method: 'POST',
+      omitAdminAuth: true,
     }),
 
   adminProvisionWallet: (payload: {

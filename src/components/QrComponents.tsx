@@ -86,6 +86,16 @@ export const QrCodeDisplay: React.FC<QrCodeDisplayProps> = ({
   const [dataUrl, setDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
 
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     let active = true;
     if (!value) {
@@ -112,7 +122,10 @@ export const QrCodeDisplay: React.FC<QrCodeDisplayProps> = ({
   const handleCopy = () => {
     navigator.clipboard.writeText(value);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
   };
 
   return (
@@ -192,8 +205,23 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
     let stream: MediaStream | null = null;
     let rafId = 0;
 
+    const releaseStream = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        stream = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+      setCameraActive(false);
+    };
+
     const scanFrame = () => {
-      if (stopped) return;
+      if (stopped || document.hidden) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
       if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA) {
@@ -211,6 +239,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
               const parsed = parsePaymentQrPayload(code.data);
               if (parsed.address) {
                 stopped = true;
+                releaseStream();
                 onScan(parsed);
                 onClose();
                 return;
@@ -223,20 +252,22 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
     };
 
     const startCamera = async () => {
+      if (stopped || document.hidden) return;
       setCameraError(null);
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setCameraError('Live camera unavailable in this browser context. Upload a QR image or paste below.');
         return;
       }
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
+        const nextStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: 'environment' } },
           audio: false,
         });
-        if (stopped) {
-          stream.getTracks().forEach((t) => t.stop());
+        if (stopped || document.hidden) {
+          nextStream.getTracks().forEach((t) => t.stop());
           return;
         }
+        stream = nextStream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
@@ -251,15 +282,21 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
       }
     };
 
-    startCamera();
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        releaseStream();
+      } else if (!stopped && !stream) {
+        void startCamera();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    void startCamera();
 
     return () => {
       stopped = true;
-      if (rafId) cancelAnimationFrame(rafId);
-      if (stream) {
-        stream.getTracks().forEach((t) => t.stop());
-      }
-      setCameraActive(false);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      releaseStream();
     };
   }, [isOpen, onClose, onScan]);
 

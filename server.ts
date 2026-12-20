@@ -61,12 +61,18 @@ function issueAdminSessionToken(): string {
   return token;
 }
 
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
 function isValidAdminToken(token: string): boolean {
   if (!token) return false;
   const session = activeAdminSessions.get(token);
-  if (!session || session.expiresAt < Date.now()) {
+  const now = Date.now();
+  if (!session || session.expiresAt < now) {
     if (session) activeAdminSessions.delete(token);
     return false;
+  }
+  if (session.expiresAt - now < SESSION_TTL_MS / 2) {
+    session.expiresAt = now + SESSION_TTL_MS;
   }
   return true;
 }
@@ -76,7 +82,7 @@ function issueWalletSessionToken(tenantId: string, email: string): string {
   activeWalletSessions.set(token, {
     tenantId,
     email: email.trim().toLowerCase(),
-    expiresAt: Date.now() + 12 * 60 * 60 * 1000,
+    expiresAt: Date.now() + SESSION_TTL_MS,
   });
   return token;
 }
@@ -90,9 +96,13 @@ function hasWalletAccess(req: Request, tenantId: string, email: string): boolean
   const walletToken = String(req.headers['x-wallet-token'] || '').trim();
   if (!walletToken) return false;
   const sess = activeWalletSessions.get(walletToken);
-  if (!sess || sess.expiresAt < Date.now()) {
+  const now = Date.now();
+  if (!sess || sess.expiresAt < now) {
     if (sess) activeWalletSessions.delete(walletToken);
     return false;
+  }
+  if (sess.expiresAt - now < SESSION_TTL_MS / 2) {
+    sess.expiresAt = now + SESSION_TTL_MS;
   }
   return sess.tenantId === tenantId && sess.email === email.trim().toLowerCase();
 }
@@ -1295,6 +1305,55 @@ async function startServer() {
       });
       res.status(401).json({ error: err instanceof Error ? err.message : 'Wallet authentication failed.' });
     }
+  });
+
+  app.get('/api/v1/wallet/session', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const walletToken = String(req.headers['x-wallet-token'] || '').trim();
+    if (!walletToken) {
+      res.json({ authenticated: false });
+      return;
+    }
+    const sess = activeWalletSessions.get(walletToken);
+    const now = Date.now();
+    if (!sess || sess.expiresAt < now) {
+      if (sess) activeWalletSessions.delete(walletToken);
+      res.json({ authenticated: false });
+      return;
+    }
+    try {
+      sess.expiresAt = now + SESSION_TTL_MS;
+      const hostHeader = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+      const matched = chainEngine.resolveTenantByHost(hostHeader);
+      const portfolio = await chainEngine.syncUserPortfolio({
+        tenantId: sess.tenantId,
+        email: sess.email,
+        syncOnChain: false,
+      });
+      const preferredWalletId = typeof req.query.walletId === 'string' ? req.query.walletId.trim() : '';
+      const wallet =
+        (preferredWalletId ? portfolio.wallets.find((w) => w.id === preferredWalletId) : undefined) ||
+        portfolio.wallets[0];
+      if (!wallet) {
+        activeWalletSessions.delete(walletToken);
+        res.json({ authenticated: false });
+        return;
+      }
+      res.json({
+        authenticated: true,
+        wallet,
+        portfolio,
+        portal: chainEngine.getPublicPortalSnapshot(matched?.id || null),
+      });
+    } catch {
+      res.json({ authenticated: false });
+    }
+  });
+
+  app.post('/api/v1/wallet/logout', (req: Request, res: Response) => {
+    const walletToken = String(req.headers['x-wallet-token'] || '').trim();
+    if (walletToken) activeWalletSessions.delete(walletToken);
+    res.json({ ok: true });
   });
 
   app.post('/api/v1/admin/wallets/provision', requireAdminAuth, async (req: Request, res: Response) => {
